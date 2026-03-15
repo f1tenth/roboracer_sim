@@ -19,7 +19,7 @@ RUN apt-get update --fix-missing && \
     libegl1 \
     && rm -rf /var/lib/apt/lists/*
 
-ENV WORKPATH=/root/stl_team_game/
+ENV WORKPATH=/root/roboracer_sim/
 RUN mkdir -p $WORKPATH
 
 # UV installer
@@ -29,13 +29,7 @@ ENV PATH="/root/.local/bin/:$PATH"
 # python 3.13
 RUN uv python install 3.13
 
-# git keys
-RUN git config --global gpg.format ssh
-RUN git config --global user.signingkey /root/.ssh/id_ed25519.pub
-
 ADD . $WORKPATH
 WORKDIR $WORKPATH
-
-RUN uv sync
 
 ENTRYPOINT ["/bin/bash"]
