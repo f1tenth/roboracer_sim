@@ -1,0 +1,110 @@
+<mujoco>
+  <compiler meshdir="assets" />
+  <asset>
+    <mesh name="chassis" file="chassis.obj"/>
+    <mesh name="shock_lower_cap" file="shock_lower_cap.obj"/>
+    <mesh name="shock_upper_cap" file="shock_upper_cap.obj"/>
+    <mesh name="steer_joint" file="steer_joint.obj"/>
+    <mesh name="wheel" file="wheel.obj"/>
+    <mesh name="suspension_arm_lower" file="suspension_arm_lower.obj"/>
+    <mesh name="suspension_arm_upper" file="suspension_arm_upper.obj"/>
+    <mesh name="axel" file="axel.obj"/>
+  </asset>
+
+  <statistic center="0 0 0.2" extent="2.0" meansize=".1" />
+
+  <visual>
+    <headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3" specular="0 0 0" />
+    <rgba haze="0.15 0.25 0.35 1" />
+    <global azimuth="-20" elevation="-20" ellipsoidinertia="true" offwidth="1920" offheight="1080" />
+  </visual>
+
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.3 0.5 0.7" rgb2="0 0 0" width="512"
+      height="3072" />
+    <texture type="2d" name="groundplane" builtin="checker" mark="edge" rgb1="0.2 0.3 0.4"
+      rgb2="0.1 0.2 0.3"
+      markrgb="0.8 0.8 0.8" width="300" height="300" />
+    <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5"
+      reflectance="0.2" />
+  </asset>
+
+  <default>
+      <default class="car_wheel">
+      <geom fitscale="1.2" type="ellipsoid" friction="2 0.005 0.0001" contype="1" conaffinity="0" mesh="wheel" mass="0.498952"/>
+    </default>
+    <default class="car_steering">
+      <joint type="hinge" axis="0 0 1" limited="true" frictionloss="0.01" damping="0.001" armature="0.0002" range="-0.38 0.38"/>
+    </default>
+    <default class="car_throttle">
+      <joint type="hinge" axis="0 1 0" frictionloss="0.001" damping="0.01" armature="0.01" limited="false"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <light pos="0 0 1.5" dir="0 0 -1" directional="true" />
+    <geom name="floor" size="0 0 0.05" type="plane" material="groundplane" />
+
+    <body name="car" pos="0.0 1.0 0.0" euler="0 0 0.0">
+      <camera name="third_person" mode="fixed" pos="-1 0 1" xyaxes="0 -1 0 0.707 0 0.707"/>
+      <joint type="free"/>
+
+      <site name="car_imu" pos="-0.005 0 .165"/>
+
+      <geom pos="0 0 0.094655" type="mesh" mass="3.542137" mesh="chassis"/>
+
+      <body name="car_steering_wheel" pos="0.1385 0 0.0488">
+        <joint class="car_steering" name="car_steering_wheel"/>
+        <geom class="car_wheel" contype="0" conaffinity="0" mass="0.01" rgba="0 0 0 0.01"/>
+      </body>
+
+      <body name="car_wheel_fl" pos="0.1385 0.115 0.0488">
+        <joint class="car_steering" name="car_wheel_fl_steering"/>
+        <joint class="car_throttle" name="car_wheel_fl_throttle"/>
+        <geom class="car_wheel"/>
+        <geom class="car_wheel" type="mesh" contype="0" conaffinity="0" group="1" rgba="1 1 1 0.3"/>
+      </body>
+      <body name="car_wheel_fr" pos="0.1385 -0.115 0.0488">
+        <joint class="car_steering" name="car_wheel_fr_steering"/>
+        <joint class="car_throttle" name="car_wheel_fr_throttle"/>
+        <geom class="car_wheel"/>
+        <geom class="car_wheel" type="mesh" contype="0" conaffinity="0" group="1" rgba="1 1 1 0.3"/>
+      </body>
+      <body name="car_wheel_bl" pos="-0.158 0.115 0.0488">
+        <joint class="car_throttle" name="car_wheel_bl_throttle"/>
+        <geom class="car_wheel"/>
+        <geom class="car_wheel" type="mesh" contype="0" conaffinity="0" group="1" rgba="1 1 1 0.3"/>
+      </body>
+      <body name="car_wheel_br" pos="-0.158 -0.115 0.0488">
+        <joint class="car_throttle" name="car_wheel_br_throttle"/>
+        <geom class="car_wheel"/>
+        <geom class="car_wheel" type="mesh" contype="0" conaffinity="0" group="1" rgba="1 1 1 0.3"/>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position class="car_steering" kp="25.0" name="car_steering_pos" joint="car_steering_wheel"/>
+    <velocity kv="100" gear="0.04" forcelimited="true" forcerange="-500 500" name="car_throttle_velocity" tendon="car_throttle"/>
+  </actuator>
+  <equality>
+    <!-- taylor expansion of delta_l = arctan(L/(L/tan(delta) - W/2)) with L,W in reference to kinematic car model -->
+    <joint joint1="car_wheel_fl_steering" joint2="car_steering_wheel" polycoef="0 1 0.375 0.140625 -0.0722656"/>
+
+    <!-- taylor expansion of delta_r = arctan(L/(L/tan(delta) + W/2)) with L,W in reference to kinematic car model -->
+    <joint joint1="car_wheel_fr_steering" joint2="car_steering_wheel" polycoef="0 1 -0.375 0.140625 0.0722656"/>
+  </equality>
+  <tendon>
+    <fixed name="car_throttle">
+      <joint joint="car_wheel_fl_throttle" coef="0.25"/>
+      <joint joint="car_wheel_fr_throttle" coef="0.25"/>
+      <joint joint="car_wheel_bl_throttle" coef="0.25"/>
+      <joint joint="car_wheel_br_throttle" coef="0.25"/>
+    </fixed>
+  </tendon>
+  <sensor>
+    <accelerometer name="car_accelerometer" site="car_imu" />
+    <gyro name="car_gyro" site="car_imu" />
+    <velocimeter name="car_velocimeter" site="car_imu" />
+  </sensor>
+</mujoco>
