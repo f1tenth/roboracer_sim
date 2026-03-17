@@ -5,9 +5,14 @@
     <mesh name="shock_lower" file="shock_lower.stl"/>
     <mesh name="shock_upper" file="shock_upper.stl"/>
     <mesh name="steer_joint" file="steer_joint.stl"/>
+    <mesh name="shock_lower_mirror" file="shock_lower_mirror.stl"/>
+    <mesh name="shock_upper_mirror" file="shock_upper_mirror.stl"/>
+    <mesh name="steer_joint_mirror" file="steer_joint_mirror.stl"/>
     <mesh name="wheel" file="wheel.stl"/>
     <mesh name="suspension_arm_lower" file="suspension_arm_lower.stl"/>
     <mesh name="suspension_arm_upper" file="suspension_arm_upper.stl"/>
+    <mesh name="suspension_arm_lower_mirror" file="suspension_arm_lower_mirror.stl"/>
+    <mesh name="suspension_arm_upper_mirror" file="suspension_arm_upper_mirror.stl"/>
   </asset>
 
   <statistic center="0 0 0.2" extent="2.0" meansize=".1" />
@@ -42,6 +47,9 @@
     <default class="steering">
       <joint type="hinge" axis="0 0 1" limited="true" frictionloss="0.01" damping="0.001" armature="0.0002" range="-0.38 0.38"/>
     </default>
+    <default class="suspension">
+      <joint type="slide" axis="0 0 1" limited="true" range="-0.02 0.08" stiffness="4000" damping="250" armature="0.01"/>
+    </default>
     <default class="throttle">
       <joint type="hinge" axis="0 1 0" frictionloss="0.001" damping="0.01" armature="0.01" limited="false"/>
     </default>
@@ -51,56 +59,100 @@
     <light pos="0 0 2.5" dir="0 0 -1" directional="true" />
     <geom name="floor" size="0 0 0.05" type="plane" material="groundplane" />
 
-    <body name="car" pos="0.0 1.0 0.0" euler="0 0 0.0">
+    <body name="chassis" pos="0.0 1.0 0.12" euler="0 0 0.0">
       <camera name="third_person" mode="fixed" pos="-1 0 1" xyaxes="0 -1 0 0.707 0 0.707"/>
+      <camera name="third_person_left" mode="fixed" pos="-1.3 0.6 1.1" xyaxes="-0.419 -0.908 0 0.647 -0.299 0.702"/>
       <joint type="free"/>
 
       <site name="imu" pos="-0.005 0 .165"/>
-
-      <body name="chassis">
-        <geom type="mesh" mesh="chassis" contype="0" conaffinity="0" pos="0 0 -0.18"/>
-        <geom type="box" size="0.28 0.1 0.15" contype="1" conaffinity="0" rgba="0 0 0 0" pos="0 0 0.2"/>
-      </body>
+      <geom type="mesh" mesh="chassis" contype="0" conaffinity="0" pos="0 0 -0.18"/>
+      <geom type="box" size="0.28 0.1 0.15" contype="1" conaffinity="0" rgba="0 0 0 0" pos="0 0 0.2" mass="5.0"/>
 
       <body name="steering_wheel" pos="0.1385 0 0.0488">
         <joint class="steering" name="steering_wheel"/>
-        <geom class="wheel" contype="0" conaffinity="0" mass="0.01" rgba="0 0 0 0.0"/>
+        <geom type="box" size="0.1 0.1 0.1" contype="0" conaffinity="0" mass="0.01" rgba="0 0 0 0"/>
       </body>
 
-      <body name="wheel_fl" pos="0.1385 0.22 0.0488" quat="0 0 0 -1">
-        <joint class="steering" name="wheel_fl_steering"/>
-        <joint class="throttle" name="wheel_fl_throttle"/>
-        <geom mesh="wheel" class="visual" />
-        <geom type="cylinder" size="0.1 0.05" friction="2 0.005 0.0001" contype="1" conaffinity="0" mass="0.5" class="collision" rgba="0 0 0 0.5" quat="0 0 0.707 0.707"/>
+      <body name="suspension_fl" pos="0.24 0.22 0.0488" quat="0 0 0 -1">
+        <joint class="suspension" name="wheel_fl_suspension"/>
+        <geom type="mesh" mesh="suspension_arm_lower" contype="0" conaffinity="0" mass="0.05" pos="0.26 0.22 -0.26"/>
+        <geom type="mesh" mesh="suspension_arm_upper" contype="0" conaffinity="0" mass="0.05" pos="0.26 0.22 -0.26"/>
+        <geom type="mesh" mesh="steer_joint" contype="0" conaffinity="0" mass="0.05" pos="0.26 0.22 -0.26"/>
+        <geom type="mesh" mesh="shock_lower" contype="0" conaffinity="0" mass="0.05" pos="0.22 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom type="mesh" mesh="shock_upper" contype="0" conaffinity="0" mass="0.05" pos="0.22 0.22 -0.26" quat="0 0 0 -1"/>
+        
+        <body name="wheel_fl_steer_link">
+          <inertial pos="0 0 0" mass="0.001" diaginertia="1e-6 1e-6 1e-6"/>
+          <joint class="steering" name="wheel_fl_steering"/>
+          <body name="wheel_fl">
+            <joint class="throttle" name="wheel_fl_throttle"/>
+            <geom mesh="wheel" class="visual" />
+            <geom type="cylinder" size="0.1 0.05" friction="2 0.005 0.0001" contype="1" conaffinity="0" mass="0.5" class="collision" rgba="0 0 0 0.5" quat="0 0 0.707 0.707"/>
+          </body>
+        </body>
       </body>
-      <body name="wheel_fr" pos="0.1385 -0.22 0.0488">
-        <joint class="steering" name="wheel_fr_steering"/>
-        <joint class="throttle" name="wheel_fr_throttle"/>
-        <geom mesh="wheel" class="visual" />
-        <geom type="cylinder" size="0.1 0.05" friction="2 0.005 0.0001" contype="1" conaffinity="0" mass="0.5" class="collision" rgba="0 0 0 0.5" quat="0 0 0.707 0.707"/>
+
+      <body name="suspension_fr" pos="0.24 -0.22 0.0488">
+        <inertial pos="0 0 0" mass="0.001" diaginertia="1e-6 1e-6 1e-6"/>
+        <joint class="suspension" name="wheel_fr_suspension"/>
+        <geom type="mesh" mesh="suspension_arm_lower_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom type="mesh" mesh="suspension_arm_upper_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom type="mesh" mesh="steer_joint_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom type="mesh" mesh="shock_lower_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.22 0.22 -0.26"/>
+        <geom type="mesh" mesh="shock_upper_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.22 0.22 -0.26"/>
+
+        <body name="wheel_fr_steer_link">
+          <inertial pos="0 0 0" mass="0.001" diaginertia="1e-6 1e-6 1e-6"/>
+          <joint class="steering" name="wheel_fr_steering"/>
+          <body name="wheel_fr">
+            <joint class="throttle" name="wheel_fr_throttle"/>
+            <geom mesh="wheel" class="visual" />
+            <geom type="cylinder" size="0.1 0.05" friction="2 0.005 0.0001" contype="1" conaffinity="0" mass="0.5" class="collision" rgba="0 0 0 0.5" quat="0 0 0.707 0.707"/>
+          </body>
+        </body>
       </body>
-      <body name="wheel_bl" pos="-0.158 0.22 0.0488 " quat="0 0 0 -1">
-        <joint class="throttle" name="wheel_bl_throttle"/>
-        <geom mesh="wheel" class="visual" />
-        <geom type="cylinder" size="0.1 0.05" friction="2 0.005 0.0001" contype="1" conaffinity="0" mass="0.5" class="collision" rgba="0 0 0 0.5" quat="0 0 0.707 0.707"/>
+
+      <body name="suspension_bl" pos="-0.24 0.22 0.0488" quat="0 0 0 -1">
+        <inertial pos="0 0 0" mass="0.001" diaginertia="1e-6 1e-6 1e-6"/>
+        <joint class="suspension" name="wheel_bl_suspension"/>
+        <geom type="mesh" mesh="suspension_arm_lower" contype="0" conaffinity="0" mass="0.05" pos="0.26 0.22 -0.26"/>
+        <geom type="mesh" mesh="suspension_arm_upper" contype="0" conaffinity="0" mass="0.05" pos="0.26 0.22 -0.26"/>
+        <geom type="mesh" mesh="steer_joint" contype="0" conaffinity="0" mass="0.05" pos="0.26 0.22 -0.26"/>
+        <geom type="mesh" mesh="shock_lower" contype="0" conaffinity="0" mass="0.05" pos="0.22 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom type="mesh" mesh="shock_upper" contype="0" conaffinity="0" mass="0.05" pos="0.22 0.22 -0.26" quat="0 0 0 -1"/>
+        <body name="wheel_bl">
+          <joint class="throttle" name="wheel_bl_throttle"/>
+          <geom mesh="wheel" class="visual" />
+          <geom type="cylinder" size="0.1 0.05" friction="2 0.005 0.0001" contype="1" conaffinity="0" mass="0.5" class="collision" rgba="0 0 0 0.5" quat="0 0 0.707 0.707"/>
+        </body>
       </body>
-      <body name="wheel_br" pos="-0.158 -0.22 0.0488">
-        <joint class="throttle" name="wheel_br_throttle"/>
-        <geom mesh="wheel" class="visual" />
-        <geom type="cylinder" size="0.1 0.05" friction="2 0.005 0.0001" contype="1" conaffinity="0" mass="0.5" class="collision" rgba="0 0 0 0.5" quat="0 0 0.707 0.707"/>
+
+      <body name="suspension_br" pos="-0.24 -0.22 0.0488">
+        <inertial pos="0 0 0" mass="0.001" diaginertia="1e-6 1e-6 1e-6"/>
+        <joint class="suspension" name="wheel_br_suspension"/>
+        <geom type="mesh" mesh="suspension_arm_lower_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom type="mesh" mesh="suspension_arm_upper_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom type="mesh" mesh="steer_joint_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom type="mesh" mesh="shock_lower_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.22 0.22 -0.26"/>
+        <geom type="mesh" mesh="shock_upper_mirror" contype="0" conaffinity="0" mass="0.05" pos="-0.22 0.22 -0.26"/>
+        <body name="wheel_br">
+          <joint class="throttle" name="wheel_br_throttle"/>
+          <geom mesh="wheel" class="visual" />
+          <geom type="cylinder" size="0.1 0.05" friction="2 0.005 0.0001" contype="1" conaffinity="0" mass="0.5" class="collision" rgba="0 0 0 0.5" quat="0 0 0.707 0.707"/>
+        </body>
       </body>
     </body>
   </worldbody>
   <actuator>
-    <position class="steering" kp="25.0" name="steering_pos" joint="steering_wheel"/>
-    <velocity kv="6000" gear="0.1" forcelimited="true" forcerange="-10000 10000" name="throttle_velocity" tendon="throttle"/>
+    <position class="steering" kp="1000.0" name="steering_pos" joint="steering_wheel"/>
+    <velocity kv="6000" gear="0.1" forcelimited="true" forcerange="-10000 10000" ctrlrange="-5 5" name="throttle_velocity" tendon="throttle"/>
   </actuator>
   <equality>
     <!-- taylor expansion of delta_l = arctan(L/(L/tan(delta) - W/2)) with L,W in reference to kinematic car model -->
-    <joint joint1="wheel_fl_steering" joint2="steering_wheel" polycoef="0 1 0.375 0.140625 -0.0722656"/>
+    <joint joint1="wheel_fl_steering" joint2="steering_wheel" polycoef="0 1 0 0 0" solref="0.005 1" solimp="0.99 0.999 0.0001"/>
 
     <!-- taylor expansion of delta_r = arctan(L/(L/tan(delta) + W/2)) with L,W in reference to kinematic car model -->
-    <joint joint1="wheel_fr_steering" joint2="steering_wheel" polycoef="0 1 -0.375 0.140625 0.0722656"/>
+    <joint joint1="wheel_fr_steering" joint2="steering_wheel" polycoef="0 1 0 0 0" solref="0.005 1" solimp="0.99 0.999 0.0001"/>
   </equality>
   <tendon>
     <fixed name="throttle">
