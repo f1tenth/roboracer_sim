@@ -1,5 +1,5 @@
 <mujoco>
-  <compiler meshdir="assets_stl" />
+  <compiler meshdir="assets_stl" texturedir="assets_stl" />
   <asset>
     <mesh name="chassis" file="chassis.stl"/>
     <mesh name="shock_lower" file="shock_lower.stl"/>
@@ -33,6 +33,8 @@
     <material name="groundplane" texture="groundplane" texuniform="true" texrepeat="5 5"
       reflectance="0.2" />
     <hfield name="map" file="height_map.png" nrow="200" ncol="200" size="24 24 4 0.1" />
+    <texture type="2d" name="terrain_texture" file="terrain_texture.png"/>
+    <material name="mat_terrain" texture="terrain_texture" specular="0.1" shininess="0.1"/>
   </asset>
 
   <default>
@@ -59,9 +61,9 @@
   <worldbody>
     <light pos="0 0 2.5" dir="0 0 -1" directional="true" />
     <!-- <geom name="floor" size="0 0 0.05" type="plane" material="groundplane" /> -->
-    <geom name="floor" type="hfield" hfield="map" />
+    <geom name="floor" type="hfield" hfield="map" material="mat_terrain" />
 
-    <body name="chassis" pos="0.0 -1.0 1.12" euler="0 0 0.0">
+    <body name="chassis" pos="0.0 -1.0 2.0" euler="0 0 0.0">
       <camera name="third_person" mode="fixed" pos="-2 0 1" xyaxes="0 -1 0 0.374 0 0.919"/>
       <camera name="first_person" mode="fixed" pos="0.2 0 0.5" xyaxes="0 -1 0 0.12 0 1"/>
 
