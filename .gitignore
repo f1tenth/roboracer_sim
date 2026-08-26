@@ -43,6 +43,7 @@ htmlcov/
 .nox/
 .coverage
 .coverage.*
+coverage/
 .cache
 nosetests.xml
 coverage.xml
@@ -51,6 +52,11 @@ coverage.xml
 .hypothesis/
 .pytest_cache/
 cover/
+playwright-report/
+test-results/
+
+# Node.js dependencies
+node_modules/
 
 # Translations
 *.mo
@@ -137,6 +143,8 @@ celerybeat.pid
 
 # Environments
 .env
+.env.*
+!.env.example
 .envrc
 .venv
 env/
@@ -195,6 +203,10 @@ cython_debug/
 # PyPI configuration file
 .pypirc
 
+# Local credential-bearing package configuration
+.npmrc
+.netrc
+
 # Cursor
 #  Cursor is an AI-powered code editor. `.cursorignore` specifies files/directories to
 #  exclude from AI features like autocomplete and code analysis. Recommended for sensitive data
@@ -206,3 +218,10 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Local checkpoints and immutable replay runs (from any working directory)
+artifacts/
+
+# Local experiment logging and run databases (from any working directory)
+wandb/
+*.wandb

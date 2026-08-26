@@ -1,0 +1,48 @@
+name: NVIDIA CUDA 13
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_benchmarks:
+        description: Run 256/1024-lane MJX compile and stepping checks
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: cuda13-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MUJOCO_GL: egl
+  XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+
+jobs:
+  warp-cuda13:
+    runs-on: [self-hosted, linux, x64, nvidia, cuda13]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.5"
+          enable-cache: true
+      - run: uv python install 3.13
+      - run: uv sync --locked --extra cuda --extra dev --extra training
+      - name: Report accelerator runtimes
+        run: >-
+          uv run python -c
+          "import jax, warp as wp; print(jax.devices()); print(wp.get_cuda_devices())"
+      - name: Warp rendering and native multiworld isolation
+        run: >-
+          uv run pytest
+          tests/envs/test_warp_gpu.py
+          tests/training/test_warp_vision_smoke.py
+          -m gpu
+          --durations=20
+      - name: Optional large-batch MJX checks
+        if: ${{ inputs.run_benchmarks }}
+        run: uv run pytest tests/envs/test_mjx_gpu_benchmarks.py -m "gpu and slow" --durations=10

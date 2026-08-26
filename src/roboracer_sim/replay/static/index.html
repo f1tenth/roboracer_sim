@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0a0d0c" />
+    <meta name="description" content="Local 3D playback and metrics for RoboRacer simulation rollouts" />
+    <title>RoboRacer Replay</title>
+    <script type="module" crossorigin src="/static/assets/index-Lt0QbR6W.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="RoboRacer Replay home">
+        <span class="brand-mark" aria-hidden="true">RR</span>
+        <span><strong>RoboRacer</strong><small>REPLAY LAB</small></span>
+      </a>
+      <div class="run-picker">
+        <label><span>Map</span><select id="track-filter" aria-label="Filter rollouts by map"><option value="">All maps</option></select></label>
+        <label class="rollout-label"><span>Historical rollout</span><select id="rollout-select" aria-label="Select a historical rollout"><option>Loading completed rollouts…</option></select></label>
+        <button id="download-run" class="quiet-button" type="button" disabled>Download run</button>
+      </div>
+      <div class="connection-status" role="status" aria-live="polite">
+        <span id="status-light" class="status-light"></span><span id="status-text">Connecting</span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="stage" aria-label="3D race replay">
+        <canvas id="viewport" tabindex="0" aria-label="Interactive 3D race view"></canvas>
+        <div class="stage-gradient" aria-hidden="true"></div>
+        <div class="stage-heading"><p id="track-kicker">NO RUN SELECTED</p><h1 id="run-title">Waiting for a completed rollout</h1></div>
+        <div class="view-toolbar" aria-label="Scene controls">
+          <label>Camera<select id="camera-mode"><option value="chase">Chase</option><option value="driver">Driver</option><option value="orbit">Orbit</option><option value="top">Top-down</option></select></label>
+          <label>Trail<input id="trail-length" type="range" min="0" max="100" value="35" /></label>
+          <details class="overlay-menu">
+            <summary>Overlays</summary>
+            <div>
+              <label><input id="toggle-reference" type="checkbox" checked /> Reference line</label>
+              <label><input id="toggle-checkpoints" type="checkbox" checked /> Checkpoints</label>
+              <label><input id="toggle-surface" type="checkbox" /> Surface</label>
+              <label><input id="toggle-frustum" type="checkbox" /> Sensor frustum</label>
+            </div>
+          </details>
+        </div>
+        <div id="event-banner" class="event-banner" aria-live="polite" hidden></div>
+        <div class="playback-dock">
+          <div class="transport" aria-label="Playback controls">
+            <button id="restart" type="button" title="Restart" aria-label="Restart">↺</button>
+            <button id="step-back" type="button" title="Step backward" aria-label="Step backward">−1</button>
+            <button id="play-toggle" class="play-button" type="button" title="Play or pause" aria-label="Pause">Ⅱ</button>
+            <button id="step-forward" type="button" title="Step forward" aria-label="Step forward">+1</button>
+            <output id="time-current">00:00.00</output>
+            <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Replay timeline" />
+            <output id="time-total">00:00.00</output>
+            <label class="speed-control"><span class="sr-only">Playback speed</span><select id="playback-speed" aria-label="Playback speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+            <label class="loop-control"><input id="loop-toggle" type="checkbox" /> Loop</label>
+          </div>
+          <div class="timeline-meta"><span id="playback-state">AUTOPLAY · 1× REAL TIME</span><span id="frame-counter">FRAME — / —</span></div>
+        </div>
+      </section>
+
+      <aside class="telemetry" aria-label="Synchronized replay metrics">
+        <div class="telemetry-heading"><div><p>AT PLAYHEAD</p><h2>Telemetry</h2></div><span id="surface-badge" class="surface-badge">UNKNOWN</span></div>
+        <div class="metric-hero"><span>Speed</span><strong id="metric-speed">—</strong><small>m/s</small></div>
+        <div class="metric-grid">
+          <article><span>Progress</span><strong id="metric-progress">—</strong></article>
+          <article><span>Lap</span><strong id="metric-lap">—</strong></article>
+          <article><span>Current lap</span><strong id="metric-current-lap">—</strong></article>
+          <article><span>Last lap</span><strong id="metric-last-lap">—</strong></article>
+          <article><span>Best lap</span><strong id="metric-best-lap">—</strong></article>
+          <article><span>Lateral error</span><strong id="metric-lateral">—</strong></article>
+          <article><span>Heading error</span><strong id="metric-heading">—</strong></article>
+          <article><span>Steer</span><strong id="metric-steer">—</strong></article>
+          <article><span>Drive</span><strong id="metric-drive">—</strong></article>
+          <article><span>Slip</span><strong id="metric-slip">—</strong></article>
+          <article><span>Reward</span><strong id="metric-reward">—</strong></article>
+        </div>
+        <section class="events" aria-label="Event status"><span id="event-collision">COLLISION</span><span id="event-rollover">ROLLOVER</span><span id="event-offroad">OFF-ROAD</span></section>
+        <section class="chart-panel"><div class="chart-title"><span>Speed</span><small>m/s</small></div><div id="speed-chart" class="chart"></div></section>
+        <section class="chart-panel"><div class="chart-title"><span>Reference errors</span><small>m · rad</small></div><div id="error-chart" class="chart"></div></section>
+        <section class="chart-panel"><div class="chart-title"><span>Reward</span><small>per step</small></div><div id="reward-chart" class="chart"></div></section>
+        <details class="reward-breakdown"><summary>Reward components</summary><dl id="reward-components"><div><dt>Total</dt><dd>—</dd></div></dl></details>
+      </aside>
+    </main>
+    <div id="empty-state" class="empty-state" hidden><strong>No completed rollouts yet</strong><p>Record and finalize a simulation run, then refresh this page.</p><button id="refresh-runs" type="button">Refresh</button></div>
+  </body>
+</html>

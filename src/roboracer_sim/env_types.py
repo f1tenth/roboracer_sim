@@ -1,0 +1,183 @@
+"""JAX-compatible state and telemetry types used by RoboRacer environments."""
+
+from __future__ import annotations
+
+from enum import IntEnum
+from typing import Any
+
+import chex
+from flax import struct
+
+
+class TerminationCode(IntEnum):
+    """Machine-readable early-termination cause returned in ``StepInfo``."""
+
+    NONE = 0
+    COLLISION = 1
+    ROLLOVER = 2
+    SUSTAINED_OFFROAD = 3
+    UNRECOVERABLE = 4
+
+
+class TruncationCode(IntEnum):
+    """Machine-readable non-failure episode boundary."""
+
+    NONE = 0
+    TIME_LIMIT = 1
+
+
+@struct.dataclass
+class RewardTerms:
+    """Signed, already-weighted reward components for one control step."""
+
+    progress: chex.Array
+    cross_track: chex.Array
+    heading: chex.Array
+    lateral_error_improvement: chex.Array
+    heading_error_improvement: chex.Array
+    speed_tracking: chex.Array
+    lap_completion: chex.Array
+    lap_time: chex.Array
+    offroad: chex.Array
+    reverse: chex.Array
+    stall: chex.Array
+    slip: chex.Array
+    action_rate: chex.Array
+    jerk: chex.Array
+    collision: chex.Array
+    rollover: chex.Array
+    unrecoverable: chex.Array
+
+    def total(self) -> chex.Array:
+        values = (
+            self.progress,
+            self.cross_track,
+            self.heading,
+            self.lateral_error_improvement,
+            self.heading_error_improvement,
+            self.speed_tracking,
+            self.lap_completion,
+            self.lap_time,
+            self.offroad,
+            self.reverse,
+            self.stall,
+            self.slip,
+            self.action_rate,
+            self.jerk,
+            self.collision,
+            self.rollover,
+            self.unrecoverable,
+        )
+        result = values[0]
+        for value in values[1:]:
+            result = result + value
+        return result
+
+
+@struct.dataclass
+class StepInfo:
+    """Fixed-shape environment telemetry returned by every step."""
+
+    terminated: chex.Array
+    truncated: chex.Array
+    termination_code: chex.Array
+    truncation_code: chex.Array
+    collision: chex.Array
+    rollover: chex.Array
+    unrecoverable: chex.Array
+    offroad: chex.Array
+    offroad_event: chex.Array
+    surface_id: chex.Array
+    wheel_surface_ids: chex.Array
+    surface_traction: chex.Array
+    surface_rolling_resistance: chex.Array
+    progress: chex.Array
+    progress_delta: chex.Array
+    projected_progress_delta: chex.Array
+    credited_progress_delta: chex.Array
+    offroad_fraction: chex.Array
+    projection_continuity_valid: chex.Array
+    projection_valid: chex.Array
+    lateral_error: chex.Array
+    vertical_error: chex.Array
+    heading_error: chex.Array
+    pitch_error: chex.Array
+    speed: chex.Array
+    track_speed: chex.Array
+    target_speed: chex.Array
+    slip: chex.Array
+    lap_count: chex.Array
+    current_lap_time: chex.Array
+    last_lap_time: chex.Array
+    best_lap_time: chex.Array
+    lap_completed: chex.Array
+    rewards: RewardTerms
+
+
+@struct.dataclass
+class EnvState:
+    """Immutable per-world state for the pure MJX environment."""
+
+    data: Any
+    step: chex.Array
+    previous_action: chex.Array
+    previous_velocity: chex.Array
+    previous_acceleration: chex.Array
+    previous_position: chex.Array
+    previous_lateral_error_cost: chex.Array
+    previous_heading_error_cost: chex.Array
+    reference_index: chex.Array
+    progress: chex.Array
+    unwrapped_progress: chex.Array
+    next_checkpoint: chex.Array
+    lap_count: chex.Array
+    lap_armed: chex.Array
+    lap_start_time: chex.Array
+    last_lap_time: chex.Array
+    best_lap_time: chex.Array
+    offroad_time: chex.Array
+    done: chex.Array
+
+
+@struct.dataclass
+class AutoResetInfo:
+    """Step telemetry plus the terminal transition retained across autoreset."""
+
+    step_info: StepInfo
+    final_observation: chex.Array
+    final_state: EnvState
+    autoreset: chex.Array
+
+
+@struct.dataclass
+class VisionObservation:
+    """Batched Warp image observation and compact proprioception."""
+
+    rgb: Any = None
+    depth: Any = None
+    proprioception: Any = None
+
+
+@struct.dataclass
+class WarpBatchState:
+    """Native MuJoCo-Warp batch state plus task bookkeeping arrays."""
+
+    data: Any = struct.field(pytree_node=False)
+    step: Any = None
+    previous_action: Any = None
+    previous_velocity: Any = None
+    previous_acceleration: Any = None
+    previous_position: Any = None
+    previous_lateral_error_cost: Any = None
+    previous_heading_error_cost: Any = None
+    reference_index: Any = None
+    progress: Any = None
+    unwrapped_progress: Any = None
+    next_checkpoint: Any = None
+    lap_count: Any = None
+    lap_armed: Any = None
+    lap_start_time: Any = None
+    last_lap_time: Any = None
+    best_lap_time: Any = None
+    offroad_time: Any = None
+    done: Any = None

@@ -1,0 +1,119 @@
+schema_version = 1
+id = "repaired_terrain"
+version = "1.1.1"
+display_name = "Repaired Legacy Terrain"
+description = "The original RoboRacer height scan with filled holes and corrected ~24 m horizontal extents."
+license = "MIT"
+tags = ["3d", "legacy", "offroad", "generated"]
+
+[coordinate]
+handedness = "right"
+up_axis = "+z"
+forward_axis = "+x"
+quaternion_order = "wxyz"
+grid_origin = "lower_left"
+row_axis = "+y"
+column_axis = "+x"
+length_unit = "m"
+
+[bounds]
+x = [-11.8826514, 11.8826514]
+y = [-11.8850461, 11.8850461]
+z = [-0.130616, 3.969915]
+
+[grid]
+shape = [200, 200]
+
+[reference]
+samples = 512
+half_width = 1.0
+target_speed = 5.5
+# Preserve the 1.1.0 curvature-derived speed profile while independently
+# increasing the geometry density used by Frenet projection.
+target_speed_profile_samples = 256
+
+[generator]
+kind = "legacy_heightfield"
+source = "height_map.npy"
+albedo_source = "legacy_texture.png"
+# The legacy scan is an open P-shaped ribbon with two short interior spurs.
+# These ordered [row, column] waypoints follow its one closed, raceable loop.
+reference_grid_waypoints = [
+  [100, 110], [101, 125], [100, 145], [99, 157], [91, 165], [78, 171],
+  [60, 170], [40, 170], [28, 166], [21, 154], [20, 135], [21, 115],
+  [20, 95], [21, 75], [20, 55], [21, 38], [25, 28], [34, 22], [52, 21],
+  [75, 21], [100, 21], [125, 20], [148, 20], [163, 24], [172, 35],
+  [176, 55], [177, 75], [174, 88], [167, 97], [155, 102], [138, 102],
+  [120, 103], [108, 105],
+]
+# Match the threshold used to author the original terrain texture (20 / 255).
+surface_height_fraction = 0.0784313725490196
+shoulder_width = 0.9
+road_surface_id = 1
+shoulder_surface_id = 2
+outside_surface_id = 3
+
+[start_gate]
+name = "start_finish"
+reference_fraction = 0.0
+half_width = 1.2
+half_height = 1.1
+
+[[checkpoints]]
+name = "north"
+reference_fraction = 0.25
+half_width = 1.2
+half_height = 1.1
+
+[[checkpoints]]
+name = "west"
+reference_fraction = 0.5
+half_width = 1.2
+half_height = 1.1
+
+[[checkpoints]]
+name = "south"
+reference_fraction = 0.75
+half_width = 1.2
+half_height = 1.1
+
+[[spawns]]
+name = "default"
+reference_fraction = 0.02
+clearance = 0.12
+
+[[surfaces]]
+id = 0
+name = "asphalt"
+traction_scale = 1.0
+rolling_resistance = 0.015
+off_track = false
+color_rgb = [72, 76, 82]
+
+[[surfaces]]
+id = 1
+name = "packed_dirt"
+traction_scale = 0.72
+rolling_resistance = 0.045
+off_track = false
+color_rgb = [137, 101, 65]
+
+[[surfaces]]
+id = 2
+name = "gravel_shoulder"
+traction_scale = 0.55
+rolling_resistance = 0.08
+off_track = true
+color_rgb = [137, 127, 108]
+
+[[surfaces]]
+id = 3
+name = "grass"
+traction_scale = 0.40
+rolling_resistance = 0.12
+off_track = true
+color_rgb = [66, 112, 54]
+
+[browser]
+terrain_glb = "terrain.glb"
+albedo_texture = "albedo.png"

@@ -1,0 +1,2 @@
+# Generated/minified browser bundles contain intentional shader whitespace.
+src/roboracer_sim/replay/static/assets/*.js -whitespace

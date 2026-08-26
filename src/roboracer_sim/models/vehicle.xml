@@ -1,0 +1,210 @@
+<mujoco model="roboracer_vehicle">
+  <!--
+    Reusable vehicle definition.  The compiler, integration option, and terrain
+    belong to the scene that includes this file.  model.py renders this same
+    definition into generated track scenes and supplies the mesh assets through
+    MuJoCo's virtual file system.
+  -->
+  <asset>
+    <mesh name="chassis_mesh" file="chassis.stl"/>
+    <mesh name="shock_lower_mesh" file="shock_lower.stl"/>
+    <mesh name="shock_upper_mesh" file="shock_upper.stl"/>
+    <mesh name="steer_joint_mesh" file="steer_joint.stl"/>
+    <mesh name="shock_lower_mirror_mesh" file="shock_lower_mirror.stl"/>
+    <mesh name="shock_upper_mirror_mesh" file="shock_upper_mirror.stl"/>
+    <mesh name="steer_joint_mirror_mesh" file="steer_joint_mirror.stl"/>
+    <mesh name="suspension_arm_lower_mesh" file="suspension_arm_lower.stl"/>
+    <mesh name="suspension_arm_upper_mesh" file="suspension_arm_upper.stl"/>
+    <mesh name="suspension_arm_lower_mirror_mesh" file="suspension_arm_lower_mirror.stl"/>
+    <!-- The legacy mirrored upper-arm STL is truncated in Z. Compile a true
+         mirror from the complete original so left/right visuals stay paired. -->
+    <mesh name="suspension_arm_upper_mirror_mesh" file="suspension_arm_upper.stl"
+          scale="1 -1 1"/>
+  </asset>
+
+  <default>
+    <default class="vehicle_visual">
+      <!-- Visual geometry must never alter an explicitly calibrated inertia. -->
+      <geom group="2" contype="0" conaffinity="0" mass="0"/>
+    </default>
+    <default class="vehicle_collision">
+      <!-- Passive colliders accept terrain/obstacle bit 1 but do not collide
+           with each other, preventing wheel/chassis self-contact. -->
+      <geom group="3" contype="0" conaffinity="1" rgba="0 0 0 0" mass="0"/>
+    </default>
+    <default class="vehicle_steering">
+      <!-- Front-wheel range includes the Ackermann inner-wheel excursion. -->
+      <joint type="hinge" axis="0 0 1" limited="true" range="-0.50 0.50"
+             frictionloss="0.01" damping="0.08" armature="0.0002"/>
+    </default>
+    <default class="vehicle_suspension">
+      <joint type="slide" axis="0 0 1" limited="true" range="-0.025 0.025"
+             stiffness="4000" damping="250" armature="0.01"/>
+    </default>
+    <default class="vehicle_wheel_hinge">
+      <!-- +Y axle rotation produces forward (+X) no-slip chassis velocity. -->
+      <joint type="hinge" axis="0 1 0" limited="false"
+             frictionloss="0.001" damping="0.01" armature="0.002"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <!-- Scene builders replace this legacy-safe spawn with the selected track spawn. -->
+    <body name="chassis" pos="0 -1 2" quat="1 0 0 0">
+      <freejoint name="chassis_free"/>
+      <inertial pos="0 0 0.10" mass="5.0" diaginertia="0.06 0.15 0.16"/>
+
+      <camera name="third_person" mode="fixed" pos="-2 0 1"
+              xyaxes="0 -1 0 0.374 0 0.919"/>
+      <camera name="first_person" mode="fixed" pos="0.20 0 0.32"
+              xyaxes="0 -1 0 0.12 0 1"/>
+      <site name="imu" pos="-0.005 0 0.165"/>
+
+      <geom name="chassis_visual" class="vehicle_visual" type="mesh"
+            mesh="chassis_mesh" pos="0 0 -0.18"/>
+      <geom name="chassis_collision" class="vehicle_collision" type="box"
+            size="0.28 0.10 0.08" pos="0 0 0.15"/>
+
+      <!-- A single command joint gives the policy one steering control. -->
+      <body name="steering_command_body" pos="0.1385 0 0.0488">
+        <joint class="vehicle_steering" name="steering_command" range="-0.38 0.38"/>
+        <inertial pos="0 0 0" mass="0.01" diaginertia="1e-5 1e-5 1e-5"/>
+      </body>
+
+      <body name="suspension_fl" pos="0.24 0.22 0.0488">
+        <joint class="vehicle_suspension" name="wheel_fl_suspension"/>
+        <inertial pos="0 0 0" mass="0.08" diaginertia="0.0003 0.0003 0.0003"/>
+        <!-- The left CAD meshes were authored under a 180-degree body rotation
+             in the legacy model. Fold that transform into visuals only so the
+             repaired wheel and joint axes remain symmetric for MJX/Warp. -->
+        <geom class="vehicle_visual" type="mesh" mesh="suspension_arm_lower_mesh"
+              pos="-0.26 -0.22 -0.26" quat="0 0 0 1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="suspension_arm_upper_mesh"
+              pos="-0.26 -0.22 -0.26" quat="0 0 0 1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="steer_joint_mesh"
+              pos="-0.26 -0.22 -0.26" quat="0 0 0 1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="shock_lower_mesh"
+              pos="-0.22 -0.22 -0.26"/>
+        <geom class="vehicle_visual" type="mesh" mesh="shock_upper_mesh"
+              pos="-0.22 -0.22 -0.26"/>
+        <body name="wheel_fl_steer_link">
+          <joint class="vehicle_steering" name="wheel_fl_steering"/>
+          <inertial pos="0 0 0" mass="0.04" diaginertia="0.0001 0.0001 0.0001"/>
+          <body name="wheel_fl">
+            <joint class="vehicle_wheel_hinge" name="wheel_fl_throttle"/>
+            <inertial pos="0 0 0" mass="0.45" diaginertia="0.0015 0.00225 0.0015"/>
+            <geom name="wheel_fl_visual" class="vehicle_visual" type="cylinder"
+                  size="0.10 0.05" quat="0.7071067812 0.7071067812 0 0" rgba="0.03 0.03 0.03 1"/>
+            <geom name="wheel_fl_collision" class="vehicle_collision" type="capsule"
+                  size="0.10" fromto="0 -0.05 0 0 0.05 0" friction="1 0.005 0.0001"/>
+          </body>
+        </body>
+      </body>
+
+      <body name="suspension_fr" pos="0.24 -0.22 0.0488">
+        <joint class="vehicle_suspension" name="wheel_fr_suspension"/>
+        <inertial pos="0 0 0" mass="0.08" diaginertia="0.0003 0.0003 0.0003"/>
+        <geom class="vehicle_visual" type="mesh" mesh="suspension_arm_lower_mirror_mesh" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="suspension_arm_upper_mirror_mesh" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="steer_joint_mirror_mesh" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="shock_lower_mirror_mesh" pos="-0.22 0.22 -0.26"/>
+        <geom class="vehicle_visual" type="mesh" mesh="shock_upper_mirror_mesh" pos="-0.22 0.22 -0.26"/>
+        <body name="wheel_fr_steer_link">
+          <joint class="vehicle_steering" name="wheel_fr_steering"/>
+          <inertial pos="0 0 0" mass="0.04" diaginertia="0.0001 0.0001 0.0001"/>
+          <body name="wheel_fr">
+            <joint class="vehicle_wheel_hinge" name="wheel_fr_throttle"/>
+            <inertial pos="0 0 0" mass="0.45" diaginertia="0.0015 0.00225 0.0015"/>
+            <geom name="wheel_fr_visual" class="vehicle_visual" type="cylinder"
+                  size="0.10 0.05" quat="0.7071067812 0.7071067812 0 0" rgba="0.03 0.03 0.03 1"/>
+            <geom name="wheel_fr_collision" class="vehicle_collision" type="capsule"
+                  size="0.10" fromto="0 -0.05 0 0 0.05 0" friction="1 0.005 0.0001"/>
+          </body>
+        </body>
+      </body>
+
+      <body name="suspension_bl" pos="-0.24 0.22 0.0488">
+        <joint class="vehicle_suspension" name="wheel_bl_suspension"/>
+        <inertial pos="0 0 0" mass="0.08" diaginertia="0.0003 0.0003 0.0003"/>
+        <geom class="vehicle_visual" type="mesh" mesh="suspension_arm_lower_mesh"
+              pos="-0.26 -0.22 -0.26" quat="0 0 0 1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="suspension_arm_upper_mesh"
+              pos="-0.26 -0.22 -0.26" quat="0 0 0 1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="steer_joint_mesh"
+              pos="-0.26 -0.22 -0.26" quat="0 0 0 1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="shock_lower_mesh"
+              pos="-0.22 -0.22 -0.26"/>
+        <geom class="vehicle_visual" type="mesh" mesh="shock_upper_mesh"
+              pos="-0.22 -0.22 -0.26"/>
+        <body name="wheel_bl">
+          <joint class="vehicle_wheel_hinge" name="wheel_bl_throttle"/>
+          <inertial pos="0 0 0" mass="0.45" diaginertia="0.0015 0.00225 0.0015"/>
+          <geom name="wheel_bl_visual" class="vehicle_visual" type="cylinder"
+                size="0.10 0.05" quat="0.7071067812 0.7071067812 0 0" rgba="0.03 0.03 0.03 1"/>
+          <geom name="wheel_bl_collision" class="vehicle_collision" type="capsule"
+                size="0.10" fromto="0 -0.05 0 0 0.05 0" friction="1 0.005 0.0001"/>
+        </body>
+      </body>
+
+      <body name="suspension_br" pos="-0.24 -0.22 0.0488">
+        <joint class="vehicle_suspension" name="wheel_br_suspension"/>
+        <inertial pos="0 0 0" mass="0.08" diaginertia="0.0003 0.0003 0.0003"/>
+        <geom class="vehicle_visual" type="mesh" mesh="suspension_arm_lower_mirror_mesh" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="suspension_arm_upper_mirror_mesh" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="steer_joint_mirror_mesh" pos="-0.26 0.22 -0.26" quat="0 0 0 -1"/>
+        <geom class="vehicle_visual" type="mesh" mesh="shock_lower_mirror_mesh" pos="-0.22 0.22 -0.26"/>
+        <geom class="vehicle_visual" type="mesh" mesh="shock_upper_mirror_mesh" pos="-0.22 0.22 -0.26"/>
+        <body name="wheel_br">
+          <joint class="vehicle_wheel_hinge" name="wheel_br_throttle"/>
+          <inertial pos="0 0 0" mass="0.45" diaginertia="0.0015 0.00225 0.0015"/>
+          <geom name="wheel_br_visual" class="vehicle_visual" type="cylinder"
+                size="0.10 0.05" quat="0.7071067812 0.7071067812 0 0" rgba="0.03 0.03 0.03 1"/>
+          <geom name="wheel_br_collision" class="vehicle_collision" type="capsule"
+                size="0.10" fromto="0 -0.05 0 0 0.05 0" friction="1 0.005 0.0001"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <equality>
+    <!-- Fourth-order Ackermann expansions for wheelbase=.48 m, track=.44 m. -->
+    <joint name="ackermann_left" joint1="wheel_fl_steering" joint2="steering_command"
+           polycoef="0 1 0.4583333333 0.2100694444 -0.0564959491"
+           solref="0.005 1" solimp="0.99 0.999 0.0001"/>
+    <joint name="ackermann_right" joint1="wheel_fr_steering" joint2="steering_command"
+           polycoef="0 1 -0.4583333333 0.2100694444 0.0564959491"
+           solref="0.005 1" solimp="0.99 0.999 0.0001"/>
+  </equality>
+
+  <tendon/>
+
+  <actuator>
+    <!-- kp=100 is deliberately below the discrete-time instability observed
+         with the legacy 1000 N m/rad servo at a 2 ms physics step. -->
+    <position name="steering_position" joint="steering_command" kp="100"
+              ctrllimited="true" ctrlrange="-0.38 0.38"
+              forcelimited="true" forcerange="-100 100"/>
+    <!-- Four wheel actuators preserve the public two-value action while each
+         wheel's collision friction is set from its sampled track surface. -->
+    <velocity name="target_speed_fl" joint="wheel_fl_throttle" kv="10" gear="0.1"
+              ctrllimited="true" ctrlrange="-2 5"
+              forcelimited="true" forcerange="-7.5 7.5"/>
+    <velocity name="target_speed_fr" joint="wheel_fr_throttle" kv="10" gear="0.1"
+              ctrllimited="true" ctrlrange="-2 5"
+              forcelimited="true" forcerange="-7.5 7.5"/>
+    <velocity name="target_speed_bl" joint="wheel_bl_throttle" kv="10" gear="0.1"
+              ctrllimited="true" ctrlrange="-2 5"
+              forcelimited="true" forcerange="-7.5 7.5"/>
+    <velocity name="target_speed_br" joint="wheel_br_throttle" kv="10" gear="0.1"
+              ctrllimited="true" ctrlrange="-2 5"
+              forcelimited="true" forcerange="-7.5 7.5"/>
+  </actuator>
+
+  <sensor>
+    <accelerometer name="accelerometer" site="imu"/>
+    <gyro name="gyro" site="imu"/>
+    <velocimeter name="velocimeter" site="imu"/>
+    <framepos name="chassis_position" objtype="body" objname="chassis"/>
+    <framequat name="chassis_orientation" objtype="body" objname="chassis"/>
+  </sensor>
+</mujoco>

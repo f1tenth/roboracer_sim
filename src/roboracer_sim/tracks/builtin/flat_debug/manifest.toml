@@ -1,0 +1,103 @@
+schema_version = 1
+id = "flat_debug"
+version = "1.0.0"
+display_name = "Flat Debug Oval"
+description = "A flat, forgiving oval for deterministic physics and training smoke tests."
+license = "MIT"
+tags = ["flat", "debug", "generated"]
+
+[coordinate]
+handedness = "right"
+up_axis = "+z"
+forward_axis = "+x"
+quaternion_order = "wxyz"
+grid_origin = "lower_left"
+row_axis = "+y"
+column_axis = "+x"
+length_unit = "m"
+
+[bounds]
+x = [-11.5, 11.5]
+y = [-7.5, 7.5]
+z = [0.0, 0.0]
+
+[grid]
+shape = [97, 129]
+
+[reference]
+samples = 256
+half_width = 1.5
+target_speed = 7.0
+
+[generator]
+kind = "flat_oval"
+radii = [8.0, 4.0]
+shoulder_width = 0.75
+road_surface_id = 0
+shoulder_surface_id = 2
+outside_surface_id = 3
+
+[start_gate]
+name = "start_finish"
+reference_fraction = 0.0
+half_width = 1.75
+half_height = 1.0
+
+[[checkpoints]]
+name = "quarter"
+reference_fraction = 0.25
+half_width = 1.75
+half_height = 1.0
+
+[[checkpoints]]
+name = "half"
+reference_fraction = 0.5
+half_width = 1.75
+half_height = 1.0
+
+[[checkpoints]]
+name = "three_quarter"
+reference_fraction = 0.75
+half_width = 1.75
+half_height = 1.0
+
+[[spawns]]
+name = "default"
+reference_fraction = 0.02
+clearance = 0.12
+
+[[surfaces]]
+id = 0
+name = "asphalt"
+traction_scale = 1.0
+rolling_resistance = 0.015
+off_track = false
+color_rgb = [72, 76, 82]
+
+[[surfaces]]
+id = 1
+name = "packed_dirt"
+traction_scale = 0.72
+rolling_resistance = 0.045
+off_track = false
+color_rgb = [137, 101, 65]
+
+[[surfaces]]
+id = 2
+name = "gravel_shoulder"
+traction_scale = 0.55
+rolling_resistance = 0.08
+off_track = true
+color_rgb = [137, 127, 108]
+
+[[surfaces]]
+id = 3
+name = "grass"
+traction_scale = 0.40
+rolling_resistance = 0.12
+off_track = true
+color_rgb = [66, 112, 54]
+
+[browser]
+terrain_glb = "terrain.glb"
+albedo_texture = "albedo.png"

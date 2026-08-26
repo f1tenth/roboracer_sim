@@ -1,0 +1,31 @@
+{
+  "name": "@roboracer-sim/replay-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && vite build",
+    "preview": "vite preview",
+    "test": "npm run test:runtime && npm run test:dist",
+    "test:runtime": "vitest run",
+    "test:dist": "node --test tests/*.test.mjs",
+    "test:browser": "playwright test"
+  },
+  "dependencies": {
+    "three": "0.180.0",
+    "uplot": "1.6.31"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.55.0",
+    "@types/node": "24.3.0",
+    "@types/three": "0.180.0",
+    "happy-dom": "20.11.6",
+    "typescript": "5.9.2",
+    "vite": "7.3.6",
+    "vitest": "4.1.11"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}

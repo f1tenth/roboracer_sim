@@ -1,0 +1,1 @@
+"""Training example tests."""

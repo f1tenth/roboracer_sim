@@ -1,0 +1,116 @@
+schema_version = 1
+id = "offroad_3d"
+version = "1.0.0"
+display_name = "Ridgeline Off-Road Loop"
+description = "A distinct procedural dirt loop with elevation, changing bank, and rough off-track terrain."
+license = "MIT"
+tags = ["3d", "offroad", "banked", "generated"]
+
+[coordinate]
+handedness = "right"
+up_axis = "+z"
+forward_axis = "+x"
+quaternion_order = "wxyz"
+grid_origin = "lower_left"
+row_axis = "+y"
+column_axis = "+x"
+length_unit = "m"
+
+[bounds]
+x = [-12.5, 12.5]
+y = [-9.0, 9.0]
+z = [-1.5, 2.5]
+
+[grid]
+shape = [129, 161]
+
+[reference]
+samples = 320
+half_width = 1.55
+target_speed = 5.0
+
+[generator]
+kind = "offroad_loop"
+seed = 7401
+bank_degrees = 8.0
+roughness = 0.06
+shoulder_width = 1.0
+road_surface_id = 1
+shoulder_surface_id = 2
+outside_surface_id = 3
+
+[start_gate]
+name = "start_finish"
+reference_fraction = 0.0
+half_width = 1.85
+half_height = 1.1
+
+[[checkpoints]]
+name = "ridge_entry"
+reference_fraction = 0.2
+half_width = 1.85
+half_height = 1.1
+
+[[checkpoints]]
+name = "high_point"
+reference_fraction = 0.42
+half_width = 1.85
+half_height = 1.1
+
+[[checkpoints]]
+name = "ravine"
+reference_fraction = 0.66
+half_width = 1.85
+half_height = 1.1
+
+[[checkpoints]]
+name = "home_stretch"
+reference_fraction = 0.84
+half_width = 1.85
+half_height = 1.1
+
+[[spawns]]
+name = "default"
+reference_fraction = 0.02
+clearance = 0.12
+
+[[spawns]]
+name = "ridge"
+reference_fraction = 0.38
+clearance = 0.12
+
+[[surfaces]]
+id = 0
+name = "asphalt"
+traction_scale = 1.0
+rolling_resistance = 0.015
+off_track = false
+color_rgb = [72, 76, 82]
+
+[[surfaces]]
+id = 1
+name = "packed_dirt"
+traction_scale = 0.72
+rolling_resistance = 0.045
+off_track = false
+color_rgb = [137, 101, 65]
+
+[[surfaces]]
+id = 2
+name = "loose_gravel"
+traction_scale = 0.52
+rolling_resistance = 0.085
+off_track = true
+color_rgb = [137, 127, 108]
+
+[[surfaces]]
+id = 3
+name = "rough_grass"
+traction_scale = 0.38
+rolling_resistance = 0.14
+off_track = true
+color_rgb = [66, 112, 54]
+
+[browser]
+terrain_glb = "terrain.glb"
+albedo_texture = "albedo.png"

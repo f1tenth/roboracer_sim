@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  MUJOCO_GL: egl
+  XLA_PYTHON_CLIENT_PREALLOCATE: "false"
+
+jobs:
+  package-and-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+          cache: npm
+          cache-dependency-path: src/roboracer_sim/replay/frontend/package-lock.json
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.5"
+          enable-cache: true
+      - run: uv python install 3.13
+      - run: uv sync --locked --extra dev --extra training --extra viewer
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - name: Build production replay assets before packaging
+        working-directory: src/roboracer_sim/replay/frontend
+        run: npm ci && npm run build
+      - run: uv build
+      - name: Verify wheel includes simulation and browser track assets
+        run: |
+          uv run python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          wheel = next(Path("dist").glob("*.whl"))
+          with ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+          required = {
+              f"roboracer_sim/tracks/builtin/{track_id}/{asset}"
+              for track_id in ("flat_debug", "repaired_terrain", "offroad_3d")
+              for asset in ("manifest.toml", "terrain.glb", "albedo.png")
+          }
+          required |= {
+              "roboracer_sim/models/vehicle.xml",
+              "roboracer_sim/replay/static/index.html",
+              "roboracer_sim/replay/static/vite-manifest.json",
+          }
+          missing = sorted(required - names)
+          assert not missing, f"wheel is missing package data: {missing}"
+          static_assets = {
+              name
+              for name in names
+              if name.startswith("roboracer_sim/replay/static/assets/")
+          }
+          assert any(name.endswith(".js") for name in static_assets)
+          assert any(name.endswith(".css") for name in static_assets)
+          assert not any("node_modules/" in name for name in names)
+          assert not any(name.endswith(".map") for name in names)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-distributions
+          path: dist/
+
+  cpu-mjx:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.5"
+          enable-cache: true
+      - run: uv python install 3.13
+      - run: uv sync --locked --extra dev
+      - name: Public API and CPU MJX acceptance
+        run: >-
+          uv run pytest
+          tests/test_public_api.py
+          tests/test_vehicle_model.py
+          tests/test_vehicle_mujoco.py
+          tests/tracks
+          tests/envs
+          -m "not gpu"
+          --durations=20
+
+  training-replay-viewer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.19.0"
+          cache: npm
+          cache-dependency-path: src/roboracer_sim/replay/frontend/package-lock.json
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.12.5"
+          enable-cache: true
+      - run: uv python install 3.13
+      - run: uv sync --locked --extra dev --extra training --extra viewer
+      - name: Type-check and build the Vite replay application
+        working-directory: src/roboracer_sim/replay/frontend
+        run: npm ci && npm run build && npm test
+      - name: Install pinned Chromium for replay acceptance tests
+        working-directory: src/roboracer_sim/replay/frontend
+        run: npx playwright install --with-deps chromium
+      - name: Run replay acceptance tests in headless Chromium
+        working-directory: src/roboracer_sim/replay/frontend
+        run: npm run test:browser
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: replay-browser-test-results
+          path: |
+            src/roboracer_sim/replay/frontend/playwright-report/
+            src/roboracer_sim/replay/frontend/test-results/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Training and replay smoke tests
+        run: >-
+          uv run pytest
+          tests/training
+          tests/replay
+          -m "not gpu and not slow"
+          --durations=20
+      - name: PPO and SAC real-MJX updates and learning sanity
+        run: >-
+          uv run pytest
+          tests/training/test_mjx_training_smoke.py
+          tests/training/test_learning_sanity.py
+          -m slow
+          --durations=10
+      - name: Packaged frontend contract
+        run: uv run pytest tests/replay/test_frontend_contract.py -q
