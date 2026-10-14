@@ -196,6 +196,7 @@ def test_distinct_environment_routes_training_evaluation_replay_and_metadata(
         "mode": "authored",
         "reference_fraction_span": 1.0,
         "reference_fraction_start": 0.0,
+        "road_heading_mode": "forward",
     }
     replay = RolloutStore(tmp_path / "replays").latest()
     assert replay is not None

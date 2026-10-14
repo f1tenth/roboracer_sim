@@ -87,7 +87,7 @@ def test_dependency_versions_are_exact_and_built_output_is_local() -> None:
         assert "https://cdn.jsdelivr.net" not in path.read_text(encoding="utf-8")
 
 
-def test_frontend_typechecks_and_builds_when_node_modules_are_available() -> None:
+def test_frontend_typechecks_and_builds_when_node_modules_are_available(tmp_path: Path) -> None:
     if shutil.which("npm") is None or not (FRONTEND / "node_modules").is_dir():
         pytest.skip("run npm ci in replay/frontend to enable frontend build coverage")
     result = subprocess.run(
@@ -99,12 +99,25 @@ def test_frontend_typechecks_and_builds_when_node_modules_are_available() -> Non
     )
     assert "tsc --noEmit" in result.stdout
     assert "built in" in result.stdout
-    runtime = subprocess.run(
-        ["npm", "test"],
+    report_path = tmp_path / "vitest.json"
+    subprocess.run(
+        ["npm", "run", "test:runtime", "--", "--reporter=json", f"--outputFile={report_path}"],
         cwd=FRONTEND,
         check=True,
         capture_output=True,
         text=True,
     )
-    assert re.search(r"Test Files\s+\d+ passed", runtime.stdout)
-    assert re.search(r"Tests\s+\d+ passed", runtime.stdout)
+    # CI reporters and ANSI colors change human-readable summaries. Validate
+    # the machine-readable results, including that tests actually ran.
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["success"] is True
+    assert report["numTotalTests"] > 0
+    assert report["numPassedTests"] == report["numTotalTests"]
+    assert report["numFailedTests"] == 0
+    subprocess.run(
+        ["npm", "run", "test:dist"],
+        cwd=FRONTEND,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
