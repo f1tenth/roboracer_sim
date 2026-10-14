@@ -13,7 +13,10 @@ permissions:
   contents: read
 
 env:
-  MUJOCO_GL: egl
+  # CPU physics and browser replay tests do not use MuJoCo's OpenGL renderer.
+  # Hosted runners may lack libEGL; GPU rendering is covered by gpu.yml.
+  MUJOCO_GL: disable
+  JAX_PLATFORMS: cpu
   XLA_PYTHON_CLIENT_PREALLOCATE: "false"
 
 jobs:
@@ -97,6 +100,7 @@ jobs:
         run: >-
           uv run pytest
           tests/test_public_api.py
+          tests/test_headless_import.py
           tests/test_vehicle_model.py
           tests/test_vehicle_mujoco.py
           tests/tracks
