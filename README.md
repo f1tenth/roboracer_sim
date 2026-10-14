@@ -1,12 +1,12 @@
 # RoboRacer Sim
 
 RoboRacer Sim is a MuJoCo racing simulator with a functional JAX/MJX training
-API, native MuJoCo-Warp vision batches, versioned 3D track bundles, lap timing,
+API, functional MJX-Warp vision batches, versioned 3D track bundles, lap timing,
 local rollout persistence, and a synchronized Three.js replay viewer.
 
 The first release models one car per world. A track is static for a compiled
 batch: parallel worlds can have independent keys and actions, but they cannot
-mix maps inside one `vmap` or Warp `nworld` allocation.
+mix maps inside one state-environment `vmap` or fixed MJX-Warp batch.
 
 ## Install
 
@@ -16,7 +16,7 @@ Python 3.13 is required. The lockfile is the reproducible development path:
 uv sync --locked --extra dev --extra viewer --extra training
 ```
 
-For native Warp rendering on Linux with an NVIDIA CUDA 13-capable driver:
+For functional MJX-Warp rendering on Linux with an NVIDIA CUDA 13-capable driver:
 
 ```bash
 uv sync --locked --extra cuda --extra viewer --extra training
@@ -30,6 +30,11 @@ The extras are intentionally separate:
 - `viewer`: FastAPI/Uvicorn replay server
 - `wandb`: optional experiment logging
 - `notebook` and `dev`: interactive and contributor tools
+
+The accelerator lock pins JAX/JAXlib/CUDA plugin/PJRT 0.11.1, MuJoCo/MJX/
+MJWarp 3.12.0, Warp 1.16.0, Optax 0.2.6, and Flax 0.12.9. Flax 0.12.5 is
+not usable with JAX 0.11.1 because it still calls the removed
+`jax.core.get_opaque_trace_state` API; 0.12.9 is the compatible patch release.
 
 ## Functional MJX API
 
@@ -80,30 +85,76 @@ ordered, forward checkpoint crossings followed by a forward start-gate crossing.
 Collision, rollover, invalid numeric state, or sustained off-track driving can
 end a session early.
 
-## Native Warp vision batches
+## Functional MJX-Warp vision batches
 
 Image observations select `WarpVisionBatchEnv`; this backend owns one native
-MuJoCo-Warp `nworld` allocation and must not be wrapped in `jax.vmap`.
+MJX-Warp world batch and must not be wrapped in an additional `jax.vmap`.
+Its public state is explicit and functional even though the leading world count
+is fixed when the environment is built.
 
 ```python
-import numpy as np
+import jax
+import jax.numpy as jnp
 
-from roboracer_sim import EnvConfig, ObservationConfig, make
+from roboracer_sim import EnvConfig, ObservationConfig, WarpExecutionConfig, make
 
 env = make(
     EnvConfig(
-        observation=ObservationConfig(mode="rgbd", width=128, height=128),
+        observation=ObservationConfig(
+            mode="rgbd",
+            width=128,
+            height=128,
+            array_backend="jax",
+        ),
+        warp_execution=WarpExecutionConfig(graph_mode="warp"),
         warp_batch_size=16,
     )
 )
-observation, state = env.reset(0)
-observation, state, reward, done, info = env.step(1, state, np.zeros((16, 2), dtype=np.float32))
+key = jax.random.key(0)
+observation, state = env.reset(key)
+key, step_key = jax.random.split(key)
+observation, state, reward, done, info = env.step(
+    step_key,
+    state,
+    jnp.zeros((16, 2), dtype=jnp.float32),
+)
 ```
 
 RGB is HWC `uint8`, depth is metric HWC `float32` with one channel, and compact
 proprioception is batched alongside it. Modes are `rgb`, `depth`, and `rgbd`;
-128×128 is the default. Warp vision requires Linux/NVIDIA. MJX state tests and
-training smokes run on CPU.
+128×128 is the default. Physics, token-ordered rendering, and time stepping are
+compiled together through JAX FFI: the environment owns the internal world
+`vmap`, while callers or the trainer use `lax.scan` over time. Warp vision
+requires Linux/NVIDIA. MJX state tests and training smokes run on CPU.
+
+For accelerator-resident terrain observations, select the dedicated camera and
+JAX array boundary:
+
+```python
+vision = ObservationConfig(
+    mode="depth",
+    camera="terrain_depth",
+    width=96,
+    height=64,
+    depth_min=0.1,
+    depth_max=4.0,
+    array_backend="jax",
+)
+```
+
+`reset_where(key, state, mask)` resets selected native worlds without advancing
+the others. `privileged_observation(state)` supplies the local state vector used
+by an asymmetric training critic; it is not an actor input. With
+`array_backend="jax"`, observations, rewards, done flags, telemetry, and
+privileged observations stay on the selected CUDA device. The default NumPy
+boundary preserves interactive compatibility and intentionally synchronizes
+array leaves to the host, so it should not be used for training.
+
+Direct `graph_mode="warp"` is the default and avoids staging copies. Explicit
+`"warp_staged"` and `"warp_staged_ex"` modes can stabilize CUDA graph pointers
+at the cost of device-to-device copies and extra memory; select them only after
+profiling or to diagnose repeated graph capture. The unsupported MJWarp `JAX`
+graph mode is not part of the public configuration.
 
 ## Tracks and terrain
 
@@ -114,6 +165,12 @@ The stable built-in registry contains:
   repaired
 - `offroad_3d`: a distinct procedural loop with elevation, banking, roughness,
   variable target speeds, and multiple surfaces
+- `rock_garden`: a non-oval technical circuit with alternating hairpins,
+  substantial elevation change, washboard, ruts, off-camber terrain, and
+  avoidable rocky line-choice obstacles
+- `rock_garden_v2`: a separate 113-by-129 extreme variant with at least 3×
+  local obstacle relief, pervasive in-road undulation, tire-diameter boulders,
+  a vehicle-width bypass, and recalibrated loose-rock traction
 
 Selection accepts a registry ID, an external bundle path, or a materialized
 `TrackSpec`:
@@ -183,7 +240,10 @@ The viewer selects the newest completed run, starts at frame zero, autoplays at
 1× simulated time, and stops at the end unless loop is enabled. The same player
 can select historical runs and offers seek, single-step, restart, 0.25–4× speed,
 chase/driver/orbit/top-down cameras, trail/overlay controls, downloads, and
-cursor-synchronized metrics. The packaged TypeScript/Vite bundle contains pinned
+cursor-synchronized metrics. Vision-policy replays additionally show the current
+downward depth input in a playhead-synchronized viewport; older rollouts without
+recorded depth retain full playback with an explicit not-recorded state. The
+packaged TypeScript/Vite bundle contains pinned
 Three.js and uPlot versions, so playback does not depend on a runtime CDN. Set
 `ROBORACER_SIM_ROLLOUT_DIR` to change the default local history directory. See
 [Replay integration](docs/replay.md). Older/custom replays without the vehicle
@@ -208,14 +268,15 @@ critics and targets, learned temperature, and an on-device replay buffer. These
 are deterministic runnable examples and smoke-test references, not converged
 checkpoints or performance claims.
 
-Warp rollout/encoder/inference smoke (vision training is outside this release):
+Device-resident RGB, depth, and RGB-D encoder/inference smoke:
 
 ```bash
 uv run python -m roboracer_sim.training.vision \
   --track repaired_terrain --mode rgbd --batch-size 4 --resolution 128
 ```
 
-Equivalent thin scripts live in `examples/`.
+Equivalent thin scripts live in `examples/`. See [training](docs/training.md)
+for state-policy training and the pure-pursuit baseline.
 
 A curated full-run reference checkpoint for `repaired_terrain` 1.1.1 is included
 under

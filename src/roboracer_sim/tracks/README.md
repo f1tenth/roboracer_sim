@@ -16,7 +16,8 @@ arrays = track.to_jax()
 surface_ids = arrays.surface_labels
 ```
 
-The packaged IDs are `flat_debug`, `repaired_terrain`, and `offroad_3d`.
+The packaged IDs are `flat_debug`, `repaired_terrain`, `offroad_3d`,
+`rock_garden`, and `rock_garden_v2`.
 Packaged IDs cannot be shadowed by an environment registry entry, though an
 explicit path always loads that exact path. Generated built-ins are materialized
 directly in memory and do not write a cache.

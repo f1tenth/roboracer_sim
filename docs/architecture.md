@@ -10,9 +10,9 @@ EnvConfig + TrackSpec
         |
       make()
        / \
-MJX state  Warp vision
-jit(vmap)  native nworld
-       \   /
+MJX-JAX state  MJX-Warp vision
+external vmap   fixed native batch
+       \       /
  EnvState / StepInfo / reward and lap semantics
         |
 optional atomic RolloutWriter -> local FastAPI + Three.js replay
@@ -25,10 +25,32 @@ and `step(key, state, action)` can therefore be closed over by `jit`, `vmap`, an
 that returns a fresh state only after exposing the terminal observation, state,
 step telemetry, and lap summary in `AutoResetInfo`.
 
-`WarpVisionBatchEnv` is intentionally imperative. MuJoCo-Warp allocates all
-worlds together with `nworld=batch_size`; its state and observations have a
-leading batch dimension and actions must be `(batch_size, 2)`. Wrapping it in
-`jax.vmap` would create the wrong abstraction and is unsupported.
+`WarpVisionBatchEnv` has the same explicit-state discipline, but its leading
+world dimension is fixed by `warp_batch_size` when the MJX-Warp model and render
+context are built. Callers must not wrap this environment in another `vmap`.
+The implementation owns the one internal world `vmap`, compiles physics and
+rendering through the JAX FFI, and scans time inside the compiled rollout. The
+result is one functional carry containing MJX-Warp data and task state;
+no mutable Python-owned simulation object advances between steps.
+
+MJX 3.12 renderer calls are token ordered. The updated `Data` returned by
+`refit_bvh` and `render` is threaded into the next operation and through the
+time scan, preventing XLA from moving renders across BVH updates. Render context
+shape and native world count are static for a compiled batch.
+
+`WarpExecutionConfig.graph_mode="warp"` is the default. Direct `WARP` mode
+passes XLA buffer pointers to Warp and avoids staging copies. The explicit
+`"warp_staged"` and `"warp_staged_ex"` modes trade extra device-to-device copies
+and memory for stable graph-capture pointers. They are diagnostic/tuning
+options, not automatic fallbacks. MJWarp's `JAX` graph mode is intentionally not
+exposed because it cannot contain the child graph nodes used by MJX-Warp.
+
+`ObservationConfig(array_backend="jax")` is the training boundary: depth,
+proprioception, rewards, done flags, telemetry, privileged critic observations,
+and state remain JAX arrays on the selected accelerator. The default
+`array_backend="numpy"` is a compatibility boundary for interactive and legacy
+callers and intentionally synchronizes/materializes public array leaves on the
+host. It is not the vision-training path.
 
 ## Model and task invariants
 
@@ -58,8 +80,10 @@ leading batch dimension and actions must be `(batch_size, 2)`. Wrapping it in
   checkpoint can advance. Reverse crossings and start-line oscillation cannot
   increment a lap; a premature forward start crossing starts a fresh attempt.
 - Default episodes are 120-second timed sessions and can contain multiple laps.
-  Lap-time reward is emitted only for a valid completion. Collision and rollover
-  penalties dominate the largest one-step progress/lap shaping combination.
+  Lap-time reward is emitted only for a valid completion. On collision,
+  rollover, sustained off-road behavior, or an unrecoverable state, every
+  positive-capable shaping term is masked before exactly one strictly negative
+  terminal impulse is applied by deterministic precedence.
 
 ## Observation and telemetry contract
 
@@ -87,9 +111,11 @@ current/last/best lap times, plus all signed reward components. Authored target
 speeds are clipped to the configured vehicle command limit before observation
 and reward calculation, so speed-tracking error is always reachable.
 
-Warp observations use `VisionObservation`: optional `(B,H,W,3)` RGB `uint8`,
-optional `(B,H,W,1)` metric depth `float32`, and optional `(B,15)`
-proprioception. Rendering uses the configured first-person camera.
+MJX-Warp observations use `VisionObservation`: optional `(B,H,W,3)` RGB
+`uint8`, optional `(B,H,W,1)` metric depth `float32`, and optional `(B,15)`
+proprioception. The configurable cameras include the 32-degree downward
+`terrain_depth` camera. With the JAX boundary, every leaf stays on the
+same CUDA device as physics and policy inference.
 
 ## Test matrix
 
@@ -107,7 +133,11 @@ the public contract because JAX's dynamic solver loop is not reverse-mode
 differentiable.
 
 The `NVIDIA CUDA 13` workflow is manual because GitHub-hosted Linux runners do
-not expose a suitable GPU. A labeled self-hosted runner validates MuJoCo-Warp
-multiworld isolation and RGB/depth/RGB-D rendering at 64 and 128 pixels. An
-optional workflow input also runs MJX at 256 and 1,024 lanes. These checks assert
-shape, isolation, completion, and finite outputs—not hardware-specific timing.
+not expose a suitable GPU. A labeled self-hosted runner installs the exact lock,
+asserts the pinned JAX/MuJoCo/MJX/MJWarp/Warp versions, and validates functional
+MJX-Warp scans, token ordering, retained-frame immutability, masked resets,
+world isolation, and device-resident vision inference. Batches 1, 4, and 32 are
+regular correctness cases; the marked 128-world scan is a slower correctness
+case. An optional workflow input also runs MJX-JAX at 256 and 1,024 lanes. These
+checks assert shape, isolation, completion, device placement, and finite
+outputs—not hardware-specific steps-per-second thresholds.

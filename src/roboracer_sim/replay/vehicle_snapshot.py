@@ -34,6 +34,81 @@ class VehicleReplaySnapshot:
     viewer_config: Mapping[str, Any]
 
 
+def _configured_observation(config: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Return the serialized observation config, if a replay recorded one."""
+
+    direct = config.get("observation")
+    if isinstance(direct, Mapping):
+        return direct
+    environment = config.get("environment")
+    if isinstance(environment, Mapping):
+        nested = environment.get("observation")
+        if isinstance(nested, Mapping):
+            return nested
+    return {}
+
+
+def _camera_viewer_config(model: Any, config: Mapping[str, Any]) -> dict[str, Any]:
+    """Describe the selected fixed MJCF camera in chassis-local coordinates."""
+
+    observation = _configured_observation(config)
+    camera_name = observation.get("camera")
+    if not isinstance(camera_name, str) or not camera_name:
+        return {}
+    mujoco = _mujoco()
+    camera_id = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, camera_name))
+    if camera_id < 0:
+        return {}
+    chassis_id = int(
+        mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, MODEL_NAMES.chassis_body)
+    )
+    if chassis_id < 0 or int(model.cam_bodyid[camera_id]) != chassis_id:
+        # Replay vehicle poses are chassis poses. A camera below another moving
+        # body would require its articulation to be recorded separately.
+        return {}
+    quaternion = np.asarray(model.cam_quat[camera_id], dtype=np.float64)
+    rotation = np.empty(9, dtype=np.float64)
+    mujoco.mju_quat2Mat(rotation, quaternion)
+    rotation = rotation.reshape(3, 3)
+    forward = -rotation[:, 2]
+    up = rotation[:, 1]
+    try:
+        near = float(observation.get("depth_min", 0.1))
+    except (TypeError, ValueError):
+        near = 0.1
+    try:
+        far = float(observation.get("depth_max", 2.2))
+    except (TypeError, ValueError):
+        far = 2.2
+    if not math.isfinite(near) or near <= 0.0:
+        near = 0.1
+    if not math.isfinite(far) or far <= near:
+        far = max(near + 0.01, 2.2)
+    return {
+        "sensor_camera": {
+            "name": camera_name,
+            "position": _finite_vector(
+                model.cam_pos[camera_id],
+                length=3,
+                label=f"camera {camera_name!r} position",
+            ),
+            "forward": _finite_vector(
+                forward,
+                length=3,
+                label=f"camera {camera_name!r} forward",
+            ),
+            "up": _finite_vector(
+                up,
+                length=3,
+                label=f"camera {camera_name!r} up",
+            ),
+            "fovy": float(model.cam_fovy[camera_id]),
+            "near": near,
+            "far": far,
+        }
+    }
+
+
 def _mujoco() -> Any:
     try:
         import mujoco
@@ -366,13 +441,37 @@ def _joint_type_names(mujoco: Any) -> dict[int, str]:
     }
 
 
+def _is_vehicle_visual_geom(model: Any, geom_id: int, geom_name: str) -> bool:
+    """Select authored render geometry and reject every collision-proxy signal.
+
+    Group 2 is the model's public visual contract.  The additional collision,
+    alpha, and name checks deliberately overlap: a future MJCF edit that
+    accidentally assigns a proxy to group 2 must not make physics geometry
+    visible in immutable browser snapshots.
+    """
+
+    if int(model.geom_group[geom_id]) != 2:
+        return False
+    if int(model.geom_contype[geom_id]) != 0 or int(model.geom_conaffinity[geom_id]) != 0:
+        return False
+    rgba = np.asarray(model.geom_rgba[geom_id], dtype=np.float64)
+    if rgba.shape != (4,) or not np.isfinite(rgba).all() or float(rgba[3]) <= 0.0:
+        return False
+    collision_names = {
+        MODEL_NAMES.chassis_collision_geom,
+        *MODEL_NAMES.wheel_collision_geoms,
+    }
+    return geom_name not in collision_names and not geom_name.endswith("_collision")
+
+
 def vehicle_glb_bytes(model: Any) -> bytes:
     """Encode the compiled chassis visual hierarchy as a MuJoCo Z-up GLB.
 
-    Only group-2 mesh and cylinder geoms below the named chassis body are
-    exported.  The chassis node itself is placed at the origin because replay
-    frames supply its world pose; descendant body and geom transforms remain
-    the compiled MuJoCo local transforms.
+    Only visible, non-colliding group-2 mesh and cylinder geoms below the named
+    chassis body are exported.  Collision proxies are excluded independently
+    by group, contact flags, alpha, and name.  The chassis node itself is placed
+    at the origin because replay frames supply its world pose; descendant body
+    and geom transforms remain the compiled MuJoCo local transforms.
     """
 
     mujoco = _mujoco()
@@ -479,15 +578,17 @@ def vehicle_glb_bytes(model: Any) -> bytes:
     cylinder_type = int(mujoco.mjtGeom.mjGEOM_CYLINDER)
     for geom_id in range(int(model.ngeom)):
         body_id = int(model.geom_bodyid[geom_id])
-        if body_id not in vehicle_body_set or int(model.geom_group[geom_id]) != 2:
+        if body_id not in vehicle_body_set:
             continue
-        geom_type = int(model.geom_type[geom_id])
         geom_name = _name(
             model,
             mujoco.mjtObj.mjOBJ_GEOM,
             geom_id,
             "",
         )
+        if not _is_vehicle_visual_geom(model, geom_id, geom_name):
+            continue
+        geom_type = int(model.geom_type[geom_id])
         ordinal = body_geom_ordinals.get(body_id, 0)
         body_geom_ordinals[body_id] = ordinal + 1
         body_name = builder.nodes[body_nodes[body_id]]["extras"]["mujocoBody"]
@@ -584,7 +685,9 @@ def snapshot_vehicle_asset(
         source.write_bytes(vehicle_glb_bytes(model))
         vehicle = writer.add_asset(source, vehicle_path)
 
-    viewer_config = MappingProxyType({"viewer": {"vehicle_asset": vehicle_path}})
+    viewer = {"vehicle_asset": vehicle_path}
+    viewer.update(_camera_viewer_config(model, writer.config))
+    viewer_config = MappingProxyType({"viewer": viewer})
     merged_config = dict(writer.config)
     merged_viewer = dict(merged_config.get("viewer", {}))
     merged_viewer.update(viewer_config["viewer"])

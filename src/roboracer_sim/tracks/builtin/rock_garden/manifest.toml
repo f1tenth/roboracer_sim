@@ -1,0 +1,138 @@
+schema_version = 1
+id = "rock_garden"
+version = "1.0.0"
+display_name = "Rock Garden Technical Loop"
+description = "A technical rocky circuit with alternating turns, ridges, ruts, washboard, camber, and a boulder slalom."
+license = "MIT"
+tags = ["3d", "offroad", "rocky", "technical", "generated"]
+
+[coordinate]
+handedness = "right"
+up_axis = "+z"
+forward_axis = "+x"
+quaternion_order = "wxyz"
+grid_origin = "lower_left"
+row_axis = "+y"
+column_axis = "+x"
+length_unit = "m"
+
+[bounds]
+x = [-12.5, 12.5]
+y = [-10.5, 10.5]
+z = [-1.2, 2.0]
+
+[grid]
+shape = [113, 129]
+
+[reference]
+samples = 512
+half_width = 1.2
+target_speed = 4.5
+minimum_target_speed = 2.0
+
+[generator]
+kind = "rock_garden"
+seed = 7402
+start_parameter_fraction = 0.125
+direction = -1
+macro_relief_scale = 1.7
+route_elevation_phase = [0.0, 0.08, 0.22, 0.34, 0.50, 0.62, 0.80, 0.94, 1.0]
+route_elevation_m = [0.60, 0.45, -0.50, -0.80, 0.20, 1.10, -0.15, 0.45, 0.60]
+shoulder_width = 0.7
+washboard_amplitude = 0.025
+washboard_wavelength = 0.85
+camber_degrees = 9.0
+rut_depth = 0.045
+rock_count = 22
+slalom_count = 6
+speed_profile_exponent = 0.8
+packed_dirt_surface_id = 0
+bedrock_surface_id = 1
+loose_rock_surface_id = 2
+shoulder_surface_id = 3
+outside_surface_id = 4
+
+[start_gate]
+name = "start_finish"
+reference_fraction = 0.0
+half_width = 1.1
+half_height = 1.2
+
+[[checkpoints]]
+name = "rock_garden_exit"
+reference_fraction = 0.16
+half_width = 1.1
+half_height = 1.2
+
+[[checkpoints]]
+name = "ridge_climb"
+reference_fraction = 0.35
+half_width = 1.1
+half_height = 1.2
+
+[[checkpoints]]
+name = "off_camber_hairpin"
+reference_fraction = 0.54
+half_width = 1.1
+half_height = 1.2
+
+[[checkpoints]]
+name = "rutted_descent"
+reference_fraction = 0.73
+half_width = 1.1
+half_height = 1.2
+
+[[checkpoints]]
+name = "boulder_slalom"
+reference_fraction = 0.88
+half_width = 1.1
+half_height = 1.2
+
+[[spawns]]
+name = "default"
+reference_fraction = 0.995
+clearance = 0.12
+
+[[surfaces]]
+id = 0
+name = "packed_dirt"
+traction_scale = 0.72
+rolling_resistance = 0.045
+off_track = false
+color_rgb = [132, 92, 55]
+
+[[surfaces]]
+id = 1
+name = "bedrock"
+traction_scale = 0.90
+rolling_resistance = 0.030
+off_track = false
+color_rgb = [106, 104, 98]
+
+[[surfaces]]
+id = 2
+name = "loose_rock"
+traction_scale = 0.50
+rolling_resistance = 0.090
+off_track = false
+color_rgb = [143, 123, 94]
+
+[[surfaces]]
+id = 3
+name = "gravel_shoulder"
+traction_scale = 0.45
+rolling_resistance = 0.120
+off_track = true
+color_rgb = [124, 113, 94]
+
+[[surfaces]]
+id = 4
+name = "scrub"
+traction_scale = 0.35
+rolling_resistance = 0.160
+off_track = true
+color_rgb = [70, 91, 49]
+
+[browser]
+terrain_glb = "terrain.glb"
+albedo_texture = "albedo.png"

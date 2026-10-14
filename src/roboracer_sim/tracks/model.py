@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 from html import escape
+from numbers import Integral
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -930,14 +931,34 @@ class TrackSpec:
         normalized.setflags(write=False)
         return normalized, minimum, elevation
 
-    def heightfield_png_bytes(self) -> bytes:
+    def heightfield_png_bytes(
+        self,
+        *,
+        max_rows: int | None = None,
+        max_columns: int | None = None,
+    ) -> bytes:
         """Encode the physical heightfield as a deterministic 16-bit PNG.
 
         The vertical flip converts the lower-left grid convention to the PNG
-        top-left row convention.  This helper avoids a runtime Pillow dependency.
+        top-left row convention.  Optional grid limits retain both physical
+        bounds and are used by MuJoCo-Warp collision proxies when a very dense
+        field would exceed MuJoCo's fixed per-pair heightfield contact limit.
+        This helper avoids a runtime Pillow dependency.
         """
 
         normalized, _, _ = self.normalized_heightfield()
+        row_count = self.shape[0] if max_rows is None else min(self.shape[0], max_rows)
+        column_count = self.shape[1] if max_columns is None else min(self.shape[1], max_columns)
+        if row_count < 2 or column_count < 2:
+            raise ValueError("heightfield PNG grid limits must be at least two")
+        if (row_count, column_count) != self.shape:
+            rows = np.unique(
+                np.rint(np.linspace(0, self.shape[0] - 1, row_count)).astype(np.int64)
+            )
+            columns = np.unique(
+                np.rint(np.linspace(0, self.shape[1] - 1, column_count)).astype(np.int64)
+            )
+            normalized = normalized[np.ix_(rows, columns)]
         pixels = np.rint(np.flipud(normalized) * 65535.0).astype(">u2", copy=False)
         return _encode_png(pixels, bit_depth=16, color_type=0)
 
@@ -946,7 +967,12 @@ class TrackSpec:
 
         return _encode_png(np.flipud(self.albedo_rgb), bit_depth=8, color_type=2)
 
-    def terrain_glb_bytes(self, *, max_rows: int = 129, max_columns: int = 129) -> bytes:
+    def terrain_glb_bytes(
+        self,
+        *,
+        max_rows: int | None = None,
+        max_columns: int | None = None,
+    ) -> bytes:
         """Generate a compact, vertex-colored glTF binary terrain mesh.
 
         The mesh remains in the track's documented Z-up coordinates. The web
@@ -955,6 +981,11 @@ class TrackSpec:
         simulation always consumes the full-resolution heightfield.
         """
 
+        full_resolution = bool(self.metadata.get("browser_full_resolution", False))
+        if max_rows is None:
+            max_rows = self.shape[0] if full_resolution else 129
+        if max_columns is None:
+            max_columns = self.shape[1] if full_resolution else 129
         return self._vertex_colored_terrain_glb_bytes(
             colors_rgb=self.albedo_rgb,
             max_rows=max_rows,
@@ -964,7 +995,12 @@ class TrackSpec:
             opacity=1.0,
         )
 
-    def surface_glb_bytes(self, *, max_rows: int = 129, max_columns: int = 129) -> bytes:
+    def surface_glb_bytes(
+        self,
+        *,
+        max_rows: int | None = None,
+        max_columns: int | None = None,
+    ) -> bytes:
         """Generate a categorical surface-label overlay sharing terrain geometry.
 
         Every display vertex receives the :class:`SurfaceMaterial` color for
@@ -973,6 +1009,11 @@ class TrackSpec:
         only a small render-space offset to prevent z-fighting.
         """
 
+        full_resolution = bool(self.metadata.get("browser_full_resolution", False))
+        if max_rows is None:
+            max_rows = self.shape[0] if full_resolution else 129
+        if max_columns is None:
+            max_columns = self.shape[1] if full_resolution else 129
         palette = np.asarray([surface.color_rgb for surface in self.surfaces], dtype=np.uint8)
         colors = palette[self.surface_labels]
         return self._vertex_colored_terrain_glb_bytes(
@@ -1151,8 +1192,8 @@ class TrackSpec:
     def mujoco_visual_obj_bytes(
         self,
         *,
-        max_rows: int = 129,
-        max_columns: int = 129,
+        max_rows: int | None = None,
+        max_columns: int | None = None,
         z_offset: float = 0.003,
     ) -> bytes:
         """Generate a textured, non-colliding terrain mesh for renderers.
@@ -1164,6 +1205,11 @@ class TrackSpec:
         triangle the first ray hit without affecting dynamics.
         """
 
+        full_resolution = bool(self.metadata.get("browser_full_resolution", False))
+        if max_rows is None:
+            max_rows = self.shape[0] if full_resolution else 129
+        if max_columns is None:
+            max_columns = self.shape[1] if full_resolution else 129
         if max_rows < 2 or max_columns < 2:
             raise ValueError("OBJ display grid limits must be at least two")
         if not np.isfinite(z_offset) or z_offset < 0:
@@ -1243,6 +1289,7 @@ class TrackSpec:
         texture_name: str = "track_albedo_texture",
         material_name: str = "track_albedo_material",
         base_depth: float = 0.1,
+        heightfield_shape: tuple[int, int] | None = None,
     ) -> str:
         """Return MJCF physical-heightfield and textured-render-mesh assets.
 
@@ -1254,12 +1301,20 @@ class TrackSpec:
         if not np.isfinite(base_depth) or base_depth <= 0:
             raise ValueError("base_depth must be finite and positive")
         _, _, elevation = self.normalized_heightfield()
+        if heightfield_shape is None:
+            heightfield_shape = self.shape
+        if len(heightfield_shape) != 2 or any(
+            isinstance(value, bool) or not isinstance(value, Integral) or value < 2
+            for value in heightfield_shape
+        ):
+            raise ValueError("heightfield_shape must contain two integers of at least two")
+        row_count, column_count = (int(value) for value in heightfield_shape)
         half_x = (self.bounds.x_max - self.bounds.x_min) * 0.5
         half_y = (self.bounds.y_max - self.bounds.y_min) * 0.5
         hfield = (
             f'<hfield name="{escape(hfield_name, quote=True)}" '
             f'file="{escape(heightfield_file, quote=True)}" '
-            f'nrow="{self.shape[0]}" ncol="{self.shape[1]}" '
+            f'nrow="{row_count}" ncol="{column_count}" '
             f'size="{half_x:.9g} {half_y:.9g} {elevation:.9g} {base_depth:.9g}"/>'
         )
         mesh = (

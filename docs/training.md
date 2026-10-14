@@ -64,6 +64,26 @@ result = train_ppo(
 )
 ```
 
+## Pure-pursuit replay baseline
+
+The deterministic Rock Garden V2 control baseline follows the map's connected
+boulder-avoidance path, chooses the smoother side of the loose-rock climb, and
+uses physical steering-angle/target-speed actions. It runs the same MJX vehicle,
+surface physics, ordered checkpoints, lap counter, and replay recorder as a
+learned state policy:
+
+```bash
+env CUDA_VISIBLE_DEVICES=0 XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  uv run --locked --no-sync python examples/run_pure_pursuit.py \
+  --replay-root artifacts/rollouts
+uv run --locked --no-sync roboracer-viewer \
+  --root artifacts/rollouts --host 0.0.0.0 --port 8765
+```
+
+This is a controller and replay sanity baseline only. Its state-aware actions
+are marked `training_data=false` in the rollout manifest and are not consumed
+by PPO, behavior cloning, demonstrations, or a scripted-policy training path.
+
 ## Repaired-terrain run
 
 For a real run, select a horizon appropriate to 50 Hz control. The following is

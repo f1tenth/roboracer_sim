@@ -55,6 +55,33 @@ def make_run(root, run_id="api-run", track_id="debug_oval"):
     return writer.finalize()
 
 
+def make_depth_run(root, run_id="depth-run"):
+    writer = RolloutWriter(
+        root,
+        track_id="rock_garden",
+        timestep=0.02,
+        run_id=run_id,
+        chunk_size=2,
+        config={
+            "sensor_observation": {
+                "field": "depth",
+                "stored_representation": "policy_normalized_linear",
+                "source_depth_min": 0.1,
+                "source_depth_max": 4.0,
+            }
+        },
+    )
+    writer.append(
+        position=np.zeros((3,), dtype=np.float32),
+        depth=np.asarray([[0.0, 0.25, 0.5], [0.75, 1.0, np.nan]], dtype=np.float16),
+    )
+    writer.append(
+        position=np.ones((3,), dtype=np.float32),
+        depth=np.full((2, 3), 0.5, dtype=np.float16),
+    )
+    return writer.finalize()
+
+
 def test_discovery_metadata_chunk_and_asset_endpoints(tmp_path):
     make_run(tmp_path)
     client = ASGIClient(create_app(store=RolloutStore(tmp_path)))
@@ -111,6 +138,38 @@ def test_download_is_self_contained_zip_and_static_app_is_served(tmp_path):
     for asset_url in built_assets:
         assert client.get(asset_url).status_code == 200
     assert "cdn.jsdelivr.net" not in index.text
+
+
+def test_depth_chunk_is_exact_binary_policy_input_and_telemetry_omits_image(tmp_path):
+    run = make_depth_run(tmp_path)
+    client = ASGIClient(create_app(store=RolloutStore(tmp_path)))
+
+    manifest = client.get(f"/api/runs/{run.manifest.run_id}/manifest").json()
+    assert manifest["fields"]["depth"] == {"dtype": "<f2", "shape": [2, 3]}
+    telemetry = client.get(f"/api/runs/{run.manifest.run_id}/chunks/0")
+    assert telemetry.status_code == 200
+    assert "depth" not in telemetry.json()["fields"]
+
+    response = client.get(f"/api/runs/{run.manifest.run_id}/chunks/0/depth")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/octet-stream"
+    assert response.headers["cache-control"].endswith("immutable")
+    assert response.headers["x-depth-width"] == "3"
+    assert response.headers["x-depth-height"] == "2"
+    assert response.headers["x-depth-count"] == "2"
+    assert response.headers["x-depth-frame-start"] == "0"
+    assert response.headers["x-depth-dtype"] == "float32"
+    assert response.headers["x-depth-representation"] == "policy-normalized-linear"
+    assert response.headers["x-depth-normalization"] == "linear-0-1-near-to-far"
+    assert response.headers["x-depth-min"] == "0.1"
+    assert response.headers["x-depth-max"] == "4.0"
+    assert len(response.content) == 2 * 2 * 3 * np.dtype("<f4").itemsize
+    depth = np.frombuffer(response.content, dtype="<f4").reshape((2, 2, 3))
+    np.testing.assert_array_equal(depth[0], [[0.0, 0.25, 0.5], [0.75, 1.0, 1.0]])
+    np.testing.assert_array_equal(depth[1], np.full((2, 3), 0.5, dtype=np.float32))
+
+    make_run(tmp_path, run_id="legacy-run")
+    assert client.get("/api/runs/legacy-run/chunks/0/depth").status_code == 404
 
 
 def test_invalid_and_missing_resources_are_not_disclosed(tmp_path):

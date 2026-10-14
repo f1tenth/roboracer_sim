@@ -1,5 +1,10 @@
 """Versioned track bundles and geometry helpers for RoboRacer Sim."""
 
+from .feasibility import (
+    SweptFootprintClearance,
+    collision_proxy_field,
+    validate_swept_footprint_clearance,
+)
 from .geometry import (
     LapProgress,
     Projection,
@@ -36,12 +41,15 @@ __all__ = [
     "ReferenceLine",
     "SpawnPose",
     "SurfaceMaterial",
+    "SweptFootprintClearance",
     "TrackArrays",
     "TrackBounds",
     "TrackSpec",
     "advance_lap_progress",
     "crosses_gate",
+    "collision_proxy_field",
     "list_tracks",
     "load_track",
     "project_to_reference",
+    "validate_swept_footprint_clearance",
 ]

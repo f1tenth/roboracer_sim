@@ -1,6 +1,7 @@
 import "./styles.css";
 
 import { ReplayAPI } from "./api";
+import { DepthViewport } from "./depth";
 import { ReplayPlayer } from "./player";
 import { ReplayScene } from "./scene";
 import type {
@@ -61,6 +62,18 @@ const elements = {
   eventCollision: required<HTMLSpanElement>("event-collision"),
   eventRollover: required<HTMLSpanElement>("event-rollover"),
   eventOffroad: required<HTMLSpanElement>("event-offroad"),
+  depthViewport: required<HTMLCanvasElement>("depth-viewport"),
+  depthEmpty: required<HTMLDivElement>("depth-empty"),
+  depthMeta: required<HTMLSpanElement>("depth-meta"),
+  depthRange: required<HTMLElement>("depth-range"),
+  depthColorbar: required<HTMLDivElement>("depth-colorbar"),
+  depthColorbarCanvas: required<HTMLCanvasElement>("depth-colorbar-canvas"),
+  depthNear: required<HTMLOutputElement>("depth-near"),
+  depthQuarter: required<HTMLOutputElement>("depth-quarter"),
+  depthMiddle: required<HTMLOutputElement>("depth-middle"),
+  depthThreeQuarter: required<HTMLOutputElement>("depth-three-quarter"),
+  depthFar: required<HTMLOutputElement>("depth-far"),
+  depthError: required<HTMLParagraphElement>("depth-error"),
   rewardComponents: required<HTMLDListElement>("reward-components"),
   emptyState: required<HTMLDivElement>("empty-state"),
   refreshRuns: required<HTMLButtonElement>("refresh-runs"),
@@ -69,6 +82,22 @@ const elements = {
 const api = new ReplayAPI();
 const scene = new ReplayScene(required<HTMLCanvasElement>("viewport"));
 const player = new ReplayPlayer(api, scene);
+const depthViewport = new DepthViewport(
+  elements.depthViewport,
+  elements.depthEmpty,
+  elements.depthMeta,
+  elements.depthRange,
+  elements.depthColorbar,
+  elements.depthColorbarCanvas,
+  [
+    elements.depthNear,
+    elements.depthQuarter,
+    elements.depthMiddle,
+    elements.depthThreeQuarter,
+    elements.depthFar,
+  ],
+  elements.depthError,
+);
 let runs: RunDiscovery[] = [];
 
 function setStatus(text: string, state: "ready" | "error" | "" = "ready"): void {
@@ -281,6 +310,7 @@ player.addEventListener("loaded", (event) => {
   );
   elements.trackKicker.textContent = `${detail.manifest.track.id} · ${detail.manifest.track.version}`;
   elements.runTitle.textContent = `${detail.manifest.run_id} — ${detail.summary.termination_reason}`;
+  depthViewport.configure(detail.manifest, api);
   updatePlayerState({ playing: player.playing, speed: player.speed, loop: player.loop });
   const overlays = [
     [elements.toggleReference, "reference"],
@@ -291,7 +321,9 @@ player.addEventListener("loaded", (event) => {
   for (const [input, overlay] of overlays) scene.setOverlay(overlay, input.checked);
 });
 player.addEventListener("frame", (event) => {
-  updateTelemetry((event as CustomEvent<PlayerFrameDetail>).detail);
+  const detail = (event as CustomEvent<PlayerFrameDetail>).detail;
+  updateTelemetry(detail);
+  void depthViewport.update(detail.frameIndex);
 });
 player.addEventListener("state", (event) => {
   updatePlayerState((event as CustomEvent<PlayerStateDetail>).detail);
@@ -347,6 +379,10 @@ document.addEventListener("keydown", (event) => {
   if (event.code === "ArrowLeft") { event.preventDefault(); player.step(-1); }
   if (event.code === "ArrowRight") { event.preventDefault(); player.step(1); }
 });
-window.addEventListener("beforeunload", () => { player.dispose(); scene.dispose(); });
+window.addEventListener("beforeunload", () => {
+  player.dispose();
+  scene.dispose();
+  depthViewport.dispose();
+});
 
 void refreshRuns();

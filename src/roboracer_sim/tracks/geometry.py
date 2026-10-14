@@ -165,6 +165,7 @@ class LapProgress:
     lap_start_time: float = 0.0
     last_lap_time: float = math.nan
     best_lap_time: float = math.nan
+    lap_valid: bool = True
 
 
 def advance_lap_progress(
@@ -173,6 +174,8 @@ def advance_lap_progress(
     previous_position: Any,
     current_position: Any,
     time_seconds: float,
+    transition_eligible: bool = True,
+    lap_valid: bool | None = None,
 ) -> tuple[LapProgress, bool]:
     """Advance ordered checkpoints and count only valid forward laps.
 
@@ -182,21 +185,33 @@ def advance_lap_progress(
 
     if not np.isfinite(time_seconds) or time_seconds < state.lap_start_time:
         raise ValueError("time_seconds must be finite and monotonic")
+    attempt_valid = state.lap_valid and (True if lap_valid is None else bool(lap_valid))
     next_checkpoint = state.next_checkpoint
-    if next_checkpoint < len(track.checkpoints) and crosses_gate(
-        track.checkpoints[next_checkpoint], previous_position, current_position
+    if (
+        transition_eligible
+        and next_checkpoint < len(track.checkpoints)
+        and crosses_gate(
+            track.checkpoints[next_checkpoint], previous_position, current_position
+        )
     ):
         next_checkpoint += 1
 
-    crossed_start = crosses_gate(track.start_gate, previous_position, current_position)
+    crossed_start = transition_eligible and crosses_gate(
+        track.start_gate, previous_position, current_position
+    )
     if not crossed_start:
-        return replace(state, next_checkpoint=next_checkpoint), False
-    if not state.lap_armed or next_checkpoint != len(track.checkpoints):
+        return replace(
+            state,
+            next_checkpoint=next_checkpoint,
+            lap_valid=attempt_valid,
+        ), False
+    if not state.lap_armed or not attempt_valid or next_checkpoint != len(track.checkpoints):
         return replace(
             state,
             next_checkpoint=0,
             lap_armed=True,
             lap_start_time=float(time_seconds),
+            lap_valid=True,
         ), False
 
     lap_time = float(time_seconds - state.lap_start_time)
@@ -209,6 +224,7 @@ def advance_lap_progress(
             lap_start_time=float(time_seconds),
             last_lap_time=lap_time,
             best_lap_time=best,
+            lap_valid=True,
         ),
         True,
     )

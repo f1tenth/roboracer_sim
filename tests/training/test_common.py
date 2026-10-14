@@ -120,6 +120,24 @@ def test_evaluation_reports_signed_distance_and_absolute_reference_errors() -> N
     assert result.final_absolute_heading_error_rad == pytest.approx(0.25)
 
 
+def test_evaluation_can_pass_state_to_a_deterministic_controller() -> None:
+    visited_steps: list[int] = []
+
+    def controller(_params, _observation, state):
+        visited_steps.append(int(state.step))
+        return jnp.zeros((2,), dtype=jnp.float32)
+
+    result = evaluate_policy(
+        _TelemetryEnv(horizon=2),
+        None,
+        controller,
+        policy_uses_state=True,
+    )
+
+    assert result.steps == 2
+    assert visited_steps == [0, 1]
+
+
 def test_evaluation_replaces_nonfinite_gate_telemetry_with_zero() -> None:
     result = evaluate_policy(
         _TelemetryEnv(

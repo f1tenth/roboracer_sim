@@ -44,10 +44,15 @@ def test_collision_proxies_and_visual_wheels_have_backend_safe_types() -> None:
     for name in MODEL_NAMES.wheel_visual_geoms:
         geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
         assert geom_id >= 0
-        assert model.geom_type[geom_id] == mujoco.mjtGeom.mjGEOM_CYLINDER
+        assert model.geom_type[geom_id] == mujoco.mjtGeom.mjGEOM_MESH
         assert model.geom_group[geom_id] == 2
         assert model.geom_contype[geom_id] == 0
         assert model.geom_conaffinity[geom_id] == 0
+        mesh_id = int(model.geom_dataid[geom_id])
+        assert (
+            mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, mesh_id)
+            == MODEL_NAMES.wheel_visual_mesh
+        )
 
 
 @pytest.mark.parametrize(

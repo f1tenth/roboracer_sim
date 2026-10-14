@@ -2,12 +2,141 @@ import { describe, expect, it, vi } from "vitest";
 import * as THREE from "three";
 
 import {
+  applySensorCamera,
   applyVehicleJoints,
   bindVehicleJoints,
+  chasePointToLocal,
+  chasePointToWorld,
   contiguousTrailStart,
   disposeObjectResources,
   prepareSurfaceOverlay,
+  replayAssetURL,
 } from "../src/scene";
+import { ReplayAPI } from "../src/api";
+import type { RolloutManifest } from "../src/types";
+
+function assetManifest(sha256: string): RolloutManifest {
+  return {
+    schema_version: 1,
+    run_id: "same-live-run",
+    status: "complete",
+    created_at: "2026-01-01T00:00:00Z",
+    track: { id: "rock_garden", version: "1.0.0", hash: "track-hash" },
+    timestep: 0.02,
+    frame_count: 1,
+    chunk_size: 1,
+    fields: { position: { dtype: "<f4", shape: [3] } },
+    chunks: [
+      { index: 0, file: "chunks/frames-000000.npz", start: 0, count: 1, bytes: 1, sha256: "chunk" },
+    ],
+    assets: [
+      { path: "vehicle/vehicle.glb", bytes: 123, sha256, media_type: "model/gltf-binary" },
+    ],
+    config: {},
+    policy: {},
+    seed: 0,
+  };
+}
+
+describe("ReplayScene immutable asset URLs", () => {
+  it("changes the vehicle URL when its manifest hash changes under the same run ID", () => {
+    const api = new ReplayAPI("/api");
+    const before = replayAssetURL(assetManifest("old-vehicle-sha"), api, "vehicle/vehicle.glb");
+    const after = replayAssetURL(assetManifest("new-vehicle-sha"), api, "vehicle/vehicle.glb");
+
+    expect(before).toBe(
+      "/api/runs/same-live-run/assets/vehicle/vehicle.glb?v=old-vehicle-sha",
+    );
+    expect(after).toBe(
+      "/api/runs/same-live-run/assets/vehicle/vehicle.glb?v=new-vehicle-sha",
+    );
+    expect(after).not.toBe(before);
+  });
+
+  it("uses a stable manifest fallback only when an asset descriptor lacks a hash", () => {
+    const manifest = assetManifest("");
+    const url = replayAssetURL(manifest, new ReplayAPI("/api"), "vehicle/vehicle.glb");
+    expect(url).toBe("/api/runs/same-live-run/assets/vehicle/vehicle.glb?v=1-track-hash");
+  });
+});
+
+describe("ReplayScene interactive chase rig", () => {
+  it("round-trips zoomed and panned camera points through the vehicle frame", () => {
+    const vehiclePosition = new THREE.Vector3(4.2, 0.7, -3.1);
+    const vehicleQuaternion = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(0.11, 1.02, -0.08),
+    );
+    const localCamera = new THREE.Vector3(-5.4, 2.3, 1.1);
+    const localTarget = new THREE.Vector3(0.8, 0.35, -0.7);
+
+    const worldCamera = chasePointToWorld(
+      localCamera,
+      vehiclePosition,
+      vehicleQuaternion,
+    );
+    const worldTarget = chasePointToWorld(
+      localTarget,
+      vehiclePosition,
+      vehicleQuaternion,
+    );
+
+    expect(chasePointToLocal(
+      worldCamera,
+      vehiclePosition,
+      vehicleQuaternion,
+    ).distanceTo(localCamera)).toBeLessThan(1e-12);
+    expect(chasePointToLocal(
+      worldTarget,
+      vehiclePosition,
+      vehicleQuaternion,
+    ).distanceTo(localTarget)).toBeLessThan(1e-12);
+  });
+
+  it("keeps the customized rig relative to a translated and rotated car", () => {
+    const localCamera = new THREE.Vector3(-4.7, 1.8, 0.9);
+    const firstPosition = new THREE.Vector3(0, 0.2, 0);
+    const firstRotation = new THREE.Quaternion();
+    const firstWorld = chasePointToWorld(localCamera, firstPosition, firstRotation);
+
+    const nextPosition = new THREE.Vector3(3, 0.5, -2);
+    const nextRotation = new THREE.Quaternion().setFromAxisAngle(
+      new THREE.Vector3(0, 1, 0),
+      Math.PI / 2,
+    );
+    const nextWorld = chasePointToWorld(localCamera, nextPosition, nextRotation);
+
+    expect(firstWorld.toArray()).toEqual([-4.7, 2, 0.9]);
+    expect(chasePointToLocal(
+      nextWorld,
+      nextPosition,
+      nextRotation,
+    ).distanceTo(localCamera)).toBeLessThan(1e-12);
+    expect(nextWorld.distanceTo(firstWorld)).toBeGreaterThan(1);
+  });
+});
+
+describe("ReplayScene sensor camera", () => {
+  it("uses the recorded chassis-local downward camera transform", () => {
+    const frustum = new THREE.Group();
+    applySensorCamera(frustum, {
+      name: "terrain_depth",
+      position: [0.26, 0, 0.36],
+      forward: [Math.cos(Math.PI / 180 * 32), 0, -Math.sin(Math.PI / 180 * 32)],
+      up: [Math.sin(Math.PI / 180 * 32), 0, Math.cos(Math.PI / 180 * 32)],
+      fovy: 60,
+      near: 0.1,
+      far: 4,
+    });
+
+    expect(frustum.position.x).toBeCloseTo(0.26);
+    expect(frustum.position.y).toBeCloseTo(0.36);
+    expect(frustum.position.z).toBeCloseTo(0);
+    const forward = new THREE.Vector3(1, 0, 0).applyQuaternion(frustum.quaternion);
+    expect(forward.x).toBeCloseTo(Math.cos(Math.PI / 180 * 32));
+    expect(forward.y).toBeCloseTo(-Math.sin(Math.PI / 180 * 32));
+    expect(forward.z).toBeCloseTo(0);
+  });
+});
 
 describe("ReplayScene lazy trail continuity", () => {
   it("starts after the most recent unloaded gap", () => {
@@ -89,6 +218,38 @@ function articulatedVehicle(): THREE.Group {
   return root;
 }
 
+interface NestedArticulatedVehicle {
+  readonly root: THREE.Group;
+  readonly frontLeftMarker: THREE.Mesh;
+}
+
+/** Mirror the MJCF wheel body tree used by the packaged vehicle GLB. */
+function nestedArticulatedVehicle(): NestedArticulatedVehicle {
+  const root = articulatedVehicle();
+  for (const side of ["fl", "fr"] as const) {
+    const suspension = root.getObjectByName(`wheel_${side}_suspension`) as THREE.Group;
+    const steering = root.getObjectByName(`wheel_${side}_steering`) as THREE.Group;
+    const wheel = root.getObjectByName(`wheel_${side}_throttle`) as THREE.Group;
+    suspension.add(steering);
+    steering.add(wheel);
+  }
+  for (const side of ["bl", "br"] as const) {
+    const suspension = root.getObjectByName(`wheel_${side}_suspension`) as THREE.Group;
+    const wheel = root.getObjectByName(`wheel_${side}_throttle`) as THREE.Group;
+    suspension.add(wheel);
+  }
+
+  // An offset, non-axisymmetric visual makes rotation about the wheel's Y axis
+  // observable through both its world position and orientation.
+  const frontLeftMarker = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.012, 0.018));
+  frontLeftMarker.name = "wheel_fl_rotation_marker";
+  frontLeftMarker.position.set(0.09, 0, 0.035);
+  const frontLeftWheel = root.getObjectByName("wheel_fl_throttle") as THREE.Group;
+  frontLeftWheel.add(frontLeftMarker);
+  root.rotation.x = -Math.PI / 2;
+  return { root, frontLeftMarker };
+}
+
 describe("ReplayScene MJCF vehicle articulation", () => {
   it("applies steering, suspension, and wheel qpos in stable wheel order", () => {
     const vehicle = articulatedVehicle();
@@ -150,6 +311,115 @@ describe("ReplayScene MJCF vehicle articulation", () => {
     );
     expect(vehicle.getObjectByName("wheel_fl_throttle")?.quaternion.angleTo(expectedWheel))
       .toBeCloseTo(0);
+  });
+
+  it("composes nested front steering and wheel spin and reapplies from bind pose", () => {
+    const { root, frontLeftMarker } = nestedArticulatedVehicle();
+    const bindings = bindVehicleJoints(root);
+
+    // Exercise a different first frame so the final result also catches
+    // accidental transform accumulation between replay frames.
+    applyVehicleJoints(bindings, {
+      steering_angles: [-0.41, 0.2],
+      suspension_displacements: [-0.009, 0, 0, 0],
+      wheel_angles: [7.3, 0, 0, 0],
+    });
+
+    const steeringAngle = 0.37;
+    const suspensionDisplacement = 0.012;
+    const wheelAngle = 1.1;
+    applyVehicleJoints(bindings, {
+      steering_angles: [steeringAngle, 0],
+      suspension_displacements: [suspensionDisplacement, 0, 0, 0],
+      wheel_angles: [wheelAngle, 0, 0, 0],
+    });
+    root.updateMatrixWorld(true);
+
+    const expectedPosition = new THREE.Vector3(0.09, 0, 0.035)
+      .applyAxisAngle(new THREE.Vector3(0, 1, 0), wheelAngle)
+      .applyAxisAngle(new THREE.Vector3(0, 0, 1), steeringAngle)
+      .add(new THREE.Vector3(0.24, 0.22, 0.0488 + suspensionDisplacement))
+      .applyAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
+    const actualPosition = frontLeftMarker.getWorldPosition(new THREE.Vector3());
+    expect(actualPosition.distanceTo(expectedPosition)).toBeLessThan(1e-6);
+
+    const expectedOrientation = new THREE.Quaternion()
+      .setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2)
+      .multiply(new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(0, 0, 1),
+        steeringAngle,
+      ))
+      .multiply(new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(0, 1, 0),
+        wheelAngle,
+      ));
+    const actualOrientation = frontLeftMarker.getWorldQuaternion(new THREE.Quaternion());
+    expect(actualOrientation.angleTo(expectedOrientation)).toBeLessThan(1e-6);
+  });
+
+  it("moves an off-axis wheel marker when wheel qpos changes", () => {
+    const { root, frontLeftMarker } = nestedArticulatedVehicle();
+    const bindings = bindVehicleJoints(root);
+    const stationaryFrame = {
+      steering_angles: [0, 0],
+      suspension_displacements: [0, 0, 0, 0],
+      wheel_angles: [0, 0, 0, 0],
+    };
+
+    applyVehicleJoints(bindings, stationaryFrame);
+    root.updateMatrixWorld(true);
+    const before = frontLeftMarker.getWorldPosition(new THREE.Vector3());
+
+    applyVehicleJoints(bindings, {
+      ...stationaryFrame,
+      wheel_angles: [Math.PI / 2, 0, 0, 0],
+    });
+    root.updateMatrixWorld(true);
+    const after = frontLeftMarker.getWorldPosition(new THREE.Vector3());
+
+    expect(after.distanceTo(before)).toBeGreaterThan(0.1);
+    expect(before.x).toBeCloseTo(0.33);
+    expect(before.y).toBeCloseTo(0.0838);
+    expect(after.x).toBeCloseTo(0.275);
+    expect(after.y).toBeCloseTo(-0.0412);
+  });
+
+  it("keeps the authored wheel faces outward through the browser basis transform", () => {
+    const asset = new THREE.Group();
+    asset.rotation.x = -Math.PI / 2;
+
+    // MuJoCo canonicalizes the authored STL into this representative right-side
+    // mesh mount. The authored outer direction is the vector that this mount
+    // maps to vehicle -Y. Left visuals prepend the authored half-turn about Z.
+    const rightMount = new THREE.Quaternion(
+      -0.04259666585244945,
+      -0.04260078736716072,
+      0.7058175995644158,
+      0.705827325285072,
+    ).normalize();
+    const sourceOutward = new THREE.Vector3(0, -1, 0)
+      .applyQuaternion(rightMount.clone().invert());
+    const halfTurnZ = new THREE.Quaternion().setFromAxisAngle(
+      new THREE.Vector3(0, 0, 1),
+      Math.PI,
+    );
+
+    const leftVisual = new THREE.Group();
+    leftVisual.quaternion.copy(halfTurnZ).multiply(rightMount);
+    const rightVisual = new THREE.Group();
+    rightVisual.quaternion.copy(rightMount);
+    asset.add(leftVisual, rightVisual);
+
+    const leftVehicleOutward = sourceOutward.clone().applyQuaternion(leftVisual.quaternion);
+    const rightVehicleOutward = sourceOutward.clone().applyQuaternion(rightVisual.quaternion);
+    expect(leftVehicleOutward.distanceTo(new THREE.Vector3(0, 1, 0))).toBeLessThan(1e-6);
+    expect(rightVehicleOutward.distanceTo(new THREE.Vector3(0, -1, 0))).toBeLessThan(1e-6);
+
+    asset.updateMatrixWorld(true);
+    const leftBrowserOutward = sourceOutward.clone().transformDirection(leftVisual.matrixWorld);
+    const rightBrowserOutward = sourceOutward.clone().transformDirection(rightVisual.matrixWorld);
+    expect(leftBrowserOutward.distanceTo(new THREE.Vector3(0, 0, -1))).toBeLessThan(1e-6);
+    expect(rightBrowserOutward.distanceTo(new THREE.Vector3(0, 0, 1))).toBeLessThan(1e-6);
   });
 
   it("rejects a vehicle asset whose MJCF joint metadata is incomplete", () => {

@@ -12,24 +12,23 @@ license = {text = "MIT"}
 authors = [{name = "Hongrui Zheng"}]
 dependencies = [
     "chex>=0.1.91",
-    "flax>=0.12.0",
-    "jax>=0.9.0",
-    "mujoco>=3.6.0",
-    "mujoco-mjx>=3.6.0",
+    "flax==0.12.9",
+    "jax==0.11.1",
+    "mujoco==3.12.0",
+    "mujoco-mjx==3.12.0",
     "numpy>=2.1",
     "pillow>=11.0",
 ]
 
 [project.optional-dependencies]
 cuda = [
-    "jax[cuda13]>=0.9.0; platform_system == 'Linux'",
-    "mujoco-warp>=3.6.0; platform_system == 'Linux'",
-    # MuJoCo-Warp 3.6 currently relies on Warp's 1.12 code-generation API.
-    "warp-lang==1.12.0; platform_system == 'Linux'",
+    "jax[cuda13]==0.11.1; platform_system == 'Linux'",
+    "mujoco-warp==3.12.0; platform_system == 'Linux'",
+    "warp-lang==1.16.0; platform_system == 'Linux'",
 ]
 training = [
     "distrax>=0.1.7",
-    "optax>=0.2.6",
+    "optax==0.2.6",
     "orbax-checkpoint>=0.11.20",
 ]
 viewer = [
@@ -82,7 +81,7 @@ include = [
 addopts = "-ra"
 testpaths = ["tests"]
 filterwarnings = [
-    # MuJoCo 3.6 MJX's hfield collision replaces infinity with float64 max,
+    # MuJoCo 3.12 MJX's hfield collision replaces infinity with float64 max,
     # which JAX warns about while tracing a float32 branch; primals remain finite.
     "ignore:overflow encountered in cast:RuntimeWarning:jax\\._src\\.abstract_arrays",
 ]

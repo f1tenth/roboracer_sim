@@ -221,6 +221,8 @@ __marimo__/
 
 # Local checkpoints and immutable replay runs (from any working directory)
 artifacts/
+checkpoints/
+rollouts/
 
 # Local experiment logging and run databases (from any working directory)
 wandb/

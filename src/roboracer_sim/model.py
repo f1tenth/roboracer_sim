@@ -16,6 +16,8 @@ from numbers import Integral
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 PACKAGE_ROOT = Path(__file__).resolve().parent
 ASSET_ROOT = PACKAGE_ROOT / "assets_stl"
 VEHICLE_XML_PATH = PACKAGE_ROOT / "models" / "vehicle.xml"
@@ -61,9 +63,10 @@ class ModelNames:
         "wheel_bl_visual",
         "wheel_br_visual",
     )
+    wheel_visual_mesh: str = "wheel_mesh"
     chassis_collision_geom: str = "chassis_collision"
     terrain_geom: str = "terrain"
-    cameras: tuple[str, ...] = ("first_person", "third_person")
+    cameras: tuple[str, ...] = ("first_person", "third_person", "terrain_depth")
     actuators: tuple[str, ...] = (
         "steering_position",
         "target_speed_fl",
@@ -268,6 +271,57 @@ def _format_numbers(values: Sequence[float]) -> str:
     return " ".join(f"{float(value):.12g}" for value in values)
 
 
+def _collision_heightfield_shape(
+    track: object,
+    minimum_spacing: float,
+) -> tuple[int, int]:
+    """Choose a bounds-preserving collision grid for a dense TrackSpec.
+
+    MuJoCo exposes a fixed ``mjMAXCONPAIR`` candidate limit for each
+    heightfield/geom pair.  A visual field finer than the colliding vehicle
+    geoms can exceed that limit without adding useful contact fidelity.  This
+    helper caps only the collision grid; the textured visual mesh, task
+    sampling, depth rendering, and replay assets retain the authored field.
+    """
+
+    if not math.isfinite(minimum_spacing) or minimum_spacing < 0.0:
+        raise ValueError(
+            "minimum_collision_heightfield_spacing must be finite and non-negative"
+        )
+    rows, columns = (int(value) for value in track.shape)
+    if minimum_spacing == 0.0:
+        return rows, columns
+    bounds = track.bounds
+
+    def samples(count: int, span: float) -> int:
+        intervals = max(1, min(count - 1, int(math.floor(span / minimum_spacing))))
+        return intervals + 1
+
+    return (
+        samples(rows, float(bounds.y_max) - float(bounds.y_min)),
+        samples(columns, float(bounds.x_max) - float(bounds.x_min)),
+    )
+
+
+def _sample_heightfield_grid(
+    values: np.ndarray,
+    shape: tuple[int, int],
+) -> np.ndarray:
+    """Sample a grid at exact endpoint-preserving, evenly spaced indices."""
+
+    if values.shape == shape:
+        return values
+    rows = np.unique(np.rint(np.linspace(0, values.shape[0] - 1, shape[0])).astype(np.int64))
+    columns = np.unique(np.rint(np.linspace(0, values.shape[1] - 1, shape[1])).astype(np.int64))
+    sampled = values[np.ix_(rows, columns)]
+    if sampled.shape != shape:
+        raise ValueError(
+            "collision heightfield sampling produced an unexpected shape: "
+            f"{sampled.shape} != {shape}"
+        )
+    return sampled
+
+
 def _fragment_children(fragment: str, expected_container: str) -> list[ET.Element]:
     """Parse either raw children or one explicit asset/worldbody container."""
 
@@ -302,6 +356,7 @@ def build_scene_xml(
     spawn_yaw: float = 0.0,
     spawn_index: int = 0,
     model_name: str = "roboracer_scene",
+    collision_heightfield_shape: tuple[int, int] | None = None,
 ) -> str:
     """Build a complete MJCF scene around the reusable vehicle definition.
 
@@ -323,7 +378,13 @@ def build_scene_xml(
         if terrain_assets_xml is not None or terrain_worldbody_xml is not None:
             raise ValueError("track cannot be combined with explicit terrain XML fragments")
         try:
-            terrain_assets_xml = track.scene_asset_xml()
+            terrain_assets_xml = track.scene_asset_xml(
+                **(
+                    {"heightfield_shape": collision_heightfield_shape}
+                    if collision_heightfield_shape is not None
+                    else {}
+                )
+            )
             terrain_position = track.mujoco_geom_position
             spawns = track.spawns
             surfaces = track.surfaces
@@ -486,7 +547,9 @@ def build_scene_xml(
     # Keep the compiled physical geometry consistent with VehicleConfig.  The
     # reusable template is authored at a 0.48 m wheelbase, 0.44 m track, and
     # 0.10 m wheel radius; scene generation relocates the suspension roots and
-    # resizes both visual and collision wheels for other validated values.
+    # scales the authored visual wheel mesh and resizes the collision wheels
+    # for other validated values.  wheel.stl is authored with Y as its axle;
+    # scale only radial X/Z so its modeled width remains unchanged.
     half_wheelbase = 0.5 * config.wheelbase
     half_track = 0.5 * config.track_width
     suspension_z = 0.0488 + (config.wheel_radius - 0.10)
@@ -502,6 +565,24 @@ def build_scene_xml(
             raise RuntimeError(f"vehicle template has no body {body_name!r}")
         body.set("pos", _format_numbers(body_position))
 
+    visual_mesh = root.find(f"./asset/mesh[@name='{MODEL_NAMES.wheel_visual_mesh}']")
+    if visual_mesh is None:
+        raise RuntimeError(f"vehicle template has no mesh {MODEL_NAMES.wheel_visual_mesh!r}")
+    authored_scale = tuple(float(value) for value in visual_mesh.get("scale", "1 1 1").split())
+    if len(authored_scale) != 3 or not all(math.isfinite(value) for value in authored_scale):
+        raise RuntimeError("wheel visual mesh scale must contain three finite values")
+    radial_scale = config.wheel_radius / 0.10
+    visual_mesh.set(
+        "scale",
+        _format_numbers(
+            (
+                authored_scale[0] * radial_scale,
+                authored_scale[1],
+                authored_scale[2] * radial_scale,
+            )
+        ),
+    )
+
     inertia_scale = (config.wheel_radius / 0.10) ** 2
     for visual_name, collision_name, wheel_name in zip(
         MODEL_NAMES.wheel_visual_geoms,
@@ -514,13 +595,14 @@ def build_scene_xml(
         wheel_body = root.find(f".//body[@name='{wheel_name}']")
         if visual_geom is None or collision_geom is None or wheel_body is None:
             raise RuntimeError(f"vehicle template is missing geometry for {wheel_name!r}")
-        visual_size = visual_geom.get("size", "").split()
-        if len(visual_size) != 2:
-            raise RuntimeError(f"wheel visual {visual_name!r} needs radius and half-width")
-        visual_geom.set(
-            "size",
-            _format_numbers((config.wheel_radius, float(visual_size[1]))),
-        )
+        if (
+            visual_geom.get("type") != "mesh"
+            or visual_geom.get("mesh") != MODEL_NAMES.wheel_visual_mesh
+        ):
+            raise RuntimeError(
+                f"wheel visual {visual_name!r} must use the authored "
+                f"{MODEL_NAMES.wheel_visual_mesh!r} mesh"
+            )
         collision_geom.set("size", f"{config.wheel_radius:.12g}")
         wheel_inertial = wheel_body.find("inertial")
         if wheel_inertial is None:
@@ -602,6 +684,7 @@ def load_mujoco_model(
     spawn_yaw: float = 0.0,
     spawn_index: int = 0,
     model_name: str = "roboracer_scene",
+    minimum_collision_heightfield_spacing: float = 0.0,
 ) -> Any:
     """Compile and return a native ``mujoco.MjModel`` lazily."""
 
@@ -611,9 +694,22 @@ def load_mujoco_model(
         raise ImportError("MuJoCo is required to compile a RoboRacer scene") from exc
 
     assets = vehicle_asset_bytes()
+    collision_heightfield_shape: tuple[int, int] | None = None
     if track is not None:
         try:
-            assets["track_heightfield.png"] = track.heightfield_png_bytes()
+            collision_heightfield_shape = _collision_heightfield_shape(
+                track,
+                minimum_collision_heightfield_spacing,
+            )
+            authored_shape = tuple(int(value) for value in track.shape)
+            if collision_heightfield_shape == authored_shape:
+                assets["track_heightfield.png"] = track.heightfield_png_bytes()
+                collision_heightfield_shape = None
+            else:
+                assets["track_heightfield.png"] = track.heightfield_png_bytes(
+                    max_rows=collision_heightfield_shape[0],
+                    max_columns=collision_heightfield_shape[1],
+                )
             assets["track_albedo.png"] = track.albedo_png_bytes()
             assets["track_visual.obj"] = track.mujoco_visual_obj_bytes()
         except AttributeError as exc:
@@ -633,8 +729,37 @@ def load_mujoco_model(
         spawn_yaw=spawn_yaw,
         spawn_index=spawn_index,
         model_name=model_name,
+        collision_heightfield_shape=collision_heightfield_shape,
     )
-    return mujoco.MjModel.from_xml_string(xml, assets=assets)
+    model = mujoco.MjModel.from_xml_string(xml, assets=assets)
+    if track is not None:
+        # MuJoCo currently decodes even a 16-bit PNG hfield through an
+        # eight-bit internal image path.  Replace those decoded samples with
+        # TrackSpec's exact normalized values so physics, road-frame sampling,
+        # Warp rendering, and browser assets all originate from one field.
+        try:
+            normalized, _, _ = track.normalized_heightfield()
+        except AttributeError as exc:
+            raise TypeError("track must implement the TrackSpec scene interface") from exc
+        heightfield_id = int(
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_HFIELD, "track_heightfield")
+        )
+        if heightfield_id < 0:
+            raise ValueError("compiled track scene is missing 'track_heightfield'")
+        row_count = int(model.hfield_nrow[heightfield_id])
+        column_count = int(model.hfield_ncol[heightfield_id])
+        expected_shape = (row_count, column_count)
+        values = np.asarray(normalized, dtype=model.hfield_data.dtype)
+        values = _sample_heightfield_grid(values, expected_shape)
+        if values.shape != expected_shape:
+            raise ValueError(
+                "TrackSpec heightfield shape does not match compiled MuJoCo hfield: "
+                f"{values.shape} != {expected_shape}"
+            )
+        start = int(model.hfield_adr[heightfield_id])
+        stop = start + row_count * column_count
+        model.hfield_data[start:stop] = values.reshape(-1)
+    return model
 
 
 def resolve_model_ids(model: Any, names: ModelNames = MODEL_NAMES) -> ModelIds:

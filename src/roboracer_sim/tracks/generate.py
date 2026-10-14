@@ -113,6 +113,15 @@ def _render_manifest(track: TrackSpec, hashes: dict[str, str]) -> str:
             )
         )
     lines.extend(
+        (
+            "",
+            "[generator]",
+            'kind = "assets"',
+            "browser_full_resolution = "
+            + _toml_value(bool(track.metadata.get("browser_full_resolution", False))),
+        )
+    )
+    lines.extend(
         ("", "[browser]", 'terrain_glb = "terrain.glb"', 'albedo_texture = "albedo.png"')
     )
     lines.append("")

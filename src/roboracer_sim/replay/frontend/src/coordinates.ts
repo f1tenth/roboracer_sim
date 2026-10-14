@@ -28,6 +28,14 @@ export function mujocoPositionToThree(
   );
 }
 
+/** Convert a direction without applying translation. */
+export function mujocoDirectionToThree(
+  direction: ReadonlyArray<number | null> | undefined,
+  target = new THREE.Vector3(),
+): THREE.Vector3 {
+  return mujocoPositionToThree(direction, target);
+}
+
 export function mujocoQuaternionToThree(
   wxyz: ReadonlyArray<number | null> | undefined,
   target = new THREE.Quaternion(),

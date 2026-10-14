@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from ..config import EnvConfig, ObservationConfig, TrackConfig
 from ..factory import make
@@ -52,8 +51,16 @@ def run_vision_smoke(
         raise ValueError("run_vision_smoke requires a Warp image EnvConfig")
     if steps < 1:
         raise ValueError("steps must be positive")
+    # The smoke example exercises the same device-resident public boundary as
+    # vision PPO even when a caller starts from the backward-compatible NumPy
+    # default.  Only the two final boolean reductions are materialized below.
+    config = replace(
+        config,
+        observation=replace(config.observation, array_backend="jax"),
+    )
     env = make(config)
-    observation, state = env.reset(seed)
+    reset_key = jax.random.PRNGKey(seed)
+    observation, state = env.reset(reset_key)
     image = prepare_vision_input(observation, depth_max=config.observation.depth_max)
     proprioception = jnp.asarray(observation.proprioception, dtype=jnp.float32)
     encoder = VisionEncoder()
@@ -61,35 +68,39 @@ def run_vision_smoke(
     features = jax.jit(encoder.apply)(encoder_params, image, proprioception)
     policy = VisionPolicy()
     policy_params = policy.init(jax.random.PRNGKey(seed + 1), image, proprioception)
-    action = jax.jit(policy.apply)(policy_params, image, proprioception)
-    initial_positions = np.asarray(state.previous_position).copy()
-    for _ in range(steps):
-        observation, state, _, _, _ = env.step(seed, state, np.asarray(action))
+    apply_policy = jax.jit(policy.apply)
+    action = apply_policy(policy_params, image, proprioception)
+    initial_positions = jnp.asarray(state.previous_position)
+    for step_index in range(steps):
+        step_key = jax.random.fold_in(reset_key, step_index + 1)
+        observation, state, _, _, _ = env.step(step_key, state, action)
         image = prepare_vision_input(observation, depth_max=config.observation.depth_max)
         proprioception = jnp.asarray(observation.proprioception, dtype=jnp.float32)
-        action = jax.jit(policy.apply)(policy_params, image, proprioception)
-    final_positions = np.asarray(state.previous_position)
-    displacement = np.linalg.norm(final_positions - initial_positions, axis=-1)
+        action = apply_policy(policy_params, image, proprioception)
+    final_positions = jnp.asarray(state.previous_position)
+    displacement = jnp.linalg.norm(final_positions - initial_positions, axis=-1)
     shape = {}
     dtype = {}
     for name in ("rgb", "depth", "proprioception"):
         value = getattr(observation, name)
         if value is not None:
-            array = np.asarray(value)
-            shape[name] = tuple(array.shape)
-            dtype[name] = str(array.dtype)
+            shape[name] = tuple(value.shape)
+            dtype[name] = str(value.dtype)
     depth = getattr(observation, "depth", None)
-    finite_depth = depth is None or bool(np.isfinite(np.asarray(depth)).all())
+    finite_depth = jnp.asarray(True) if depth is None else jnp.isfinite(depth).all()
     # Distinct reset noise/actions should not alias world storage.  A single-world
     # smoke trivially satisfies isolation; multiworld checks compare trajectories.
-    independent = config.warp_batch_size == 1 or bool(np.ptp(displacement) > 1e-8)
+    independent = (
+        jnp.asarray(True) if config.warp_batch_size == 1 else jnp.ptp(displacement) > 1e-8
+    )
+    finite_depth_host, independent_host = jax.device_get((finite_depth, independent))
     return VisionSmokeResult(
         shape,
         dtype,
         tuple(features.shape),
         tuple(action.shape),
-        finite_depth,
-        independent,
+        bool(finite_depth_host),
+        bool(independent_host),
     )
 
 
@@ -109,6 +120,7 @@ def main(argv: list[str] | None = None) -> None:
             mode=args.mode,
             width=args.resolution,
             height=args.resolution,
+            array_backend="jax",
         ),
         warp_batch_size=args.batch_size,
     )

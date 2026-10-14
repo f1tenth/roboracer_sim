@@ -128,6 +128,40 @@ def test_authored_spawn_index_is_validated_and_selected() -> None:
     assert bool(state.lap_armed)
 
 
+def test_authored_sector_start_initializes_phase_but_defers_task_credit() -> None:
+    track = load_track("offroad_3d")
+    env = MjxRacingEnv(
+        EnvConfig(
+            track=TrackConfig(track=track),
+            reset=ResetConfig(
+                mode="authored",
+                authored_spawn_index=1,
+                defer_task_until_start=True,
+            ),
+            vehicle=VehicleConfig(
+                control_decimation=1,
+                settling_steps=0,
+                spawn_xy_noise=0.0,
+                spawn_yaw_noise=0.0,
+            ),
+        ),
+        track=track,
+    )
+
+    _, state = _ready(jax.jit(env.reset)(jax.random.key(19)))
+    expected_checkpoint = np.searchsorted(
+        np.asarray(env.track.checkpoint_s),
+        float(state.progress),
+        side="right",
+    )
+
+    assert int(state.next_checkpoint) == int(expected_checkpoint)
+    assert int(state.next_checkpoint) > 0
+    assert not bool(state.lap_armed)
+    assert not bool(state.lap_valid)
+    assert float(state.checkpoint_credit) == 0.0
+
+
 def test_road_reset_rejects_corridor_narrower_than_vehicle_footprint() -> None:
     pytest.importorskip("mujoco.mjx", reason="MJX is not installed")
     track = load_track("flat_debug")
@@ -176,6 +210,27 @@ def test_road_reset_is_deterministic_and_starts_with_unarmed_lap(
         second[1].previous_heading_error_cost,
     )
     assert not bool(first[1].lap_armed)
+
+
+def test_bidirectional_road_reset_uniformly_samples_both_track_orientations() -> None:
+    env = _road_environment("flat_debug")
+    env = MjxRacingEnv(
+        replace(
+            env.config,
+            reset=replace(env.config.reset, road_heading_mode="bidirectional"),
+        ),
+        track=env.track_spec,
+    )
+    keys = jax.random.split(jax.random.key(157), 256)
+    _, states = _ready(jax.jit(jax.vmap(env.reset))(keys))
+    projections = _ready(jax.vmap(lambda qpos: _project_pose(env, qpos))(states.data.qpos))
+    heading = np.asarray(projections.heading_error)
+    forward = np.abs(heading) < 0.5 * np.pi
+    reverse = np.abs(heading) > 0.5 * np.pi
+
+    assert forward.sum() > 96
+    assert reverse.sum() > 96
+    assert np.all(forward | reverse)
 
 
 @pytest.mark.parametrize("batch_size", (1, 4, 32))

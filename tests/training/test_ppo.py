@@ -190,6 +190,7 @@ def test_distinct_environment_routes_training_evaluation_replay_and_metadata(
         "authored_spawn_index": 0,
         "contact_margin": 0.005,
         "corridor_edge_margin": 0.05,
+        "defer_task_until_start": False,
         "heading_error_range": [-0.2, 0.2],
         "lateral_offset_fraction_range": [-0.35, 0.35],
         "mode": "authored",

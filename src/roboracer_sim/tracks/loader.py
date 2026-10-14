@@ -30,7 +30,13 @@ TRACK_PATH_ENV = "ROBORACER_SIM_TRACK_DIR"
 
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 _BUILTIN_ROOT = Path(__file__).resolve().parent / "builtin"
-_BUILTIN_ORDER = ("flat_debug", "repaired_terrain", "offroad_3d")
+_BUILTIN_ORDER = (
+    "flat_debug",
+    "repaired_terrain",
+    "offroad_3d",
+    "rock_garden",
+    "rock_garden_v2",
+)
 
 # The packaged reusable vehicle is authored at these nominal dimensions.  They
 # are used only to keep generated spawn poses conservatively above terrain at
@@ -400,7 +406,12 @@ def _rotation_matrix_to_quaternion_wxyz(rotation: np.ndarray) -> np.ndarray:
 
 
 def _parse_gate(
-    item: Mapping[str, Any], reference: ReferenceLine, *, default_name: str
+    item: Mapping[str, Any],
+    reference: ReferenceLine,
+    heightfield_m: np.ndarray,
+    bounds: TrackBounds,
+    *,
+    default_name: str,
 ) -> GateSpec:
     name = str(item.get("name", default_name))
     fraction = float(item.get("reference_fraction", 0.0))
@@ -408,8 +419,25 @@ def _parse_gate(
     half_height = float(item.get("half_height", 1.0))
     center_value = item.get("center")
     normal_value = item.get("normal")
+    terrain_anchored = item.get("terrain_anchored", False)
+    if not isinstance(terrain_anchored, bool):
+        raise ValueError("gate terrain_anchored must be a boolean")
     if center_value is None:
-        center = point + half_height * up
+        if terrain_anchored:
+            # Some generated references intentionally omit obstacle-scale
+            # relief so Frenet headings stay smooth.  An opted-in finite gate
+            # still begins at the exact physical heightfield, preventing a low
+            # rut from letting the vehicle pass underneath the checkpoint.
+            physical_point = np.asarray(point, dtype=np.float64).copy()
+            physical_point[2] = float(
+                _bilinear_grid_sample(
+                    heightfield_m,
+                    _world_to_grid(physical_point[None, :2], bounds, heightfield_m.shape),
+                )[0]
+            )
+            center = physical_point + half_height * up
+        else:
+            center = point + half_height * up
     else:
         center = np.asarray(center_value, dtype=np.float64)
     if normal_value is None:
@@ -500,7 +528,8 @@ def _load_from_manifest(manifest: Path, *, trusted_builtin: bool) -> TrackSpec:
     coordinate = CoordinateFrame(**dict(_table(document, "coordinate")))
     generator_config = _table(document, "generator")
     source_assets: dict[str, Path] = {}
-    if generator_config:
+    generator_kind = str(generator_config.get("kind", ""))
+    if generator_config and generator_kind != "assets":
         data = generate(
             generator_config,
             _table(document, "reference"),
@@ -525,11 +554,24 @@ def _load_from_manifest(manifest: Path, *, trusted_builtin: bool) -> TrackSpec:
         data.target_speeds,
         surface_normals=surface_normals,
     )
-    start_gate = _parse_gate(_table(document, "start_gate"), reference, default_name="start")
+    heightfield_m = np.asarray(data.heightfield_m)
+    start_gate = _parse_gate(
+        _table(document, "start_gate"),
+        reference,
+        heightfield_m,
+        bounds,
+        default_name="start",
+    )
     if start_gate.reference_fraction != 0.0:
         raise ValueError("start_gate.reference_fraction must be zero")
     checkpoints = tuple(
-        _parse_gate(item, reference, default_name=f"checkpoint_{index + 1}")
+        _parse_gate(
+            item,
+            reference,
+            heightfield_m,
+            bounds,
+            default_name=f"checkpoint_{index + 1}",
+        )
         for index, item in enumerate(_sequence(document, "checkpoints"))
     )
     spawns = tuple(
@@ -586,6 +628,9 @@ def _load_from_manifest(manifest: Path, *, trusted_builtin: bool) -> TrackSpec:
             "license": str(document.get("license", "")),
             "tags": tuple(str(tag) for tag in document.get("tags", [])),
             "generator": str(generator_config.get("kind", "assets")),
+            "browser_full_resolution": bool(
+                generator_config.get("browser_full_resolution", False)
+            ),
         },
     )
     for name, value in browser_assets.items():

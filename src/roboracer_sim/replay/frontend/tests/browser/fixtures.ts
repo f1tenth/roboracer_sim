@@ -1,4 +1,5 @@
 import { expect, type Page, type Route } from "@playwright/test";
+import { Buffer } from "node:buffer";
 
 const FRAME_COUNT = 6;
 const TIMESTEP = 0.1;
@@ -50,6 +51,7 @@ function discovery(run: FixtureRun) {
 }
 
 function manifest(run: FixtureRun) {
+  const hasDepth = run.runID === "newest-run";
   return {
     schema_version: 1,
     run_id: run.runID,
@@ -59,7 +61,7 @@ function manifest(run: FixtureRun) {
     timestep: TIMESTEP,
     frame_count: FRAME_COUNT,
     chunk_size: FRAME_COUNT,
-    fields: {},
+    fields: hasDepth ? { depth: { dtype: "<f2", shape: [4, 6] } } : {},
     chunks: [
       {
         index: 0,
@@ -74,6 +76,19 @@ function manifest(run: FixtureRun) {
     config: {
       surface_names: ["asphalt", "dirt"],
       reward_component_names: ["progress", "tracking", "safety"],
+      ...(hasDepth ? {
+        sensor_observation: {
+          field: "depth", stored_representation: "policy_normalized_linear",
+          policy_frame_stack: 2,
+          source_depth_min: 0.1, source_depth_max: 4,
+        },
+      } : {}),
+      environment: {
+        observation: {
+          camera: "terrain_depth", mode: "depth", width: 6, height: 4,
+          depth_min: 0.1, depth_max: 4,
+        },
+      },
       viewer: {
         reference_line: [
           [0, 0, 0], [4, 0, 0], [4, 4, 0.2], [0, 4, 0.1],
@@ -137,6 +152,15 @@ function chunk(run: FixtureRun) {
   };
 }
 
+function depthChunk(): Buffer {
+  const frameSize = 6 * 4;
+  const values = Float32Array.from(Array.from(
+    { length: FRAME_COUNT * frameSize },
+    (_, index) => Math.min(1, Math.floor(index / frameSize) * 0.12 + index % frameSize / frameSize),
+  ));
+  return Buffer.from(values.buffer);
+}
+
 function findRun(runID: string): FixtureRun | undefined {
   return runs.find((run) => run.runID === runID);
 }
@@ -168,6 +192,23 @@ async function fulfillAPI(route: Route): Promise<void> {
     return;
   }
   if (segments[3] === "chunks" && segments[4] === "0") {
+    if (segments[5] === "depth" && run.runID === "newest-run") {
+      await route.fulfill({
+        body: depthChunk(),
+        contentType: "application/octet-stream",
+        headers: {
+          "X-Depth-Count": String(FRAME_COUNT),
+          "X-Depth-Dtype": "float32",
+          "X-Depth-Width": "6",
+          "X-Depth-Height": "4",
+          "X-Depth-Representation": "policy-normalized-linear",
+          "X-Depth-Normalization": "linear-0-1-near-to-far",
+          "X-Depth-Min": "0.1",
+          "X-Depth-Max": "4",
+        },
+      });
+      return;
+    }
     await route.fulfill({ json: chunk(run) });
     return;
   }

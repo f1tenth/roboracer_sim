@@ -17,6 +17,7 @@ permissions:
   contents: read
 
 env:
+  CUDA_VISIBLE_DEVICES: "0"
   MUJOCO_GL: egl
   XLA_PYTHON_CLIENT_PREALLOCATE: "false"
 
@@ -32,17 +33,54 @@ jobs:
           enable-cache: true
       - run: uv python install 3.13
       - run: uv sync --locked --extra cuda --extra dev --extra training
-      - name: Report accelerator runtimes
+      - name: Require the locked CUDA 13 simulation stack
+        run: |
+          uv run --frozen python - <<'PY'
+          from importlib.metadata import version
+
+          import jax
+          import warp as wp
+
+          expected = {
+              "flax": "0.12.9",
+              "jax": "0.11.1",
+              "jaxlib": "0.11.1",
+              "jax-cuda13-pjrt": "0.11.1",
+              "jax-cuda13-plugin": "0.11.1",
+              "mujoco": "3.12.0",
+              "mujoco-mjx": "3.12.0",
+              "mujoco-warp": "3.12.0",
+              "optax": "0.2.6",
+              "warp-lang": "1.16.0",
+          }
+          actual = {name: version(name) for name in expected}
+          print("Runtime versions:", actual)
+          assert actual == expected
+
+          jax_devices = jax.devices()
+          warp_devices = wp.get_cuda_devices()
+          print("JAX devices:", jax_devices)
+          print("Warp CUDA devices:", warp_devices)
+          assert any(device.platform == "gpu" for device in jax_devices), "JAX sees no GPU"
+          assert warp_devices, "Warp sees no CUDA device"
+          PY
+      - name: Functional MJX-Warp scans and vision inference
         run: >-
-          uv run python -c
-          "import jax, warp as wp; print(jax.devices()); print(wp.get_cuda_devices())"
-      - name: Warp rendering and native multiworld isolation
-        run: >-
-          uv run pytest
+          uv run --frozen pytest
           tests/envs/test_warp_gpu.py
           tests/training/test_warp_vision_smoke.py
-          -m gpu
+          -m "gpu and not slow"
           --durations=20
+      - name: Functional 128-world MJX-Warp acceptance
+        run: >-
+          uv run --frozen pytest
+          tests/envs/test_warp_gpu.py
+          -m "gpu and slow"
+          --durations=10
       - name: Optional large-batch MJX checks
         if: ${{ inputs.run_benchmarks }}
-        run: uv run pytest tests/envs/test_mjx_gpu_benchmarks.py -m "gpu and slow" --durations=10
+        run: >-
+          uv run --frozen pytest
+          tests/envs/test_mjx_gpu_benchmarks.py
+          -m "gpu and slow"
+          --durations=10

@@ -25,11 +25,11 @@
 
     <main class="workspace">
       <section class="stage" aria-label="3D race replay">
-        <canvas id="viewport" tabindex="0" aria-label="Interactive 3D race view"></canvas>
+        <canvas id="viewport" tabindex="0" title="Chase and orbit: drag to rotate, right-drag to pan, scroll to zoom" aria-label="Interactive 3D race view. In chase and orbit modes, drag to rotate, right-drag to pan, and scroll to zoom."></canvas>
         <div class="stage-gradient" aria-hidden="true"></div>
         <div class="stage-heading"><p id="track-kicker">NO RUN SELECTED</p><h1 id="run-title">Waiting for a completed rollout</h1></div>
         <div class="view-toolbar" aria-label="Scene controls">
-          <label>Camera<select id="camera-mode"><option value="chase">Chase</option><option value="driver">Driver</option><option value="orbit">Orbit</option><option value="top">Top-down</option></select></label>
+          <label>Camera<select id="camera-mode"><option value="chase">Chase · interactive</option><option value="driver">Driver</option><option value="orbit">Orbit</option><option value="top">Top-down</option></select></label>
           <label>Trail<input id="trail-length" type="range" min="0" max="100" value="35" /></label>
           <details class="overlay-menu">
             <summary>Overlays</summary>
@@ -75,6 +75,24 @@
           <article><span>Reward</span><strong id="metric-reward">—</strong></article>
         </div>
         <section class="events" aria-label="Event status"><span id="event-collision">COLLISION</span><span id="event-rollover">ROLLOVER</span><span id="event-offroad">OFF-ROAD</span></section>
+        <section class="depth-panel" aria-labelledby="depth-title">
+          <div class="depth-title">
+            <div><span id="depth-title">Policy camera — current depth channel</span><small id="depth-meta">NOT RECORDED</small></div>
+            <strong id="depth-range">—</strong>
+          </div>
+          <div class="depth-frame">
+            <canvas id="depth-viewport" aria-label="Depth image observed by the policy at the playback cursor" hidden></canvas>
+            <div id="depth-empty" class="depth-empty">Depth input was not recorded for this rollout.</div>
+          </div>
+          <div id="depth-colorbar" class="depth-colorbar" hidden>
+            <canvas id="depth-colorbar-canvas" width="256" height="10" aria-label="Turbo depth color scale from near to far"></canvas>
+            <div class="depth-scale-direction"><b>NEAR</b><strong>NEAR → FAR</strong><b>FAR</b></div>
+            <div class="depth-scale-ticks" aria-label="Optical-axis depth tick values in metres">
+              <output id="depth-near">—</output><output id="depth-quarter">—</output><output id="depth-middle">—</output><output id="depth-three-quarter">—</output><output id="depth-far">—</output>
+            </div>
+          </div>
+          <p id="depth-error" class="depth-error" role="status" aria-live="polite" hidden></p>
+        </section>
         <section class="chart-panel"><div class="chart-title"><span>Speed</span><small>m/s</small></div><div id="speed-chart" class="chart"></div></section>
         <section class="chart-panel"><div class="chart-title"><span>Reference errors</span><small>m · rad</small></div><div id="error-chart" class="chart"></div></section>
         <section class="chart-panel"><div class="chart-title"><span>Reward</span><small>per step</small></div><div id="reward-chart" class="chart"></div></section>

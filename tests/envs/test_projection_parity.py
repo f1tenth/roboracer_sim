@@ -19,7 +19,7 @@ def _circular_index_distance(left: int, right: int, count: int) -> int:
     return min(direct, count - direct)
 
 
-@pytest.mark.parametrize("track_id", list_tracks()[:3])
+@pytest.mark.parametrize("track_id", list_tracks()[:4])
 def test_every_builtin_spawn_globally_projects_near_its_reference(track_id: str) -> None:
     spec = load_track(track_id)
     track = make_jax_track(spec)

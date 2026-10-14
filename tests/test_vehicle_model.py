@@ -115,7 +115,17 @@ def test_generated_scene_has_repaired_vehicle_invariants() -> None:
 
     for name in MODEL_NAMES.wheel_visual_geoms:
         geom = root.find(f".//geom[@name='{name}']")
-        assert geom is not None and geom.get("type") == "cylinder"
+        assert geom is not None and geom.get("type") == "mesh"
+        assert geom.get("mesh") == MODEL_NAMES.wheel_visual_mesh
+        assert geom.get("size") is None
+    for name in ("wheel_fl_visual", "wheel_bl_visual"):
+        assert root.find(f".//geom[@name='{name}']").get("quat") == "0 0 0 1"
+    for name in ("wheel_fr_visual", "wheel_br_visual"):
+        assert root.find(f".//geom[@name='{name}']").get("quat") is None
+    wheel_mesh = root.find(f"./asset/mesh[@name='{MODEL_NAMES.wheel_visual_mesh}']")
+    assert wheel_mesh is not None
+    assert wheel_mesh.get("file") == "wheel.stl"
+    assert wheel_mesh.get("scale") == "1 1 1"
     for name in MODEL_NAMES.wheel_collision_geoms:
         geom = root.find(f".//geom[@name='{name}']")
         assert geom is not None and geom.get("type") == "capsule"

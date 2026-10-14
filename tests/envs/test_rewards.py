@@ -64,6 +64,7 @@ def _terms(
     progress_delta: float | None = None,
     track_speed: float = 3.0,
     offroad_fraction: float = 0.0,
+    lap_valid: bool = True,
     projection_valid: bool = True,
     projection_continuity_valid: bool = True,
     lateral_error: float = 0.0,
@@ -82,12 +83,13 @@ def _terms(
             projected_progress_delta=jnp.asarray(progress_delta, dtype=jnp.float32),
         )
     race = race.replace(
+        lap_valid=jnp.asarray(lap_valid),
         projection=race.projection.replace(
             continuity_valid=jnp.asarray(projection_continuity_valid),
             valid=jnp.asarray(projection_valid),
             lateral_error=jnp.asarray(lateral_error, dtype=jnp.float32),
             heading_error=jnp.asarray(heading_error, dtype=jnp.float32),
-        )
+        ),
     )
     return reward_terms(
         track=track,
@@ -185,14 +187,14 @@ def test_collision_and_rollover_dominate_maximum_progress_and_lap_shaping() -> N
     rollover = _terms(rollover=True)
 
     assert float(safe.total()) > 0.0
-    assert float(collision.total()) < 0.0
-    assert float(rollover.total()) < 0.0
-    np.testing.assert_allclose(
-        safe.total() - collision.total(), RewardConfig().collision, rtol=1e-6
-    )
-    np.testing.assert_allclose(
-        safe.total() - rollover.total(), RewardConfig().rollover, rtol=1e-6
-    )
+    assert float(collision.progress) == 0.0
+    assert float(collision.lap_completion) == 0.0
+    assert float(collision.lap_time) == 0.0
+    assert float(rollover.progress) == 0.0
+    assert float(rollover.lap_completion) == 0.0
+    assert float(rollover.lap_time) == 0.0
+    assert float(collision.total()) == pytest.approx(-RewardConfig().collision)
+    assert float(rollover.total()) == pytest.approx(-RewardConfig().rollover)
 
 
 def test_collision_dominates_adversarial_constructed_progress_delta() -> None:
@@ -204,7 +206,9 @@ def test_collision_dominates_adversarial_constructed_progress_delta() -> None:
     )
 
     assert float(collision.total()) < 0.0
-    assert float(collision.progress) == pytest.approx(0.5 * RewardConfig().progress)
+    assert float(collision.progress) == 0.0
+    assert float(collision.lap_completion) == 0.0
+    assert float(collision.lap_time) == 0.0
 
 
 def test_bounded_frenet_improvement_terms_telescope_over_transitions() -> None:
@@ -313,12 +317,11 @@ def test_terminal_penalty_dominates_maximum_frenet_correction_bonus() -> None:
         previous_heading_error_cost=1.0,
     )
 
-    assert float(collision.lateral_error_improvement) == pytest.approx(
-        RewardConfig().lateral_error_improvement
-    )
-    assert float(collision.heading_error_improvement) == pytest.approx(
-        RewardConfig().heading_error_improvement
-    )
+    assert float(collision.lateral_error_improvement) == 0.0
+    assert float(collision.heading_error_improvement) == 0.0
+    assert float(collision.progress) == 0.0
+    assert float(collision.lap_completion) == 0.0
+    assert float(collision.lap_time) == 0.0
     assert float(collision.total()) < 0.0
 
 
@@ -327,11 +330,11 @@ def test_sustained_offroad_terminal_impulse_dominates_positive_shaping() -> None
     sustained_offroad = _terms(sustained_offroad=True)
 
     assert float(safe.total()) > 0.0
-    assert float(sustained_offroad.total()) < 0.0
-    np.testing.assert_allclose(
-        safe.total() - sustained_offroad.total(),
-        RewardConfig().offroad_termination,
-        rtol=1e-6,
+    assert float(sustained_offroad.progress) == 0.0
+    assert float(sustained_offroad.lap_completion) == 0.0
+    assert float(sustained_offroad.lap_time) == 0.0
+    assert float(sustained_offroad.total()) == pytest.approx(
+        -RewardConfig().offroad_termination
     )
 
 
@@ -367,6 +370,60 @@ def test_invalid_or_offroad_projection_cannot_receive_positive_progress() -> Non
     assert float(invalid.progress) == 0.0
     assert float(offroad.progress) == 0.0
     assert float(offroad.offroad) < 0.0
+
+
+def test_invalidated_lap_resumes_safe_dense_progress_after_rejoining() -> None:
+    config = RewardConfig.course_completion_focused()
+    invalid_attempt = _terms(
+        reward_config=config,
+        lap_completed=False,
+        lap_valid=False,
+        progress_delta=0.1,
+        offroad_fraction=0.0,
+    )
+
+    track = make_jax_track(load_track("flat_debug"))
+    assert float(invalid_attempt.progress) == pytest.approx(
+        config.progress * 0.1 / track.length
+    )
+    assert float(invalid_attempt.total()) > 0.0
+
+
+@pytest.mark.parametrize(
+    ("overrides"),
+    (
+        {"projection_continuity_valid": False},
+        {"projection_valid": False},
+        {"lateral_error": 1.001},
+        {"heading_error": 0.5 * np.pi},
+        {"offroad_fraction": 0.01},
+    ),
+)
+def test_invalidated_lap_still_requires_locally_safe_positive_progress(
+    overrides: dict[str, object],
+) -> None:
+    terms = _terms(
+        reward_config=RewardConfig.course_completion_focused(),
+        lap_completed=False,
+        lap_valid=False,
+        progress_delta=0.1,
+        **overrides,
+    )
+
+    assert float(terms.progress) == 0.0
+
+
+def test_invalidated_lap_keeps_negative_progress_signed() -> None:
+    config = RewardConfig.course_completion_focused()
+    terms = _terms(
+        reward_config=config,
+        lap_completed=False,
+        lap_valid=False,
+        progress_delta=-0.1,
+    )
+    track = make_jax_track(load_track("flat_debug"))
+
+    assert float(terms.progress) == pytest.approx(-config.progress * 0.1 / track.length)
 
 
 def test_forward_centerline_reward_orders_above_stop_reverse_and_crash() -> None:

@@ -7,10 +7,24 @@ import tomllib
 import numpy as np
 import pytest
 
-from roboracer_sim.tracks import TrackArrays, list_tracks, load_track, project_to_reference
-from roboracer_sim.tracks.generators import _closed_catmull_rom, _curvature_speed_scale
+from roboracer_sim.tracks import (
+    LapProgress,
+    TrackArrays,
+    advance_lap_progress,
+    list_tracks,
+    load_track,
+    project_to_reference,
+)
+from roboracer_sim.tracks.generators import (
+    _closed_catmull_rom,
+    _curvature_speed_scale,
+    _polyline_distance,
+    _rock_garden_safe_lateral,
+    _sample_height,
+    generate,
+)
 
-BUILTINS = ("flat_debug", "repaired_terrain", "offroad_3d")
+BUILTINS = ("flat_debug", "repaired_terrain", "offroad_3d", "rock_garden")
 
 
 def _glb_parts(value: bytes) -> tuple[dict[str, object], bytes]:
@@ -48,7 +62,7 @@ def test_builtins_are_complete_immutable_bundles(track_id: str) -> None:
 
 
 def test_registry_has_stable_builtin_order() -> None:
-    assert list_tracks()[:3] == BUILTINS
+    assert list_tracks()[:4] == BUILTINS
 
 
 @pytest.mark.parametrize("track_id", BUILTINS)
@@ -231,6 +245,221 @@ def test_offroad_track_has_3d_relief_banking_and_variable_targets() -> None:
         "loose_gravel",
         "rough_grass",
     }
+
+
+def test_rock_garden_is_a_drivable_bidirectional_technical_course() -> None:
+    track = load_track("rock_garden")
+    reference = track.reference_line
+    xy = reference.points[:, :2].astype(np.float64)
+    segments = np.roll(xy, -1, axis=0) - xy
+    lengths = np.linalg.norm(segments, axis=1)
+    tangents = segments / lengths[:, None]
+    following = np.roll(tangents, -1, axis=0)
+    turns = np.arctan2(
+        tangents[:, 0] * following[:, 1] - tangents[:, 1] * following[:, 0],
+        np.sum(tangents * following, axis=1),
+    )
+    curvature = turns / (0.5 * (lengths + np.roll(lengths, -1)))
+    turn_sign = np.sign(curvature)
+    grades = np.degrees(
+        np.arctan2(
+            reference.tangents[:, 2],
+            np.linalg.norm(reference.tangents[:, :2], axis=1),
+        )
+    )
+
+    assert track.version == "1.0.0"
+    assert track.shape == (113, 129)
+    start_parameter = 2.0 * np.pi * 0.125
+    expected_start = np.asarray(
+        (
+            (9.0 + 2.5 * np.cos(3.0 * start_parameter)) * np.cos(start_parameter) - 1.8,
+            (7.0 + 2.0 * np.cos(3.0 * start_parameter)) * np.sin(start_parameter),
+        )
+    )
+    np.testing.assert_allclose(reference.points[0, :2], expected_start, atol=2e-3)
+    assert abs(float(curvature[0])) < 0.01
+    assert reference.total_length == pytest.approx(59.0, abs=0.25)
+    assert np.ptp(reference.segment_lengths) / np.mean(reference.segment_lengths) < 2e-4
+    assert np.ptp(track.heightfield_m) > 2.5
+    assert np.ptp(reference.points[:, 2]) > 1.8
+    assert float(np.max(np.abs(grades))) <= 15.0
+    assert float(grades[int(0.34 * len(grades)) : int(0.50 * len(grades))].mean()) > 4.0
+    assert float(grades[int(0.64 * len(grades)) : int(0.80 * len(grades))].mean()) < -6.0
+    assert float(reference.target_speeds.min()) == pytest.approx(2.0)
+    assert float(reference.target_speeds.max()) == pytest.approx(4.5)
+    reference_lap_time = float(
+        np.sum(reference.segment_lengths / reference.target_speeds, dtype=np.float64)
+    )
+    assert reference_lap_time < 20.0
+    assert reference_lap_time < reference.total_length / 3.0
+    right_hairpin = curvature[int(0.50 * len(curvature)) : int(0.60 * len(curvature))]
+    assert float(right_hairpin.max()) < -0.08
+    assert float(right_hairpin.min()) < -0.25
+    assert float(curvature.min()) < -0.4
+    assert float(curvature.max()) > 0.6
+    assert int(np.sum(turn_sign * np.roll(turn_sign, 1) < 0)) >= 6
+    assert 1.0 / float(np.max(np.abs(curvature))) > 1.5
+    assert set(np.unique(track.surface_labels)) == set(range(5))
+    assert {surface.name for surface in track.surfaces} == {
+        "packed_dirt",
+        "bedrock",
+        "loose_rock",
+        "gravel_shoulder",
+        "scrub",
+    }
+
+    cumulative = reference.cumulative_s.astype(np.float64)
+    nonlocal_minimum = np.inf
+    for index, point in enumerate(xy):
+        distance = np.linalg.norm(xy - point, axis=1)
+        arc_distance = np.abs(cumulative - cumulative[index])
+        arc_distance = np.minimum(arc_distance, reference.total_length - arc_distance)
+        distance[arc_distance < 6.0] = np.inf
+        nonlocal_minimum = min(nonlocal_minimum, float(distance.min()))
+    assert nonlocal_minimum > 4.8
+
+
+def test_rock_garden_retains_a_connected_vehicle_width_safe_line() -> None:
+    track = load_track("rock_garden")
+    reference = track.reference_line
+    phase = np.linspace(0.0, 1.0, len(reference.points), endpoint=False)
+    lateral_offset = _rock_garden_safe_lateral(phase)
+    centers = reference.points[:, :2] + lateral_offset[:, None] * reference.lateral_axes[:, :2]
+    footprint_labels: list[int] = []
+    wheel_height_spreads: list[float] = []
+    for center, tangent, lateral in zip(
+        centers,
+        reference.tangents[:, :2],
+        reference.lateral_axes[:, :2],
+        strict=True,
+    ):
+        footprint = np.asarray(
+            [
+                center + longitudinal * tangent + transverse * lateral
+                for longitudinal in (-0.24, 0.24)
+                for transverse in (-0.325, 0.325)
+            ]
+        )
+        footprint_labels.extend(track.sample_surface(footprint).tolist())
+        wheel_height_spreads.append(float(np.ptp(track.sample_height(footprint))))
+
+    off_track = track.to_numpy().surface_off_track
+    assert not np.any(off_track[np.asarray(footprint_labels, dtype=np.int32)])
+    assert max(wheel_height_spreads) < 0.22
+    assert float(np.max(np.abs(lateral_offset))) < 0.5
+
+
+def test_rock_garden_physical_sectors_have_authored_height_and_camber() -> None:
+    track = load_track("rock_garden")
+    assert track.source_path is not None
+    manifest = tomllib.loads(track.source_path.read_text(encoding="utf-8"))
+    generator_config = dict(manifest["generator"])
+    assert generator_config["washboard_amplitude"] == pytest.approx(0.025)
+    assert generator_config["washboard_wavelength"] >= 0.8
+    assert 8.0 <= generator_config["camber_degrees"] <= 10.0
+    assert 0.035 <= generator_config["rut_depth"] <= 0.05
+
+    baseline_config = dict(generator_config)
+    baseline_config.update(
+        washboard_amplitude=0.0,
+        camber_degrees=0.0,
+        rut_depth=0.0,
+        rock_count=0,
+        slalom_count=0,
+    )
+    baseline = generate(
+        baseline_config,
+        manifest["reference"],
+        track.bounds,
+        track.shape,
+        [surface.color_rgb for surface in track.surfaces],
+        bundle_dir=track.source_path.parent,
+        allowed_root=track.source_path.parent,
+    )
+    feature_height = track.heightfield_m - baseline.heightfield_m
+    x, y = np.meshgrid(
+        np.linspace(track.bounds.x_min, track.bounds.x_max, track.shape[1]),
+        np.linspace(track.bounds.y_min, track.bounds.y_max, track.shape[0]),
+    )
+    distance, nearest, _ = _polyline_distance(
+        x,
+        y,
+        track.reference_line.points[:, :2],
+    )
+    phase = nearest.astype(np.float64) / len(track.reference_line.points)
+    road = distance <= 1.2
+
+    def sector(low: float, high: float) -> np.ndarray:
+        return feature_height[road & (phase >= low) & (phase < high)]
+
+    assert 0.05 <= float(sector(0.08, 0.22).max()) <= 0.095
+    assert 0.022 <= float(np.max(np.abs(sector(0.245, 0.315)))) <= 0.03
+    assert -0.20 <= float(sector(0.52, 0.59).min()) <= -0.12
+    assert 0.12 <= float(sector(0.52, 0.59).max()) <= 0.20
+    assert -0.05 <= float(sector(0.68, 0.76).min()) <= -0.035
+    assert 0.07 <= float(sector(0.835, 0.915).max()) <= 0.10
+
+    # The whole authored right hairpin, including both endpoints, keeps the
+    # requested 8--10 degree outward bank.  Measure the camber contribution
+    # relative to the feature-free baseline so macro terrain does not mask it.
+    for fraction in (0.50, 0.53, 0.57, 0.61, 0.64):
+        index = int(round(fraction * len(track.reference_line.points))) % len(
+            track.reference_line.points
+        )
+        center = track.reference_line.points[index, :2]
+        lateral = track.reference_line.lateral_axes[index, :2]
+        sample_points = np.asarray((center - 0.6 * lateral, center + 0.6 * lateral))
+        crossfall = np.diff(_sample_height(feature_height, track.bounds, sample_points))[0]
+        bank_degrees = abs(float(np.degrees(np.arctan2(crossfall, 1.2))))
+        assert 8.0 <= bank_degrees <= 10.0
+
+
+def test_rock_garden_packaged_browser_assets_match_the_physical_heightfield() -> None:
+    track = load_track("rock_garden")
+    assert track.browser_asset_bytes("terrain_glb") == track.terrain_glb_bytes()
+    assert track.browser_asset_bytes("albedo_texture") == track.albedo_png_bytes()
+
+    document, binary = _glb_parts(track.browser_asset_bytes("terrain_glb"))
+    accessor = document["accessors"][0]
+    assert accessor["count"] == int(np.prod(track.shape))
+    view = document["bufferViews"][accessor["bufferView"]]
+    offset = int(view.get("byteOffset", 0)) + int(accessor.get("byteOffset", 0))
+    vertices = np.frombuffer(
+        binary,
+        dtype="<f4",
+        count=3 * accessor["count"],
+        offset=offset,
+    ).reshape(track.shape[0], track.shape[1], 3)
+    expected_x, expected_y = np.meshgrid(
+        np.linspace(track.bounds.x_min, track.bounds.x_max, track.shape[1]),
+        np.linspace(track.bounds.y_min, track.bounds.y_max, track.shape[0]),
+    )
+    np.testing.assert_array_equal(vertices[..., 0], expected_x.astype(np.float32))
+    np.testing.assert_array_equal(vertices[..., 1], expected_y.astype(np.float32))
+    np.testing.assert_array_equal(vertices[..., 2], track.heightfield_m)
+    assert int(track.albedo_rgb.max()) < 200
+
+
+def test_rock_garden_ordered_gates_complete_one_forward_lap() -> None:
+    track = load_track("rock_garden")
+    state = LapProgress()
+    time_seconds = 0.0
+    for gate in (*track.checkpoints, track.start_gate):
+        center = np.asarray(gate.center)
+        normal = np.asarray(gate.normal)
+        time_seconds += 1.0
+        state, completed = advance_lap_progress(
+            track,
+            state,
+            center - 0.1 * normal,
+            center + 0.1 * normal,
+            time_seconds,
+        )
+
+    assert completed
+    assert state.lap_count == 1
+    assert state.last_lap_time == pytest.approx(time_seconds)
 
 
 def _rotation_matrix(quaternion_wxyz: tuple[float, ...]) -> np.ndarray:

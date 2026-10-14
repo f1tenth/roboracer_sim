@@ -16,6 +16,8 @@ shapes, and dtypes. Standard viewer fields include:
   wheel fraction, and surface ID/physics;
 - lap count and current/last/best lap time;
 - collision, rollover, and off-road event flags.
+- optional `depth[H,W]` policy-camera input, stored as normalized `float16` for
+  vision-policy evaluation rollouts.
 
 Arbitrary additional numeric fields are retained. Frames are stored as
 compressed `chunks/frames-NNNNNN.npz`. A run contains:
@@ -67,6 +69,7 @@ read-only:
 | `GET /api/runs/{id}/manifest` | immutable schema/config metadata |
 | `GET /api/runs/{id}/summary` | compact completed-run metrics |
 | `GET /api/runs/{id}/chunks/{index}` | lazy JSON or compressed NPZ frames |
+| `GET /api/runs/{id}/chunks/{index}/depth` | lazy browser-ready binary depth frames |
 | `GET /api/runs/{id}/assets/{path}` | hash-indexed run-local assets |
 | `GET /api/runs/{id}/download` | self-contained ZIP export |
 
@@ -81,7 +84,16 @@ wraps the playhead explicitly.
 The UI supports historical and map-filtered selection, play/pause, restart,
 forward/back single-step, scrub, 0.25/0.5/1/2/4× speed, chase/driver/orbit/top
 cameras, trail length, reference/checkpoint/surface/sensor overlays, and ZIP
-download. The Surface toggle blends the categorical `SurfaceMaterial.color_rgb`
+download. Chase mode is interactive while it follows the vehicle: left-drag
+orbits around the car, right-drag pans, and the mouse wheel or a pinch gesture
+zooms; the resulting camera rig remains vehicle-relative during playback.
+Depth-enabled vision rollouts also show the current policy-camera
+channel at the playhead using the camera's native recorded resolution. The
+browser receives exact policy-normalized values, applies a fixed warm-near to
+cool-far Turbo map, and shows a five-tick optical-axis depth colorbar in metres.
+Depth chunks are cached and prefetched independently of telemetry; legacy and
+state-only runs remain playable and show an explicit
+`Depth input was not recorded` message. The Surface toggle blends the categorical `SurfaceMaterial.color_rgb`
 layer above the base terrain; it never hides the terrain itself. Metric cards
 and uPlot charts read the same lazily loaded chunk and cursor as the Three.js
 scene. The trail reuses one persistent buffer geometry.

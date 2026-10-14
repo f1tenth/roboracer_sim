@@ -52,6 +52,32 @@ def _gate_metadata(gate: Any) -> dict[str, Any]:
     }
 
 
+def _browser_asset_or_generated(
+    track: Any,
+    name: str,
+    generated: str,
+) -> bytes:
+    """Resolve an authored browser asset, falling back for programmatic tracks.
+
+    Bundle-backed ``TrackSpec`` instances retain the exact assets declared by
+    their manifest.  In particular, those assets may intentionally contain a
+    denser display mesh than the compact mesh generated at runtime.  Tracks
+    constructed directly from arrays normally have no declared browser asset,
+    so they keep the existing deterministic generation path.
+    """
+
+    browser_assets = getattr(track, "browser_assets", {})
+    if isinstance(browser_assets, Mapping) and name in browser_assets:
+        resolver = getattr(track, "browser_asset_bytes", None)
+        if not callable(resolver):
+            raise TypeError(
+                f"track declares browser asset {name!r} but cannot resolve its bytes"
+            )
+        return bytes(resolver(name))
+    generator = getattr(track, generated)
+    return bytes(generator())
+
+
 def _track_metadata(
     track: Any,
     *,
@@ -145,9 +171,19 @@ def snapshot_track_assets(
         surface_source = temporary_path / "surface_labels.glb"
         albedo_source = temporary_path / "albedo.png"
         metadata_source = temporary_path / "metadata.json"
-        terrain_source.write_bytes(track.terrain_glb_bytes())
-        surface_source.write_bytes(track.surface_glb_bytes())
-        albedo_source.write_bytes(track.albedo_png_bytes())
+        terrain_source.write_bytes(
+            _browser_asset_or_generated(track, "terrain_glb", "terrain_glb_bytes")
+        )
+        surface_source.write_bytes(
+            _browser_asset_or_generated(
+                track,
+                "surface_labels_glb",
+                "surface_glb_bytes",
+            )
+        )
+        albedo_source.write_bytes(
+            _browser_asset_or_generated(track, "albedo_texture", "albedo_png_bytes")
+        )
         metadata_source.write_text(
             json.dumps(metadata, ensure_ascii=False, allow_nan=False, indent=2) + "\n",
             encoding="utf-8",

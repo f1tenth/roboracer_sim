@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -82,6 +84,11 @@ def test_atomic_finalize_and_chunk_round_trip(tmp_path: Path) -> None:
     assert arrays["collision"].dtype == np.bool_
     with np.load(store.chunk_path("atomic-run", 0), allow_pickle=False) as archive:
         assert set(archive.files) == set(frame(0))
+
+    selected = store.load_chunk_fields("atomic-run", 0, ("position", "reward"))
+    assert set(selected) == {"position", "reward"}
+    with pytest.raises(KeyError, match="unknown replay fields"):
+        store.load_chunk_fields("atomic-run", 0, ("depth",))
 
 
 def test_manifest_summary_and_assets_are_self_contained(tmp_path: Path) -> None:
@@ -247,6 +254,93 @@ def test_track_snapshot_is_self_contained_and_viewer_discoverable(tmp_path: Path
         for asset in result.manifest.assets
         if asset.path == "track/surface_labels.glb"
     )
+
+
+def test_track_snapshot_preserves_authored_external_browser_mesh(tmp_path: Path) -> None:
+    from roboracer_sim.tracks import load_track
+    from roboracer_sim.tracks.generate import export_bundle
+
+    source = load_track("repaired_terrain")
+    bundle = export_bundle(source, tmp_path / "external-track")
+    terrain_path = bundle / "terrain.glb"
+    compact_hash = sha256(terrain_path.read_bytes()).hexdigest()
+    authored = source.terrain_glb_bytes(
+        max_rows=source.shape[0],
+        max_columns=source.shape[1],
+    )
+    authored_surface = source.surface_glb_bytes(
+        max_rows=source.shape[0],
+        max_columns=source.shape[1],
+    )
+    assert authored != source.terrain_glb_bytes()
+    terrain_path.write_bytes(authored)
+    (bundle / "authored_surface.glb").write_bytes(authored_surface)
+    manifest_path = bundle / "manifest.toml"
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    manifest_text = manifest_text.replace(
+        'albedo_texture = "albedo.png"',
+        'albedo_texture = "albedo.png"\nsurface_labels_glb = "authored_surface.glb"',
+    )
+    manifest_path.write_text(
+        manifest_text.replace(
+            compact_hash,
+            sha256(authored).hexdigest(),
+        ),
+        encoding="utf-8",
+    )
+    external = load_track(bundle)
+
+    writer = RolloutWriter(
+        tmp_path / "runs",
+        track_id=external.track_id,
+        track_version=external.version,
+        track_hash=external.content_hash,
+        timestep=0.02,
+        run_id="authored-browser-mesh",
+    )
+    writer.append(frame(0))
+    snapshot = snapshot_track_assets(writer, external)
+    result = writer.finalize()
+
+    replay_asset = result.path / "assets" / "track" / "terrain.glb"
+    replay_surface = result.path / "assets" / "track" / "surface_labels.glb"
+    assert replay_asset.read_bytes() == authored
+    assert replay_surface.read_bytes() == authored_surface
+    assert snapshot.terrain.sha256 == sha256(authored).hexdigest()
+    assert snapshot.surface_labels.sha256 == sha256(authored_surface).hexdigest()
+    assert snapshot.terrain.sha256 == external.asset_hashes["browser.terrain_glb"]
+    assert snapshot.surface_labels.sha256 == external.asset_hashes["browser.surface_labels_glb"]
+
+
+def test_track_snapshot_generates_assets_for_programmatic_track(tmp_path: Path) -> None:
+    from roboracer_sim.tracks import load_track
+
+    source = load_track("flat_debug")
+    programmatic = replace(
+        source,
+        source_path=None,
+        browser_assets={},
+        asset_hashes={},
+    )
+    writer = RolloutWriter(
+        tmp_path,
+        track_id=programmatic.track_id,
+        track_version=programmatic.version,
+        track_hash=programmatic.content_hash,
+        timestep=0.02,
+        run_id="programmatic-browser-mesh",
+    )
+    writer.append(frame(0))
+    snapshot = snapshot_track_assets(writer, programmatic)
+    result = writer.finalize()
+
+    assert (result.path / "assets" / "track" / "terrain.glb").read_bytes() == (
+        programmatic.terrain_glb_bytes()
+    )
+    assert (result.path / "assets" / "track" / "albedo.png").read_bytes() == (
+        programmatic.albedo_png_bytes()
+    )
+    assert snapshot.source_manifest is None
 
 
 @pytest.mark.parametrize("path", ["../escape.glb", "/absolute.glb", "nested/../../escape"])

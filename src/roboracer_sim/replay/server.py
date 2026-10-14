@@ -231,7 +231,11 @@ def create_app(
                     "Content-Length": str(descriptor.bytes),
                 },
             )
-        arrays = replay_store.load_chunk(run_id, index)
+        # Image observations use a dedicated binary endpoint.  Excluding them
+        # here keeps ordinary telemetry chunks small and, because NPZ members
+        # are decompressed lazily, avoids decoding depth just to update plots.
+        telemetry_fields = tuple(name for name in run.manifest.fields if name != "depth")
+        arrays = replay_store.load_chunk_fields(run_id, index, telemetry_fields)
         return JSONResponse(
             {
                 "run_id": run_id,
@@ -241,6 +245,71 @@ def create_app(
                 "fields": _finite_json(arrays),
             },
             headers=headers,
+        )
+
+    @app.get("/api/runs/{run_id}/chunks/{index}/depth")
+    async def depth_chunk(run_id: str, index: int) -> Any:
+        """Return exact recorded policy-depth values as little-endian float32.
+
+        Float16 is the compact on-disk representation.  Expanding it to float32
+        is lossless and gives JavaScript a native typed-array view while leaving
+        color mapping entirely at the presentation boundary.
+        """
+
+        try:
+            run = replay_store.get(run_id)
+            descriptor = run.manifest.chunks[index] if index >= 0 else None
+            if descriptor is None or "depth" not in run.manifest.fields:
+                raise IndexError(index)
+            arrays = replay_store.load_chunk_fields(run_id, index, ("depth",))
+        except (KeyError, IndexError, ReplayStoreError, ReplaySchemaError):
+            raise not_found("depth chunk", index) from None
+
+        depth = np.asarray(arrays["depth"])
+        if depth.ndim == 4 and depth.shape[-1] == 1:
+            depth = depth[..., 0]
+        if depth.ndim != 3 or depth.shape[0] != descriptor.count:
+            raise HTTPException(status_code=422, detail="depth field must have shape (T,H,W)")
+
+        sensor = run.manifest.config.get("sensor_observation", {})
+        sensor = sensor if isinstance(sensor, dict) else {}
+        representation = sensor.get("stored_representation", "policy_normalized_linear")
+        depth_min = float(sensor.get("source_depth_min", 0.0))
+        depth_max = float(sensor.get("source_depth_max", 1.0))
+        normalized = np.asarray(depth, dtype=np.float32)
+        if representation == "metric_linear":
+            if not math.isfinite(depth_max) or depth_max <= 0.0:
+                raise HTTPException(status_code=422, detail="invalid metric depth range")
+            normalized = normalized / depth_max
+        elif representation != "policy_normalized_linear":
+            raise HTTPException(status_code=422, detail="unsupported depth representation")
+        normalized = np.ascontiguousarray(
+            np.clip(
+                np.nan_to_num(normalized, nan=1.0, posinf=1.0, neginf=0.0),
+                0.0,
+                1.0,
+            ).astype("<f4", copy=False)
+        )
+        payload = BytesIO(normalized.tobytes(order="C"))
+        size = payload.getbuffer().nbytes
+        height, width = normalized.shape[1:]
+        return StreamingResponse(
+            _stream_file(payload),
+            media_type="application/octet-stream",
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "ETag": f'"{descriptor.sha256}-depth-f32-policy-v1"',
+                "Content-Length": str(size),
+                "X-Depth-Dtype": "float32",
+                "X-Depth-Width": str(width),
+                "X-Depth-Height": str(height),
+                "X-Depth-Count": str(descriptor.count),
+                "X-Depth-Frame-Start": str(descriptor.start),
+                "X-Depth-Representation": "policy-normalized-linear",
+                "X-Depth-Normalization": "linear-0-1-near-to-far",
+                "X-Depth-Min": repr(depth_min),
+                "X-Depth-Max": repr(depth_max),
+            },
         )
 
     @app.get("/api/runs/{run_id}/assets")

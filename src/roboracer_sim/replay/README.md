@@ -24,6 +24,7 @@ any additional numeric arrays:
 | `surface` / `surface_id` | scalar integer | Surface class |
 | `lap_count`, lap-time fields | scalar | Lap state |
 | `collision`, `rollover`, `offroad` | scalar bool | Event flags |
+| `depth` | `(H,W)` | Optional latest policy depth channel, sanitized/clipped and normalized to `[0,1]` as `float16` |
 
 Use `RolloutStore.create_writer(...)`, call `append(...)` at control frequency,
 then call `finalize(...)`. A run may snapshot GLB, textures, or JSON geometry with
@@ -47,6 +48,23 @@ Older or custom runs may omit the vehicle asset or articulation fields. The
 viewer keeps its simple rigid fallback car in that case; a successfully loaded
 MJCF-derived asset replaces the fallback.
 
+Vision-policy evaluation records `depth` by default. Frame zero is the authored
+reset image; each later image is aligned with that frame's displayed post-step
+pose and supplies the current channel for the next policy decision. The regular
+JSON telemetry endpoint deliberately omits this image-sized field. The viewer
+loads cacheable little-endian `float32` chunks from
+`/api/runs/{run_id}/chunks/{index}/depth`, losslessly expanded from the
+normalized `float16` actor channel in the downloadable NPZ files. The browser
+applies a fixed Turbo color map and a five-tick optical-axis distance legend;
+the canvas backing store remains at the recorded camera resolution and CSS
+uses nearest-neighbor scaling. The displayed image is the current channel of
+the actor's two-frame depth stack, not its proprioceptive input. Runs without
+the field display a clear not-recorded state.
+
 The browser source is a pinned TypeScript/Vite project in `frontend/`. Rebuild the
 packaged, offline-capable files served by FastAPI with `cd frontend && npm ci &&
 npm run build`.
+
+Chase and orbit cameras accept left-drag orbit, right-drag pan, and wheel/pinch
+zoom. In chase mode, the adjusted camera and look-at offsets stay attached to
+the moving vehicle instead of resetting on every replay frame.

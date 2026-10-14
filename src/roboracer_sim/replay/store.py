@@ -544,11 +544,33 @@ class RolloutStore:
         )
         return path
 
-    def load_chunk(self, run_id: str, index: int) -> dict[str, np.ndarray]:
+    def load_chunk_fields(
+        self,
+        run_id: str,
+        index: int,
+        field_names: Iterable[str] | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Load and validate selected arrays from one compressed frame chunk.
+
+        Selecting fields matters for image observations: NumPy's NPZ reader
+        decompresses members lazily, so the telemetry JSON endpoint can avoid
+        materializing a multi-megabyte depth tensor while the dedicated binary
+        endpoint reads only that tensor.  ``None`` retains the established
+        all-fields behavior used by :meth:`load_chunk`.
+        """
+
         run = self.get(run_id)
         if index < 0 or index >= len(run.manifest.chunks):
             raise IndexError(index)
         descriptor = run.manifest.chunks[index]
+        requested = (
+            tuple(run.manifest.fields)
+            if field_names is None
+            else tuple(dict.fromkeys(field_names))
+        )
+        unknown = set(requested) - set(run.manifest.fields)
+        if unknown:
+            raise KeyError(f"unknown replay fields: {sorted(unknown)}")
         path = run.path / descriptor.file
         self._verify_file(
             path,
@@ -563,7 +585,7 @@ class RolloutStore:
                     raise ReplayStoreError(
                         f"chunk {index} fields do not match the rollout manifest"
                     )
-                arrays = {name: np.array(archive[name], copy=True) for name in archive.files}
+                arrays = {name: np.array(archive[name], copy=True) for name in requested}
         except (OSError, ValueError) as exc:
             raise ReplayStoreError(f"could not decode replay chunk {path}: {exc}") from exc
         for name, array in arrays.items():
@@ -574,6 +596,11 @@ class RolloutStore:
                     f"chunk {index} field {name!r} does not match manifest dtype/shape"
                 )
         return arrays
+
+    def load_chunk(self, run_id: str, index: int) -> dict[str, np.ndarray]:
+        """Load and validate every field from one compressed frame chunk."""
+
+        return self.load_chunk_fields(run_id, index)
 
     def asset_path(self, run_id: str, relative_path: str) -> Path:
         run = self.get(run_id)

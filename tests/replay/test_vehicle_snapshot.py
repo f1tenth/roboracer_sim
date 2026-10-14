@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from roboracer_sim.config import VehicleConfig
-from roboracer_sim.model import load_mujoco_model
+from roboracer_sim.model import MODEL_NAMES, load_mujoco_model
 from roboracer_sim.replay import (
     RolloutWriter,
     VehicleReplaySnapshot,
@@ -88,6 +88,16 @@ def _body_node(document: dict[str, object], body_name: str) -> dict[str, object]
     return matches[0]
 
 
+def _node_rotation(node: dict[str, object]) -> np.ndarray:
+    x, y, z, w = node["rotation"]
+    result = np.empty(9, dtype=np.float64)
+    mujoco.mju_quat2Mat(
+        result,
+        np.asarray((w, x, y, z), dtype=np.float64),
+    )
+    return result.reshape(3, 3)
+
+
 def test_vehicle_glb_uses_compiled_visual_meshes_and_joint_hierarchy() -> None:
     model = load_mujoco_model(
         track=load_track("repaired_terrain"),
@@ -133,11 +143,21 @@ def test_vehicle_glb_uses_compiled_visual_meshes_and_joint_hierarchy() -> None:
         and "geomType" in node["extras"]
     ]
     expected_visuals = sum(
-        int(model.geom_group[index]) == 2 and int(model.geom_bodyid[index]) != 0
+        int(model.geom_group[index]) == 2
+        and int(model.geom_bodyid[index]) != 0
+        and int(model.geom_contype[index]) == 0
+        and int(model.geom_conaffinity[index]) == 0
+        and float(model.geom_rgba[index, 3]) > 0.0
         for index in range(model.ngeom)
     )
     assert len(geom_nodes) == expected_visuals
     assert not any(node["extras"].get("mujocoGeom") == "terrain_visual" for node in geom_nodes)
+    assert {
+        node["extras"].get("mujocoGeom")
+        for node in geom_nodes
+        if str(node["extras"].get("mujocoGeom", "")).startswith("wheel_")
+    } == set(MODEL_NAMES.wheel_visual_geoms)
+    assert all(node["extras"]["geomType"] != "capsule" for node in geom_nodes)
 
     chassis_geom = _node_by_extra(document, "mujocoGeom", "chassis_visual")
     primitive = document["meshes"][chassis_geom["mesh"]]["primitives"][0]
@@ -154,21 +174,79 @@ def test_vehicle_glb_uses_compiled_visual_meshes_and_joint_hierarchy() -> None:
     )
 
 
-def test_vehicle_glb_cylinder_uses_configured_wheel_size_and_mujoco_pose() -> None:
+def test_vehicle_glb_uses_authored_scaled_wheel_mesh_and_mujoco_pose() -> None:
     radius = 0.125
     model = load_mujoco_model(VehicleConfig(wheel_radius=radius))
     document, binary = _glb_parts(vehicle_glb_bytes(model))
     wheel_geom = _node_by_extra(document, "mujocoGeom", "wheel_fl_visual")
-    primitive = document["meshes"][wheel_geom["mesh"]]["primitives"][0]
+    exported_mesh = document["meshes"][wheel_geom["mesh"]]
+    assert exported_mesh["name"] == MODEL_NAMES.wheel_visual_mesh
+    assert wheel_geom["extras"]["geomType"] == "mesh"
+    primitive = exported_mesh["primitives"][0]
     positions = _accessor_array(document, binary, primitive["attributes"]["POSITION"])
 
-    assert np.max(np.linalg.norm(positions[:, :2], axis=1)) == pytest.approx(radius)
-    assert positions[:, 2].min() == pytest.approx(-0.05)
-    assert positions[:, 2].max() == pytest.approx(0.05)
+    wheel_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "wheel_fl_visual")
+    mesh_id = int(model.geom_dataid[wheel_id])
+    start = int(model.mesh_vertadr[mesh_id])
+    count = int(model.mesh_vertnum[mesh_id])
+    compiled_positions = np.asarray(model.mesh_vert[start : start + count])
+    np.testing.assert_allclose(positions.min(axis=0), compiled_positions.min(axis=0))
+    np.testing.assert_allclose(positions.max(axis=0), compiled_positions.max(axis=0))
+    np.testing.assert_allclose(model.mesh_scale[mesh_id], (1.25, 1.0, 1.25))
+    w, x, y, z = np.asarray(model.geom_quat[wheel_id])
     np.testing.assert_allclose(
         wheel_geom["rotation"],
-        (2**-0.5, 0.0, 0.0, 2**-0.5),
+        (x, y, z, w),
     )
+    material_id = primitive["material"]
+    material = document["materials"][material_id]["pbrMetallicRoughness"]
+    np.testing.assert_allclose(material["baseColorFactor"], model.geom_rgba[wheel_id])
+
+
+def test_vehicle_glb_preserves_visual_only_left_wheel_half_turn() -> None:
+    document, _ = _glb_parts(vehicle_glb_bytes(load_mujoco_model()))
+    half_turn_z = np.diag((-1.0, -1.0, 1.0))
+
+    for left_name, right_name in (
+        ("wheel_fl_visual", "wheel_fr_visual"),
+        ("wheel_bl_visual", "wheel_br_visual"),
+    ):
+        left = _node_by_extra(document, "mujocoGeom", left_name)
+        right = _node_by_extra(document, "mujocoGeom", right_name)
+        np.testing.assert_allclose(
+            _node_rotation(left) @ _node_rotation(right).T,
+            half_turn_z,
+            atol=1e-7,
+        )
+        np.testing.assert_allclose(
+            left["translation"],
+            half_turn_z @ np.asarray(right["translation"]),
+            atol=1e-7,
+        )
+
+
+def test_vehicle_glb_excludes_collision_proxy_even_if_it_is_misgrouped() -> None:
+    model = load_mujoco_model()
+    collision_id = mujoco.mj_name2id(
+        model,
+        mujoco.mjtObj.mjOBJ_GEOM,
+        MODEL_NAMES.wheel_collision_geoms[0],
+    )
+    assert collision_id >= 0
+    model.geom_group[collision_id] = 2
+
+    document, _ = _glb_parts(vehicle_glb_bytes(model))
+    geom_nodes = [
+        node
+        for node in document["nodes"]
+        if isinstance(node, dict)
+        and isinstance(node.get("extras"), dict)
+        and "geomType" in node["extras"]
+    ]
+    exported_names = {node["extras"]["mujocoGeom"] for node in geom_nodes}
+    assert MODEL_NAMES.wheel_visual_geoms[0] in exported_names
+    assert MODEL_NAMES.wheel_collision_geoms[0] not in exported_names
+    assert all(node["extras"]["geomType"] != "capsule" for node in geom_nodes)
 
 
 def test_snapshot_vehicle_asset_is_self_contained_and_preserves_viewer_config(
@@ -200,3 +278,38 @@ def test_snapshot_vehicle_asset_is_self_contained_and_preserves_viewer_config(
     assert snapshot.vehicle.sha256 == next(
         asset.sha256 for asset in result.manifest.assets if asset.path == "vehicle/vehicle.glb"
     )
+
+
+def test_snapshot_vehicle_asset_records_selected_camera_geometry(tmp_path: Path) -> None:
+    writer = RolloutWriter(
+        tmp_path,
+        track_id="flat_debug",
+        timestep=0.02,
+        run_id="vehicle-camera",
+        config={
+            "environment": {
+                "observation": {
+                    "mode": "depth",
+                    "camera": "terrain_depth",
+                    "width": 96,
+                    "height": 64,
+                    "depth_max": 4.0,
+                }
+            }
+        },
+    )
+    writer.append(
+        position=np.asarray((0.0, 0.0, 0.2), dtype=np.float32),
+        orientation=np.asarray((1.0, 0.0, 0.0, 0.0), dtype=np.float32),
+    )
+    snapshot = snapshot_vehicle_asset(writer, load_mujoco_model())
+    camera = snapshot.viewer_config["viewer"]["sensor_camera"]
+
+    assert camera["name"] == "terrain_depth"
+    assert camera["position"] == pytest.approx((0.26, 0.0, 0.36))
+    assert camera["fovy"] == pytest.approx(60.0)
+    assert camera["near"] == pytest.approx(0.1)
+    assert camera["far"] == pytest.approx(4.0)
+    assert np.linalg.norm(camera["forward"]) == pytest.approx(1.0)
+    assert np.linalg.norm(camera["up"]) == pytest.approx(1.0)
+    assert float(np.dot(camera["forward"], camera["up"])) == pytest.approx(0.0, abs=1e-6)

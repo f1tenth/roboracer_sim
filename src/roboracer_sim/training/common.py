@@ -34,6 +34,9 @@ REWARD_COMPONENT_NAMES = (
     "collision",
     "rollover",
     "unrecoverable",
+    "checkpoint_progress",
+    "lap_arming",
+    "lap_invalidation",
 )
 
 
@@ -305,19 +308,23 @@ def _frame(
 def evaluate_policy(
     env: Any,
     params: Any,
-    policy: Callable[[Any, jax.Array], jax.Array],
+    policy: Callable[..., jax.Array],
     *,
     seed: int = 0,
     max_steps: int | None = None,
     replay_root: str | os.PathLike[str] | None = None,
     policy_name: str = "policy",
     policy_metadata: Mapping[str, Any] | None = None,
+    policy_uses_state: bool = False,
 ) -> EvaluationResult:
     """Run one explicit-reset deterministic episode and optionally export it.
 
-    ``policy`` receives ``(params, observation)`` and must return one normalized
-    two-control action.  Evaluation intentionally uses the unwrapped environment
-    so its terminal pose and lap summary are recorded before stopping.
+    ``policy`` normally receives ``(params, observation)``.  A deterministic
+    controller baseline can set ``policy_uses_state=True`` to receive
+    ``(params, observation, state)`` instead.  It must return one two-control
+    action in the environment's configured action representation.  Evaluation
+    intentionally uses the unwrapped environment so its terminal pose and lap
+    summary are recorded before stopping.
     """
 
     reset = jax.jit(env.reset)
@@ -390,7 +397,11 @@ def evaluate_policy(
     steps = 0
     try:
         for index in range(limit):
-            action = policy(params, observation)
+            action = (
+                policy(params, observation, state)
+                if policy_uses_state
+                else policy(params, observation)
+            )
             key = jax.random.fold_in(jax.random.PRNGKey(seed), index + 1)
             observation, state, reward, done_value, info = step(key, state, action)
             reward_value = _host_scalar(reward)

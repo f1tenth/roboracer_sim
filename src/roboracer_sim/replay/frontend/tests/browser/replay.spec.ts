@@ -122,6 +122,90 @@ test.describe("packaged replay viewer", () => {
     expect(errors).toEqual([]);
   });
 
+  test("shows the recorded policy depth at the playhead and handles legacy runs", async ({ page }) => {
+    const errors = await openFixtureViewer(page);
+    await page.getByRole("button", { name: "Pause" }).click();
+
+    const depth = page.locator("#depth-viewport");
+    await expect(depth).toBeVisible();
+    await expect(depth).toHaveAttribute("width", "6");
+    await expect(depth).toHaveAttribute("height", "4");
+    expect(await depth.evaluate((canvas) => getComputedStyle(canvas).imageRendering)).toBe("pixelated");
+    await expect(page.locator("#depth-meta")).toHaveText(
+      "TERRAIN_DEPTH · 6×4 · CURRENT CHANNEL · ACTOR STACK: 2 FRAMES",
+    );
+    await expect(page.locator("#depth-range")).toHaveText("OPTICAL-AXIS DEPTH (m)");
+    await expect(page.locator("#depth-colorbar")).toBeVisible();
+    await expect(page.locator(".depth-scale-ticks output")).toHaveText([
+      "0.1", "1.1", "2.0", "3.0", "4.0",
+    ]);
+    await expect(page.locator(".depth-scale-direction > strong")).toHaveText("NEAR → FAR");
+    const colors = await page.locator("#depth-colorbar-canvas").evaluate((canvas) => {
+      const element = canvas as HTMLCanvasElement;
+      const context = element.getContext("2d");
+      if (!context) return [];
+      const left = [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+      const middle = [...context.getImageData(128, 0, 1, 1).data.slice(0, 3)];
+      const right = [...context.getImageData(255, 0, 1, 1).data.slice(0, 3)];
+      return [left, middle, right];
+    });
+    expect(colors).toEqual([[144, 13, 0], [149, 251, 81], [35, 23, 27]]);
+    const initial = await depth.screenshot();
+    await seek(page, 3);
+    await expect.poll(async () => (await depth.screenshot()).equals(initial)).toBe(false);
+
+    await page.locator("#rollout-select").selectOption("historic-run");
+    await expect(depth).toBeHidden();
+    await expect(page.locator("#depth-colorbar")).toBeHidden();
+    await expect(page.locator("#depth-empty")).toBeVisible();
+    await expect(page.locator("#depth-empty")).toHaveText(
+      "Depth input was not recorded for this rollout.",
+    );
+    expect(errors).toEqual([]);
+  });
+
+  test("supports orbit, zoom, and pan while the chase camera keeps following", async ({ page }) => {
+    const errors = await openFixtureViewer(page);
+    await page.getByRole("button", { name: "Pause" }).click();
+    await expect(page.locator("#camera-mode")).toHaveValue("chase");
+
+    const canvas = page.locator("#viewport");
+    const bounds = await canvas.boundingBox();
+    expect(bounds).not.toBeNull();
+    if (!bounds) return;
+    const centerX = bounds.x + bounds.width / 2;
+    const centerY = bounds.y + bounds.height / 2;
+
+    const initial = await canvas.screenshot();
+    await page.mouse.move(centerX, centerY);
+    await page.mouse.wheel(0, -700);
+    await page.clock.runFor(50);
+    const zoomed = await canvas.screenshot();
+    expect(zoomed.equals(initial)).toBe(false);
+
+    await page.mouse.move(centerX, centerY);
+    await page.mouse.down({ button: "right" });
+    await page.mouse.move(centerX + 70, centerY + 35, { steps: 5 });
+    await page.mouse.up({ button: "right" });
+    await page.clock.runFor(50);
+    const panned = await canvas.screenshot();
+    expect(panned.equals(zoomed)).toBe(false);
+
+    await page.mouse.move(centerX, centerY);
+    await page.mouse.down({ button: "left" });
+    await page.mouse.move(centerX - 80, centerY + 20, { steps: 5 });
+    await page.mouse.up({ button: "left" });
+    await page.clock.runFor(50);
+    const orbited = await canvas.screenshot();
+    expect(orbited.equals(panned)).toBe(false);
+
+    // A new frame moves the car, and the customized chase rig remains active.
+    await seek(page, 1);
+    await page.clock.runFor(50);
+    expect((await canvas.screenshot()).equals(orbited)).toBe(false);
+    expect(errors).toEqual([]);
+  });
+
   test("switches historical runs and applies camera and overlay controls", async ({ page }) => {
     const errors = await openFixtureViewer(page);
     await page.locator("#rollout-select").selectOption("historic-run");

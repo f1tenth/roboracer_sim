@@ -8,7 +8,12 @@ import chex
 import jax.numpy as jnp
 from flax import struct
 
-from .config import REFERENCE_LAP_TIME_RATIO_CAP, EpisodeConfig, RewardConfig
+from .config import (
+    REFERENCE_LAP_TIME_RATIO_CAP,
+    EpisodeConfig,
+    ResetConfig,
+    RewardConfig,
+)
 from .env_types import RewardTerms
 
 
@@ -101,6 +106,42 @@ class RaceUpdate:
     last_lap_time: chex.Array
     best_lap_time: chex.Array
     lap_completed: chex.Array
+    checkpoint_crossed: chex.Array = False
+    checkpoint_progress_delta: chex.Array = 0.0
+    checkpoint_credit: chex.Array = 0.0
+    start_armed: chex.Array = False
+    lap_valid: chex.Array = True
+    lap_invalidated: chex.Array = False
+    lap_offroad_exposure: chex.Array = 0.0
+
+
+def initial_race_task_state(
+    track: JaxTrack,
+    projection: Projection,
+    reset_config: ResetConfig,
+) -> tuple[chex.Array, chex.Array, chex.Array]:
+    """Return checkpoint, arming, and validity state for a fresh reset.
+
+    Road-randomized resets retain their existing partial-circuit potential.
+    Opt-in authored sector starts suppress official lap credit until a clean
+    forward start crossing opens a complete attempt.  Their phase-initialized
+    ``next_checkpoint`` can still provide one-shot local curriculum evidence;
+    dense safe physical progress is independent of these validity gates.
+    """
+
+    phase_initialized = (
+        reset_config.mode == "road_randomized" or reset_config.defer_task_until_start
+    )
+    next_checkpoint = jnp.where(
+        phase_initialized,
+        jnp.searchsorted(track.checkpoint_s, projection.progress, side="right"),
+        jnp.asarray(0, dtype=jnp.int32),
+    ).astype(jnp.int32)
+    lap_armed = jnp.asarray(
+        reset_config.mode == "authored" and not reset_config.defer_task_until_start
+    )
+    lap_valid = jnp.asarray(not reset_config.defer_task_until_start)
+    return next_checkpoint, lap_armed, lap_valid
 
 
 def crosses_gate(
@@ -321,6 +362,13 @@ def update_race_state(
     current_position: chex.Array | None = None,
     maximum_progress_distance: float | chex.Array | None = None,
     lap_armed: chex.Array = True,
+    lap_valid: chex.Array = True,
+    lap_offroad_exposure: chex.Array = 0.0,
+    checkpoint_credit: chex.Array = 0.0,
+    gate_eligible: chex.Array = True,
+    unsafe: chex.Array = False,
+    offroad_fraction: chex.Array = 0.0,
+    lap_offroad_exposure_limit: float | chex.Array = 0.25,
 ) -> RaceUpdate:
     """Advance ordered checkpoints and lap timing.
 
@@ -355,24 +403,51 @@ def update_race_state(
     forward = progress_delta > 0.0
     unwrapped = previous_unwrapped_progress + progress_delta
 
+    lap_armed = jnp.asarray(lap_armed, dtype=jnp.bool_)
+    unsafe = jnp.asarray(unsafe, dtype=jnp.bool_)
+    gate_eligible = (
+        jnp.asarray(gate_eligible, dtype=jnp.bool_)
+        & projection.valid
+        & projection.continuity_valid
+        & ~unsafe
+    )
+    lap_valid = jnp.asarray(lap_valid, dtype=jnp.bool_)
+    exposure = jnp.asarray(lap_offroad_exposure, dtype=jnp.float32) + (
+        jnp.clip(jnp.asarray(offroad_fraction, dtype=jnp.float32), 0.0, 1.0) * control_timestep
+    )
+    exposure_limit = jnp.asarray(lap_offroad_exposure_limit, dtype=jnp.float32)
+    attempt_valid = (
+        lap_valid
+        & projection.valid
+        & projection.continuity_valid
+        & ~unsafe
+        & (exposure <= exposure_limit)
+    )
+    lap_invalidated = lap_valid & ~attempt_valid
+
     num_checkpoints = track.checkpoint_s.shape[0]
     use_gates = previous_position is not None and current_position is not None
     if num_checkpoints:
         safe_checkpoint = jnp.minimum(next_checkpoint, num_checkpoints - 1)
         if use_gates:
-            crossed_checkpoint = (next_checkpoint < num_checkpoints) & crosses_gate(
-                track.checkpoint_centers[safe_checkpoint],
-                track.checkpoint_normals[safe_checkpoint],
-                track.checkpoint_half_extents[safe_checkpoint],
-                previous_position,
-                current_position,
-                track.checkpoint_lateral_axes[safe_checkpoint],
-                track.checkpoint_up_axes[safe_checkpoint],
+            crossed_checkpoint = (
+                gate_eligible
+                & (next_checkpoint < num_checkpoints)
+                & crosses_gate(
+                    track.checkpoint_centers[safe_checkpoint],
+                    track.checkpoint_normals[safe_checkpoint],
+                    track.checkpoint_half_extents[safe_checkpoint],
+                    previous_position,
+                    current_position,
+                    track.checkpoint_lateral_axes[safe_checkpoint],
+                    track.checkpoint_up_axes[safe_checkpoint],
+                )
             )
         else:
             checkpoint_target = track.checkpoint_s[safe_checkpoint]
             crossed_checkpoint = (
-                (next_checkpoint < num_checkpoints)
+                gate_eligible
+                & (next_checkpoint < num_checkpoints)
                 & forward
                 & (previous_progress <= checkpoint_target)
                 & (projection.progress >= checkpoint_target)
@@ -383,7 +458,7 @@ def update_race_state(
     advanced_checkpoint = next_checkpoint + crossed_checkpoint.astype(jnp.int32)
 
     if use_gates:
-        crossed_start = crosses_gate(
+        crossed_start = gate_eligible & crosses_gate(
             track.start_gate_center,
             track.start_gate_normal,
             track.start_gate_half_extents,
@@ -394,16 +469,60 @@ def update_race_state(
         )
     else:
         crossed_start = (
-            forward
+            gate_eligible
+            & forward
             & (previous_progress > 0.75 * length)
             & (projection.progress < 0.25 * length)
         )
+    # Ordered checkpoint shaping is normally a telescoping event potential.  A
+    # clean checkpoint adds one unit; invalidating or abandoning an *armed*
+    # attempt claws all outstanding credit back immediately.  A deferred
+    # authored sector is deliberately different: before it reaches the start
+    # boundary, a safe crossing of its phase-initialized next checkpoint is a
+    # one-shot local curriculum success.  It advances ``next_checkpoint`` (so
+    # gate oscillation cannot replay it), but cannot complete a lap because it
+    # is neither armed nor officially valid.
+    checkpoint_credit = jnp.asarray(checkpoint_credit, dtype=jnp.float32)
+    deferred_sector = ~lap_armed & ~lap_valid
+    deferred_sector_valid = (
+        deferred_sector
+        & projection.valid
+        & projection.continuity_valid
+        & ~unsafe
+        & (exposure <= exposure_limit)
+    )
+    rewardable_checkpoint = crossed_checkpoint & (attempt_valid | deferred_sector_valid)
+    tentative_credit = checkpoint_credit + rewardable_checkpoint.astype(jnp.float32)
+    checkpoint_progress_delta = rewardable_checkpoint.astype(jnp.float32)
+    checkpoint_progress_delta = jnp.where(
+        lap_invalidated,
+        checkpoint_progress_delta - tentative_credit,
+        checkpoint_progress_delta,
+    )
+    retained_credit = jnp.where(lap_invalidated, 0.0, tentative_credit)
+
     # A road-randomized episode may begin after one or more checkpoints.  Its
     # first forward start crossing establishes a complete-lap boundary but can
-    # never turn the partial initial circuit into a lap.  Authored starts pass
-    # ``lap_armed=True`` and retain the original behavior.
-    lap_completed = crossed_start & lap_armed & (advanced_checkpoint >= num_checkpoints)
+    # never turn the partial initial circuit into a lap.  A clean start also
+    # restores validity for the newly opened full-lap attempt.
+    lap_completed = (
+        crossed_start & lap_armed & attempt_valid & (advanced_checkpoint >= num_checkpoints)
+    )
+    abandoned_attempt = crossed_start & ~lap_completed
+    # Local sector credit is retained when the first start crossing transitions
+    # into an official full-lap attempt.  Only an already armed attempt is a
+    # premature official attempt whose potential must be clawed back.
+    abandoned_armed_attempt = abandoned_attempt & lap_armed
+    checkpoint_progress_delta = jnp.where(
+        abandoned_armed_attempt,
+        checkpoint_progress_delta - retained_credit,
+        checkpoint_progress_delta,
+    )
+    new_checkpoint_credit = jnp.where(crossed_start, 0.0, retained_credit)
+    start_armed = crossed_start & ~lap_armed
     new_lap_armed = lap_armed | crossed_start
+    new_lap_valid = jnp.where(crossed_start, True, attempt_valid)
+    new_lap_offroad_exposure = jnp.where(crossed_start, 0.0, exposure)
     new_lap_count = lap_count + lap_completed.astype(jnp.int32)
     completion_time = sim_time + control_timestep
     completed_lap_time = completion_time - lap_start_time
@@ -433,6 +552,13 @@ def update_race_state(
         last_lap_time=new_last_lap,
         best_lap_time=new_best_lap,
         lap_completed=lap_completed,
+        checkpoint_crossed=crossed_checkpoint,
+        checkpoint_progress_delta=checkpoint_progress_delta,
+        checkpoint_credit=new_checkpoint_credit,
+        start_armed=start_armed,
+        lap_valid=new_lap_valid,
+        lap_invalidated=lap_invalidated,
+        lap_offroad_exposure=new_lap_offroad_exposure,
     )
 
 
@@ -462,10 +588,17 @@ def credited_progress_delta(
     race: RaceUpdate,
     offroad_fraction: chex.Array,
 ) -> chex.Array:
-    """Return reward-eligible signed progress for one transition."""
+    """Return locally safe signed progress for one transition.
+
+    Whole-attempt validity deliberately does not gate dense progress.  A car
+    that rejoins after invalidating its current lap must receive a learning
+    signal for safe forward recovery.  ``lap_valid`` continues to gate ordered
+    checkpoint credit and lap completion in :func:`update_race_state`.
+    """
 
     positive_progress_allowed = (
-        race.projection.valid
+        race.projection.continuity_valid
+        & race.projection.valid
         & (jnp.abs(race.projection.lateral_error) <= race.projection.half_width)
         & (jnp.abs(race.projection.heading_error) < 0.5 * jnp.pi)
         & (offroad_fraction <= 0.0)
@@ -511,6 +644,13 @@ def lap_time_reward_score(
             0.0,
             REFERENCE_LAP_TIME_RATIO_CAP,
         )
+    elif reward_config.lap_time_mode == "average_speed":
+        average_speed = track.length / jnp.maximum(last_lap_time, 1e-6)
+        score = jnp.clip(
+            average_speed / reward_config.lap_speed_normalization,
+            0.0,
+            1.0,
+        )
     else:
         score = 1.0 - jnp.clip(
             last_lap_time / episode_config.duration_seconds,
@@ -554,6 +694,14 @@ def reward_terms(
     # half-lap maximum from physical displacement.
     signed_progress = jnp.clip(credited_delta / length, -0.5, 0.5)
     normalized_lateral = race.projection.lateral_error / race.projection.half_width
+    lateral_boundary_cost = (
+        jnp.maximum(
+            (jnp.abs(normalized_lateral) - reward_config.cross_track_deadzone_fraction)
+            / (1.0 - reward_config.cross_track_deadzone_fraction),
+            0.0,
+        )
+        ** 2
+    )
     normalized_heading = race.projection.heading_error / jnp.pi
     lateral_error_cost, heading_error_cost = bounded_frenet_error_costs(race.projection)
     if previous_lateral_error_cost is None:
@@ -591,38 +739,94 @@ def reward_terms(
         jnp.sum((jerk / reward_config.jerk_scale) ** 2),
         reward_config.jerk_clip,
     )
-    stalled = track_speed < episode_config.minimum_progress_speed
+    configured_stall_speed = jnp.asarray(reward_config.stall_speed, dtype=jnp.float32)
+    stall_speed = jnp.where(
+        configured_stall_speed > 0.0,
+        configured_stall_speed,
+        jnp.asarray(episode_config.minimum_progress_speed, dtype=jnp.float32),
+    )
+    stall_deficit = jnp.where(
+        stall_speed > 0.0,
+        jnp.clip((stall_speed - track_speed) / jnp.maximum(stall_speed, 1e-6), 0.0, 1.0),
+        0.0,
+    )
+
+    # Terminal causes use the same deterministic precedence as StepInfo.  This
+    # prevents two simultaneous safety detectors from stacking impulses while
+    # still guaranteeing one dominant penalty for every unsafe transition.
+    collision_terminal = jnp.asarray(collision, dtype=jnp.bool_)
+    rollover_terminal = ~collision_terminal & jnp.asarray(rollover, dtype=jnp.bool_)
+    offroad_terminal = (
+        ~collision_terminal
+        & ~rollover_terminal
+        & jnp.asarray(sustained_offroad, dtype=jnp.bool_)
+    )
+    unrecoverable_terminal = (
+        ~collision_terminal
+        & ~rollover_terminal
+        & ~offroad_terminal
+        & jnp.asarray(unrecoverable, dtype=jnp.bool_)
+    )
+    unsafe_terminal = (
+        collision_terminal | rollover_terminal | offroad_terminal | unrecoverable_terminal
+    )
+
+    def mask_positive_on_unsafe(value: chex.Array) -> chex.Array:
+        return jnp.where(unsafe_terminal, jnp.minimum(value, 0.0), value)
+
+    progress_term = mask_positive_on_unsafe(reward_config.progress * signed_progress)
+    lateral_improvement_term = mask_positive_on_unsafe(
+        reward_config.lateral_error_improvement
+        * (previous_lateral_error_cost - lateral_error_cost)
+    )
+    heading_improvement_term = mask_positive_on_unsafe(
+        reward_config.heading_error_improvement
+        * (previous_heading_error_cost - heading_error_cost)
+    )
+    checkpoint_weight = reward_config.checkpoint_progress
+    if reward_config.normalize_checkpoint_progress:
+        checkpoint_weight /= max(int(track.checkpoint_centers.shape[0]), 1)
+    checkpoint_progress_term = mask_positive_on_unsafe(
+        checkpoint_weight * race.checkpoint_progress_delta
+    )
+    lap_arming_term = mask_positive_on_unsafe(reward_config.lap_arming * race.start_armed)
+    lap_completion_term = mask_positive_on_unsafe(
+        reward_config.lap_completion * race.lap_completed
+    )
+    lap_time_term = mask_positive_on_unsafe(reward_config.lap_time * lap_time_score)
 
     return RewardTerms(
-        progress=reward_config.progress * signed_progress,
+        progress=progress_term,
         cross_track=-reward_config.cross_track
-        * jnp.minimum(normalized_lateral**2, reward_config.cross_track_cost_clip)
+        * jnp.minimum(lateral_boundary_cost, reward_config.cross_track_cost_clip)
         * control_timestep,
         heading=-reward_config.heading * normalized_heading**2 * control_timestep,
-        lateral_error_improvement=reward_config.lateral_error_improvement
-        * (previous_lateral_error_cost - lateral_error_cost),
-        heading_error_improvement=reward_config.heading_error_improvement
-        * (previous_heading_error_cost - heading_error_cost),
+        lateral_error_improvement=lateral_improvement_term,
+        heading_error_improvement=heading_improvement_term,
         speed_tracking=-reward_config.speed_tracking
         * normalized_speed_error**2
         * control_timestep,
-        lap_completion=reward_config.lap_completion * race.lap_completed,
-        lap_time=reward_config.lap_time * lap_time_score,
+        lap_completion=lap_completion_term,
+        lap_time=lap_time_term,
         offroad=(
             -reward_config.offroad * offroad_fraction * control_timestep
-            - reward_config.offroad_termination * sustained_offroad
+            - reward_config.offroad_termination * offroad_terminal
         ),
         reverse=-reward_config.reverse
-        * jnp.maximum(-track_speed, 0.0)
-        / target_speed
+        * jnp.clip(jnp.maximum(-track_speed, 0.0), 0.0, 1.0)
         * control_timestep,
-        stall=-reward_config.stall * stalled * control_timestep,
-        slip=-reward_config.slip * slip**2 * control_timestep,
+        stall=-reward_config.stall * stall_deficit**2 * control_timestep,
+        slip=-reward_config.slip
+        * jnp.minimum(slip**2, reward_config.slip_cost_clip)
+        * control_timestep,
         action_rate=-reward_config.action_rate * jnp.sum(action_delta**2),
         jerk=-reward_config.jerk * normalized_jerk * control_timestep,
-        collision=-reward_config.collision * collision,
-        rollover=-reward_config.rollover * rollover,
-        unrecoverable=-reward_config.unrecoverable * unrecoverable,
+        collision=-reward_config.collision * collision_terminal,
+        rollover=-reward_config.rollover * rollover_terminal,
+        unrecoverable=-reward_config.unrecoverable * unrecoverable_terminal,
+        checkpoint_progress=checkpoint_progress_term,
+        lap_arming=lap_arming_term,
+        lap_invalidation=-reward_config.lap_invalidation * race.lap_invalidated,
     )
 
 

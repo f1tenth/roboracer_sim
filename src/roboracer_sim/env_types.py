@@ -47,6 +47,9 @@ class RewardTerms:
     collision: chex.Array
     rollover: chex.Array
     unrecoverable: chex.Array
+    checkpoint_progress: chex.Array = 0.0
+    lap_arming: chex.Array = 0.0
+    lap_invalidation: chex.Array = 0.0
 
     def total(self) -> chex.Array:
         values = (
@@ -67,6 +70,9 @@ class RewardTerms:
             self.collision,
             self.rollover,
             self.unrecoverable,
+            self.checkpoint_progress,
+            self.lap_arming,
+            self.lap_invalidation,
         )
         result = values[0]
         for value in values[1:]:
@@ -112,11 +118,17 @@ class StepInfo:
     best_lap_time: chex.Array
     lap_completed: chex.Array
     rewards: RewardTerms
+    checkpoint_crossed: chex.Array = False
+    checkpoint_progress_delta: chex.Array = 0.0
+    start_armed: chex.Array = False
+    lap_valid: chex.Array = True
+    lap_invalidated: chex.Array = False
+    lap_offroad_exposure: chex.Array = 0.0
 
 
 @struct.dataclass
 class EnvState:
-    """Immutable per-world state for the pure MJX environment."""
+    """Immutable functional state shared by MJX and fixed-batch MJX-Warp."""
 
     data: Any
     step: chex.Array
@@ -137,6 +149,9 @@ class EnvState:
     best_lap_time: chex.Array
     offroad_time: chex.Array
     done: chex.Array
+    checkpoint_credit: chex.Array = 0
+    lap_valid: chex.Array = True
+    lap_offroad_exposure: chex.Array = 0.0
 
 
 @struct.dataclass
@@ -158,26 +173,6 @@ class VisionObservation:
     proprioception: Any = None
 
 
-@struct.dataclass
-class WarpBatchState:
-    """Native MuJoCo-Warp batch state plus task bookkeeping arrays."""
-
-    data: Any = struct.field(pytree_node=False)
-    step: Any = None
-    previous_action: Any = None
-    previous_velocity: Any = None
-    previous_acceleration: Any = None
-    previous_position: Any = None
-    previous_lateral_error_cost: Any = None
-    previous_heading_error_cost: Any = None
-    reference_index: Any = None
-    progress: Any = None
-    unwrapped_progress: Any = None
-    next_checkpoint: Any = None
-    lap_count: Any = None
-    lap_armed: Any = None
-    lap_start_time: Any = None
-    last_lap_time: Any = None
-    best_lap_time: Any = None
-    offroad_time: Any = None
-    done: Any = None
+# Backward-compatible import name.  Warp now returns the same public EnvState
+# type as MJX; its leaves simply carry one fixed leading native-world axis.
+WarpBatchState = EnvState

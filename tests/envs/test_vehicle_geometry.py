@@ -59,9 +59,12 @@ def test_nondefault_vehicle_geometry_reaches_the_compiled_model() -> None:
         model.geom_size[np.asarray(ids.wheel_collision_geoms), 0],
         config.wheel_radius,
     )
+    assert np.all(model.geom_type[visual_ids] == mujoco.mjtGeom.mjGEOM_MESH)
+    visual_mesh_ids = model.geom_dataid[visual_ids]
+    assert len(set(np.asarray(visual_mesh_ids).tolist())) == 1
     np.testing.assert_allclose(
-        model.geom_size[visual_ids, 0],
-        config.wheel_radius,
+        model.mesh_scale[int(visual_mesh_ids[0])],
+        (config.wheel_radius / 0.10, 1.0, config.wheel_radius / 0.10),
     )
 
     inertia_scale = (config.wheel_radius / 0.10) ** 2
@@ -69,4 +72,61 @@ def test_nondefault_vehicle_geometry_reaches_the_compiled_model() -> None:
     np.testing.assert_allclose(
         model.body_inertia[np.asarray(ids.wheel_bodies)],
         np.tile(expected_wheel_inertia, (4, 1)),
+    )
+
+
+def test_authored_left_wheel_visual_faces_outward_without_rotating_physics() -> None:
+    model = load_mujoco_model()
+    ids = resolve_model_ids(model)
+
+    def geom_id(name: str) -> int:
+        result = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+        assert result >= 0
+        return result
+
+    def rotation(quaternion: np.ndarray) -> np.ndarray:
+        result = np.empty(9, dtype=np.float64)
+        mujoco.mju_quat2Mat(result, np.asarray(quaternion, dtype=np.float64))
+        return result.reshape(3, 3)
+
+    half_turn_z = np.diag((-1.0, -1.0, 1.0))
+    for left_name, right_name in (
+        ("wheel_fl_visual", "wheel_fr_visual"),
+        ("wheel_bl_visual", "wheel_br_visual"),
+    ):
+        left_id = geom_id(left_name)
+        right_id = geom_id(right_name)
+        left_rotation = rotation(model.geom_quat[left_id])
+        right_rotation = rotation(model.geom_quat[right_id])
+        np.testing.assert_allclose(left_rotation @ right_rotation.T, half_turn_z, atol=1e-7)
+        np.testing.assert_allclose(
+            model.geom_pos[left_id],
+            half_turn_z @ model.geom_pos[right_id],
+            atol=1e-7,
+        )
+
+        # wheel.stl's authored outer face points toward source -Y.  The right
+        # mount leaves that direction at vehicle -Y; the left visual-only
+        # half-turn maps the same face to vehicle +Y.
+        source_outer = right_rotation.T @ np.asarray((0.0, -1.0, 0.0))
+        np.testing.assert_allclose(
+            right_rotation @ source_outer,
+            (0.0, -1.0, 0.0),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            left_rotation @ source_outer,
+            (0.0, 1.0, 0.0),
+            atol=1e-12,
+        )
+
+    collision_ids = np.asarray(ids.wheel_collision_geoms)
+    np.testing.assert_allclose(model.geom_pos[collision_ids], 0.0)
+    np.testing.assert_allclose(
+        model.geom_quat[collision_ids],
+        np.tile((2**-0.5, 2**-0.5, 0.0, 0.0), (4, 1)),
+    )
+    np.testing.assert_allclose(
+        model.jnt_axis[np.asarray(ids.wheel_joints)],
+        np.tile((0.0, 1.0, 0.0), (4, 1)),
     )

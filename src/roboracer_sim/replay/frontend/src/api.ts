@@ -1,5 +1,6 @@
 import type {
   ReplayChunk,
+  ReplayDepthChunk,
   ReplayFrame,
   RolloutManifest,
   RolloutSummary,
@@ -59,13 +60,88 @@ export class ReplayAPI {
     );
   }
 
+  async depthChunk(
+    runID: string,
+    index: number,
+    signal?: AbortSignal,
+    cacheVersion = "",
+  ): Promise<ReplayDepthChunk> {
+    const query = new URLSearchParams({ format: "f32-policy-v1" });
+    if (cacheVersion) query.set("v", cacheVersion);
+    const response = await fetch(
+      `${this.baseURL}/runs/${encodeURIComponent(runID)}/chunks/${index}/depth?${query}`,
+      { headers: { Accept: "application/octet-stream" }, signal },
+    );
+    if (!response.ok) {
+      let detail = `${response.status} ${response.statusText}`;
+      try {
+        const body = (await response.json()) as { detail?: string };
+        detail = body.detail ?? detail;
+      } catch {
+        // Retain the status text for a non-JSON error response.
+      }
+      throw new Error(detail);
+    }
+    const dtype = response.headers.get("X-Depth-Dtype");
+    const normalization = response.headers.get("X-Depth-Normalization");
+    if (dtype !== "float32") {
+      throw new Error(`Unsupported depth dtype ${dtype ?? "unknown"}`);
+    }
+    if (normalization !== "linear-0-1-near-to-far") {
+      throw new Error(`Unsupported depth normalization ${normalization ?? "unknown"}`);
+    }
+    const optionalNumber = (...names: string[]): number | null => {
+      for (const name of names) {
+        const raw = response.headers.get(name);
+        if (raw === null) continue;
+        const value = Number(raw);
+        if (Number.isFinite(value)) return value;
+      }
+      return null;
+    };
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength % Float32Array.BYTES_PER_ELEMENT !== 0) {
+      throw new Error("Depth response byte length is not aligned to float32");
+    }
+    // The endpoint explicitly emits little-endian values.  All supported browser
+    // targets are little-endian; retain a portable fallback for unusual hosts.
+    const endianProbe = new Uint8Array(new Uint32Array([0x01020304]).buffer);
+    let values: Float32Array;
+    if (endianProbe[0] === 0x04) {
+      values = new Float32Array(buffer);
+    } else {
+      const view = new DataView(buffer);
+      values = new Float32Array(buffer.byteLength / Float32Array.BYTES_PER_ELEMENT);
+      for (let index = 0; index < values.length; index += 1) {
+        values[index] = view.getFloat32(index * Float32Array.BYTES_PER_ELEMENT, true);
+      }
+    }
+    return {
+      run_id: runID,
+      index,
+      count: optionalNumber("X-Depth-Count"),
+      width: optionalNumber("X-Depth-Width"),
+      height: optionalNumber("X-Depth-Height"),
+      depth_min: optionalNumber(
+        "X-Depth-Min", "X-Depth-Min-Meters", "X-Depth-Min-Metres",
+      ),
+      depth_max: optionalNumber(
+        "X-Depth-Max", "X-Depth-Max-Meters", "X-Depth-Max-Metres",
+      ),
+      values,
+    };
+  }
+
   downloadURL(runID: string): string {
     return `${this.baseURL}/runs/${encodeURIComponent(runID)}/download`;
   }
 
-  assetURL(runID: string, path: string): string {
+  assetURL(runID: string, path: string, cacheVersion = ""): string {
     const encodedPath = path.split("/").map(encodeURIComponent).join("/");
-    return `${this.baseURL}/runs/${encodeURIComponent(runID)}/assets/${encodedPath}`;
+    const query = cacheVersion
+      ? `?v=${encodeURIComponent(cacheVersion)}`
+      : "";
+    return `${this.baseURL}/runs/${encodeURIComponent(runID)}/assets/${encodedPath}${query}`;
   }
 }
 

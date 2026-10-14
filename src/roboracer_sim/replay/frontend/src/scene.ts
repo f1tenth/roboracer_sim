@@ -2,12 +2,17 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
-import { applyMujocoPose, mujocoPositionToThree } from "./coordinates";
+import {
+  applyMujocoPose,
+  mujocoDirectionToThree,
+  mujocoPositionToThree,
+} from "./coordinates";
 import type {
   FrameValue,
   ReplayChunk,
   ReplayFrame,
   RolloutManifest,
+  SensorCameraConfig,
   ViewerConfig,
 } from "./types";
 import type { ReplayAPI } from "./api";
@@ -17,9 +22,34 @@ type OverlayName = "reference" | "checkpoints" | "surface" | "frustum";
 
 const CAR_GREEN = new THREE.Color("#c6ff3d");
 const OFFROAD_AMBER = new THREE.Color("#ffb84a");
+const DEFAULT_CHASE_CAMERA_OFFSET = new THREE.Vector3(-2.8, 1.45, 0);
+const DEFAULT_CHASE_TARGET_OFFSET = new THREE.Vector3(1.3, 0.12, 0);
 const scratch = new THREE.Vector3();
 const cameraOffset = new THREE.Vector3();
 const scratchJointQuaternion = new THREE.Quaternion();
+
+/** Convert a vehicle-local chase rig point into Three.js world coordinates. */
+export function chasePointToWorld(
+  localPoint: THREE.Vector3,
+  vehiclePosition: THREE.Vector3,
+  vehicleQuaternion: THREE.Quaternion,
+  result = new THREE.Vector3(),
+): THREE.Vector3 {
+  return result.copy(localPoint).applyQuaternion(vehicleQuaternion).add(vehiclePosition);
+}
+
+/** Convert a Three.js world point back into the vehicle-local chase rig. */
+export function chasePointToLocal(
+  worldPoint: THREE.Vector3,
+  vehiclePosition: THREE.Vector3,
+  vehicleQuaternion: THREE.Quaternion,
+  result = new THREE.Vector3(),
+): THREE.Vector3 {
+  return result
+    .copy(worldPoint)
+    .sub(vehiclePosition)
+    .applyQuaternion(vehicleQuaternion.clone().invert());
+}
 
 type VehicleJointType = "hinge" | "slide";
 type VehicleJointField =
@@ -241,6 +271,18 @@ function viewerConfig(manifest: RolloutManifest): ViewerConfig {
   };
 }
 
+/** Build an immutable replay-asset URL keyed by the manifest's content hash. */
+export function replayAssetURL(
+  manifest: RolloutManifest,
+  api: Pick<ReplayAPI, "assetURL">,
+  path: string,
+): string {
+  const descriptor = manifest.assets.find((asset) => asset.path === path);
+  const version = descriptor?.sha256
+    || `${manifest.schema_version}-${manifest.track.hash || manifest.track.version}`;
+  return api.assetURL(manifest.run_id, path, version);
+}
+
 function lineFromMujocoPoints(
   points: number[][] | undefined,
   color: THREE.ColorRepresentation,
@@ -295,13 +337,19 @@ function makeDefaultCar(): THREE.Group {
   return group;
 }
 
-function sensorFrustumGeometry(aspect = 16 / 9, depth = 2.2): THREE.BufferGeometry {
-  const near = 0.35;
+function sensorFrustumGeometry(
+  aspect = 16 / 9,
+  depth = 2.2,
+  fovy = 45,
+  nearDepth = 0.1,
+): THREE.BufferGeometry {
+  const near = Number.isFinite(nearDepth) ? Math.max(0.001, nearDepth) : 0.1;
   const far = Number.isFinite(depth) ? Math.max(near + 0.01, depth) : 2.2;
-  const halfHeight = far * Math.tan(THREE.MathUtils.degToRad(45 / 2));
+  const verticalFov = Number.isFinite(fovy) ? THREE.MathUtils.clamp(fovy, 1, 179) : 45;
+  const halfHeight = far * Math.tan(THREE.MathUtils.degToRad(verticalFov / 2));
   const halfWidth = halfHeight * (Number.isFinite(aspect) && aspect > 0 ? aspect : 16 / 9);
   const vertices: number[] = [];
-  const origin = [near, 0.08, 0];
+  const origin = [near, 0, 0];
   const corners = [
     [far, halfHeight, halfWidth],
     [far, halfHeight, -halfWidth],
@@ -319,6 +367,25 @@ function sensorFrustumGeometry(aspect = 16 / 9, depth = 2.2): THREE.BufferGeomet
   return geometry;
 }
 
+/** Apply replay camera metadata to the chassis-attached sensor overlay. */
+export function applySensorCamera(
+  frustum: THREE.Object3D,
+  camera: SensorCameraConfig | undefined,
+): void {
+  frustum.position.set(0, 0, 0);
+  frustum.quaternion.identity();
+  if (!camera) return;
+  mujocoPositionToThree(camera.position, frustum.position);
+  const forward = mujocoDirectionToThree(camera.forward, new THREE.Vector3()).normalize();
+  const requestedUp = mujocoDirectionToThree(camera.up, new THREE.Vector3()).normalize();
+  if (forward.lengthSq() <= Number.EPSILON || requestedUp.lengthSq() <= Number.EPSILON) return;
+  const side = forward.clone().cross(requestedUp).normalize();
+  if (side.lengthSq() <= Number.EPSILON) return;
+  const up = side.clone().cross(forward).normalize();
+  const rotation = new THREE.Matrix4().makeBasis(forward, up, side);
+  frustum.quaternion.setFromRotationMatrix(rotation).normalize();
+}
+
 function makeSensorFrustum(): THREE.LineSegments {
   const frustum = new THREE.LineSegments(
     sensorFrustumGeometry(),
@@ -334,6 +401,10 @@ export class ReplayScene {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly camera = new THREE.PerspectiveCamera(52, 1, 0.03, 1200);
   private readonly orbit: OrbitControls;
+  private readonly chaseCameraOffset = DEFAULT_CHASE_CAMERA_OFFSET.clone();
+  private readonly chaseTargetOffset = DEFAULT_CHASE_TARGET_OFFSET.clone();
+  private readonly chaseCameraWorld = new THREE.Vector3();
+  private readonly chaseTargetWorld = new THREE.Vector3();
   private readonly surfaceGroup = new THREE.Group();
   private readonly fallbackSurface = new THREE.Group();
   private readonly vehicle = makeDefaultCar();
@@ -361,6 +432,8 @@ export class ReplayScene {
   private api: ReplayAPI | null = null;
   private currentFrame: ReplayFrame | null = null;
   private assetGeneration = 0;
+  private chaseInitialized = false;
+  private chaseControlActive = false;
   private readonly overlayVisibility: Record<OverlayName, boolean> = {
     reference: true,
     checkpoints: true,
@@ -383,8 +456,15 @@ export class ReplayScene {
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.camera.position.set(-4, 2, 3);
     this.orbit = new OrbitControls(this.camera, canvas);
-    this.orbit.enableDamping = true;
-    this.orbit.enabled = false;
+    this.orbit.enableDamping = false;
+    this.orbit.screenSpacePanning = true;
+    this.orbit.minDistance = 0.45;
+    this.orbit.maxDistance = 30;
+    this.orbit.maxPolarAngle = Math.PI * 0.495;
+    this.orbit.enabled = true;
+    this.orbit.addEventListener("start", this.handleControlStart);
+    this.orbit.addEventListener("change", this.handleControlChange);
+    this.orbit.addEventListener("end", this.handleControlEnd);
 
     this.scene.add(new THREE.HemisphereLight("#d9ecdf", "#1d281e", 1.6));
     const sun = new THREE.DirectionalLight("#fff4dd", 2.1);
@@ -442,6 +522,9 @@ export class ReplayScene {
     this.manifest = manifest;
     this.api = api;
     this.currentFrame = null;
+    this.chaseCameraOffset.copy(DEFAULT_CHASE_CAMERA_OFFSET);
+    this.chaseTargetOffset.copy(DEFAULT_CHASE_TARGET_OFFSET);
+    this.chaseInitialized = false;
     this.assetGeneration += 1;
     this.frameCount = manifest.frame_count;
     this.trailPositions = new Float32Array(this.frameCount * 3);
@@ -452,6 +535,7 @@ export class ReplayScene {
     this.trail.geometry = this.trailGeometry;
     this.trailGeometry.setDrawRange(0, 0);
 
+    const viewer = viewerConfig(manifest);
     const observation = manifest.config.observation
       ?? manifest.config.environment?.observation;
     const width = observation?.width;
@@ -459,11 +543,14 @@ export class ReplayScene {
     const aspect = typeof width === "number" && typeof height === "number" && height > 0
       ? width / height
       : 16 / 9;
-    const depth = typeof observation?.depth_max === "number" ? observation.depth_max : 2.2;
+    const depth = viewer.sensor_camera?.far
+      ?? (typeof observation?.depth_max === "number" ? observation.depth_max : 2.2);
+    const fovy = viewer.sensor_camera?.fovy ?? 45;
+    const near = viewer.sensor_camera?.near ?? 0.1;
     this.sensorFrustum.geometry.dispose();
-    this.sensorFrustum.geometry = sensorFrustumGeometry(aspect, depth);
+    this.sensorFrustum.geometry = sensorFrustumGeometry(aspect, depth, fovy, near);
+    applySensorCamera(this.sensorFrustum, viewer.sensor_camera);
 
-    const viewer = viewerConfig(manifest);
     this.configureGuides(
       viewer.reference_line ?? manifest.config.reference_line,
       viewer.checkpoints ?? manifest.config.checkpoints,
@@ -510,7 +597,8 @@ export class ReplayScene {
     const api = this.api;
     const generation = this.assetGeneration;
     const loader = new GLTFLoader();
-    const load = (path: string) => loader.loadAsync(api.assetURL(manifest.run_id, path));
+    const assetURL = (path: string) => replayAssetURL(manifest, api, path);
+    const load = (path: string) => loader.loadAsync(assetURL(path));
     if (this.trackAsset) {
       this.surfaceGroup.remove(this.trackAsset);
       disposeObjectResources(this.trackAsset);
@@ -532,10 +620,10 @@ export class ReplayScene {
     // world Z=0, especially on the repaired legacy scan.
     this.fallbackSurface.visible = true;
     for (const child of this.vehicle.children) child.visible = true;
-    this.sensorFrustum.visible = false;
+    this.sensorFrustum.visible = this.overlayVisibility.frustum;
 
     if (!viewer.reference_line && viewer.track_metadata) {
-      const response = await fetch(api.assetURL(manifest.run_id, viewer.track_metadata));
+      const response = await fetch(assetURL(viewer.track_metadata));
       if (!response.ok) throw new Error(`Could not load track metadata (${response.status})`);
       const metadata = await response.json() as {
         reference_line?: number[][];
@@ -645,8 +733,8 @@ export class ReplayScene {
       this.orbit.update();
       return;
     }
-    this.orbit.enabled = false;
     if (this.cameraMode === "top") {
+      this.orbit.enabled = false;
       cameraOffset.copy(this.vehicle.position).add(new THREE.Vector3(0, 30, 0));
       this.camera.position.copy(cameraOffset);
       this.camera.up.set(0, 0, -1);
@@ -655,29 +743,85 @@ export class ReplayScene {
     }
     this.camera.up.set(0, 1, 0);
     if (this.cameraMode === "driver") {
+      this.orbit.enabled = false;
       cameraOffset.set(0.38, 0.18, 0).applyQuaternion(this.vehicle.quaternion);
       this.camera.position.copy(cameraOffset.add(this.vehicle.position));
       scratch.set(4, 0.08, 0).applyQuaternion(this.vehicle.quaternion).add(this.vehicle.position);
       this.camera.lookAt(scratch);
       return;
     }
-    cameraOffset.set(-2.8, 1.45, 0).applyQuaternion(this.vehicle.quaternion);
-    this.camera.position.lerp(cameraOffset.add(this.vehicle.position), 0.16);
-    scratch.set(1.3, 0.12, 0).applyQuaternion(this.vehicle.quaternion).add(this.vehicle.position);
-    this.camera.lookAt(scratch);
+    // Chase uses OrbitControls too, but the camera and target offsets are kept
+    // in the vehicle's local frame. User orbit/pan/zoom choices therefore keep
+    // following both translation and heading instead of being overwritten by
+    // the next replay frame.
+    this.orbit.enabled = true;
+    chasePointToWorld(
+      this.chaseCameraOffset,
+      this.vehicle.position,
+      this.vehicle.quaternion,
+      this.chaseCameraWorld,
+    );
+    chasePointToWorld(
+      this.chaseTargetOffset,
+      this.vehicle.position,
+      this.vehicle.quaternion,
+      this.chaseTargetWorld,
+    );
+    const blend = this.chaseInitialized ? 0.16 : 1;
+    this.camera.position.lerp(this.chaseCameraWorld, blend);
+    this.orbit.target.lerp(this.chaseTargetWorld, blend);
+    this.camera.lookAt(this.orbit.target);
+    this.chaseInitialized = true;
   }
 
+  private readonly rememberChaseRig = (): void => {
+    if (this.cameraMode !== "chase") return;
+    chasePointToLocal(
+      this.camera.position,
+      this.vehicle.position,
+      this.vehicle.quaternion,
+      this.chaseCameraOffset,
+    );
+    chasePointToLocal(
+      this.orbit.target,
+      this.vehicle.position,
+      this.vehicle.quaternion,
+      this.chaseTargetOffset,
+    );
+  };
+
+  private readonly handleControlStart = (): void => {
+    this.chaseControlActive = this.cameraMode === "chase";
+  };
+
+  private readonly handleControlChange = (): void => {
+    if (this.chaseControlActive) this.rememberChaseRig();
+  };
+
+  private readonly handleControlEnd = (): void => {
+    if (this.chaseControlActive) this.rememberChaseRig();
+    this.chaseControlActive = false;
+  };
+
   setCameraMode(mode: string): void {
+    const previousMode = this.cameraMode;
     this.cameraMode = ["chase", "driver", "orbit", "top"].includes(mode)
       ? mode as CameraMode
       : "chase";
-    this.orbit.enabled = this.cameraMode === "orbit";
-    if (this.orbit.enabled) {
+    this.chaseControlActive = false;
+    this.orbit.enabled = this.cameraMode === "orbit" || this.cameraMode === "chase";
+    // Damping is pleasant for a free orbit, while disabling it in chase makes
+    // the stored car-local offsets exactly match the end of each gesture.
+    this.orbit.enableDamping = this.cameraMode === "orbit";
+    if (this.cameraMode === "orbit") {
       this.camera.up.set(0, 1, 0);
       this.camera.position.copy(this.vehicle.position).add(new THREE.Vector3(-4, 3, 4));
       this.orbit.target.copy(this.vehicle.position);
       this.orbit.update();
       return;
+    }
+    if (this.cameraMode === "chase" && previousMode !== "chase") {
+      this.chaseInitialized = false;
     }
     // Camera controls must take effect while playback is paused too; frame
     // updates are not guaranteed to arrive after a user changes the mode.
@@ -698,13 +842,16 @@ export class ReplayScene {
 
   render(): void {
     this.resize();
-    if (this.cameraMode === "orbit") this.orbit.update();
+    if (this.cameraMode === "orbit" || this.cameraMode === "chase") this.orbit.update();
     this.renderer.render(this.scene, this.camera);
   }
 
   dispose(): void {
     this.assetGeneration += 1;
     this.resizeObserver.disconnect();
+    this.orbit.removeEventListener("start", this.handleControlStart);
+    this.orbit.removeEventListener("change", this.handleControlChange);
+    this.orbit.removeEventListener("end", this.handleControlEnd);
     this.orbit.dispose();
     disposeObjectResources(this.scene);
     this.renderer.dispose();

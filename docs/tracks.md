@@ -99,3 +99,41 @@ uv run python -m roboracer_sim.tracks.generate offroad_3d /tmp/offroad_bundle
 ```
 
 The exporter refuses to overwrite an existing destination.
+
+## Rock Garden built-in
+
+`rock_garden` v1.0.0 is a deterministic 113-by-129 heightfield rather than a
+decorative browser mesh. Native MuJoCo, MJX, MuJoCo-Warp collision and depth,
+rollout snapshots, and Three.js all consume the same samples. Its approximately
+59 m non-oval route combines left and right hairpins, a chicane, a climbing
+turn, and a descending switchback across more than 1.8 m of reference-line
+elevation change.
+
+Rock-garden, washboard, loose-climb, off-camber, rutted-descent, and boulder-
+slalom sectors are authored directly into the heightfield. Obstacles remain
+smooth and raceable by the stock 0.10 m wheels, with a connected avoidance line;
+the map intentionally does not model overhangs or freestanding boulders. Its
+albedo encodes surface appearance only. The centerline and checkpoints remain
+independent viewer overlays.
+
+The 2.0--4.5 m/s reference profile supplies task context and the reference-time
+normalizer. It is not a speed limit, and the lap-time PPO preset assigns the
+per-step speed-tracking term a zero weight.
+
+### Rock Garden V2
+
+`rock_garden_v2` v2.0.2 preserves V1 as a reproducible built-in and provides a
+separate extreme transfer and training task. Its 113-by-129 heightfield is used
+at full resolution by physics and the packaged browser GLB. This sampling keeps
+the stock chassis footprint below MuJoCo's per-pair heightfield collision-
+candidate limit during large randomized batches. Measured rock,
+washboard, rut, and slalom relief are all at least three times their V1 values;
+the nominally flatter sectors also contain deterministic multi-band physical
+undulation.
+
+The tallest 16--30 cm rocks exceed the stock tire radius and therefore force
+line choice instead of forming unavoidable steps. A compact vehicle-width
+bypass removes only their infinite Gaussian tails while retaining washboard,
+ruts, camber, and rolling surface relief. Loose-rock traction and rolling
+resistance are `0.62` and `0.06`, respectively, so the harder geometry does not
+reduce the climb to the V1 low-traction wheel-spin equilibrium.

@@ -20,6 +20,7 @@ PUBLIC_CONFIGS = (
     "EpisodeConfig",
     "ResetConfig",
     "ReplayConfig",
+    "WarpExecutionConfig",
 )
 
 
@@ -27,6 +28,7 @@ def test_documented_public_symbols_are_exported() -> None:
     for name in (
         *PUBLIC_CONFIGS,
         "ResetMode",
+        "WarpGraphMode",
         "make",
         "list_tracks",
         "load_track",
@@ -47,6 +49,59 @@ def test_default_config_is_a_120_second_50_hz_state_session() -> None:
     assert config.episode.duration_seconds == pytest.approx(120.0)
     assert config.max_steps == 6_000
     assert config.reset == rs.ResetConfig()
+    assert config.warp_execution == rs.WarpExecutionConfig()
+
+
+def test_warp_execution_config_defaults_and_custom_values() -> None:
+    default = rs.WarpExecutionConfig()
+    custom = rs.WarpExecutionConfig(
+        graph_mode="warp_staged_ex",
+        contact_capacity_per_world=256,
+        ccd_contact_capacity_per_world=192,
+        constraint_capacity_per_world=1024,
+        minimum_collision_heightfield_spacing=0.12,
+    )
+
+    assert default.graph_mode == "warp"
+    assert default.contact_capacity_per_world == 128
+    assert default.ccd_contact_capacity_per_world == 128
+    assert default.constraint_capacity_per_world == 768
+    assert default.minimum_collision_heightfield_spacing == pytest.approx(0.08)
+    assert custom.graph_mode == "warp_staged_ex"
+    assert custom.contact_capacity_per_world == 256
+    assert custom.ccd_contact_capacity_per_world == 192
+    assert custom.constraint_capacity_per_world == 1024
+    assert custom.minimum_collision_heightfield_spacing == pytest.approx(0.12)
+    assert rs.EnvConfig(warp_execution=custom).warp_execution is custom
+
+
+@pytest.mark.parametrize(
+    "construct",
+    (
+        lambda: rs.WarpExecutionConfig(graph_mode="jax"),
+        lambda: rs.WarpExecutionConfig(contact_capacity_per_world=0),
+        lambda: rs.WarpExecutionConfig(contact_capacity_per_world=True),
+        lambda: rs.WarpExecutionConfig(ccd_contact_capacity_per_world=-1),
+        lambda: rs.WarpExecutionConfig(ccd_contact_capacity_per_world=1.5),
+        lambda: rs.WarpExecutionConfig(constraint_capacity_per_world=0),
+        lambda: rs.WarpExecutionConfig(minimum_collision_heightfield_spacing=-0.01),
+        lambda: rs.WarpExecutionConfig(minimum_collision_heightfield_spacing=float("nan")),
+        lambda: rs.WarpExecutionConfig(minimum_collision_heightfield_spacing=True),
+        lambda: rs.WarpExecutionConfig(
+            contact_capacity_per_world=127,
+            ccd_contact_capacity_per_world=128,
+        ),
+    ),
+)
+def test_warp_execution_config_rejects_invalid_values(construct) -> None:
+    with pytest.raises(ValueError):
+        construct()
+
+
+def test_warp_execution_config_is_frozen() -> None:
+    config = rs.WarpExecutionConfig()
+    with pytest.raises(FrozenInstanceError):
+        config.graph_mode = "warp_staged"
 
 
 def test_reset_config_defaults_and_valid_wrapping_reference_interval() -> None:
@@ -61,6 +116,8 @@ def test_reset_config_defaults_and_valid_wrapping_reference_interval() -> None:
 
     assert default.mode == "authored"
     assert default.authored_spawn_index is None
+    assert default.defer_task_until_start is False
+    assert default.road_heading_mode == "forward"
     assert default.reference_fraction_start == 0.0
     assert default.reference_fraction_span == 1.0
     assert default.lateral_offset_fraction_range == (-0.35, 0.35)
@@ -70,6 +127,12 @@ def test_reset_config_defaults_and_valid_wrapping_reference_interval() -> None:
     assert wrapped.lateral_offset_fraction_range == (-0.2, 0.3)
     assert wrapped.heading_error_range == (-0.1, 0.15)
 
+    bidirectional = rs.ResetConfig(
+        mode="road_randomized",
+        road_heading_mode="bidirectional",
+    )
+    assert bidirectional.road_heading_mode == "bidirectional"
+
 
 @pytest.mark.parametrize(
     "construct",
@@ -78,6 +141,10 @@ def test_reset_config_defaults_and_valid_wrapping_reference_interval() -> None:
         lambda: rs.ResetConfig(authored_spawn_index=-1),
         lambda: rs.ResetConfig(authored_spawn_index=True),
         lambda: rs.ResetConfig(mode="road_randomized", authored_spawn_index=0),
+        lambda: rs.ResetConfig(defer_task_until_start=1),
+        lambda: rs.ResetConfig(mode="road_randomized", defer_task_until_start=True),
+        lambda: rs.ResetConfig(road_heading_mode="sideways"),
+        lambda: rs.ResetConfig(road_heading_mode="bidirectional"),
         lambda: rs.ResetConfig(reference_fraction_start=-0.01),
         lambda: rs.ResetConfig(reference_fraction_start=1.0),
         lambda: rs.ResetConfig(reference_fraction_start=math.nan),
@@ -128,6 +195,9 @@ def test_shape_and_loop_configuration_requires_non_bool_integers(value: object) 
         lambda: rs.ObservationConfig(height=value),
         lambda: rs.ReplayConfig(chunk_size=value),
         lambda: rs.EnvConfig(warp_batch_size=value),
+        lambda: rs.WarpExecutionConfig(contact_capacity_per_world=value),
+        lambda: rs.WarpExecutionConfig(ccd_contact_capacity_per_world=value),
+        lambda: rs.WarpExecutionConfig(constraint_capacity_per_world=value),
     )
 
     for construct in constructors:
@@ -156,9 +226,22 @@ def test_configs_are_frozen_and_validate_backend_observation_pairing() -> None:
         rs.EnvConfig(backend="warp")
 
 
-def test_frenet_shaping_bound_is_included_in_terminal_safety_validation() -> None:
-    with pytest.raises(ValueError, match="terminal safety penalties"):
-        rs.RewardConfig(lateral_error_improvement=6.0)
+def test_large_positive_shaping_does_not_force_large_terminal_impulses() -> None:
+    config = rs.RewardConfig(
+        progress=1_000.0,
+        lateral_error_improvement=1_000.0,
+        heading_error_improvement=1_000.0,
+        checkpoint_progress=1_000.0,
+        lap_arming=1_000.0,
+        lap_completion=1_000.0,
+        lap_time=1_000.0,
+        collision=0.5,
+        rollover=0.5,
+        offroad_termination=0.5,
+        unrecoverable=0.5,
+    )
+
+    assert config.collision == 0.5
 
 
 def test_lap_time_focused_reward_preset_prioritizes_safe_completed_laps() -> None:
@@ -181,31 +264,17 @@ def test_lap_time_focused_reward_preset_prioritizes_safe_completed_laps() -> Non
     assert focused.unrecoverable == 100.0
 
 
-def test_reference_ratio_cap_is_included_in_terminal_safety_validation() -> None:
-    weights = dict(
-        progress=0.0,
-        lateral_error_improvement=0.0,
-        heading_error_improvement=0.0,
-        lap_completion=0.0,
-        lap_time=10.0,
-        lap_time_mode="reference_ratio",
-    )
-    with pytest.raises(ValueError, match="terminal safety penalties"):
-        rs.RewardConfig(
-            **weights,
-            offroad_termination=15.0,
-            collision=15.0,
-            rollover=15.0,
-            unrecoverable=15.0,
-        )
-
-    rs.RewardConfig(
-        **weights,
-        offroad_termination=15.01,
-        collision=15.01,
-        rollover=15.01,
-        unrecoverable=15.01,
-    )
+@pytest.mark.parametrize(
+    "name",
+    ("collision", "rollover", "offroad_termination", "unrecoverable"),
+)
+@pytest.mark.parametrize("value", (0.0, -1.0, math.nan, math.inf))
+def test_terminal_safety_penalties_must_be_strictly_positive(
+    name: str,
+    value: float,
+) -> None:
+    with pytest.raises(ValueError, match=name):
+        rs.RewardConfig(**{name: value})
 
 
 def test_reward_config_rejects_unknown_lap_time_mode() -> None:
@@ -246,10 +315,11 @@ def test_factory_selects_backend_without_initializing_optional_runtime(monkeypat
 
 
 def test_track_selection_accepts_registry_ids_and_programmatic_specs() -> None:
-    assert rs.list_tracks()[:3] == (
+    assert rs.list_tracks()[:4] == (
         "flat_debug",
         "repaired_terrain",
         "offroad_3d",
+        "rock_garden",
     )
     track = rs.load_track("offroad_3d")
     config = rs.EnvConfig(track=rs.TrackConfig(track=track))

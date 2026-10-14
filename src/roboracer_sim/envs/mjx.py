@@ -23,6 +23,7 @@ from ..racing import (
     JaxTrack,
     bounded_frenet_error_costs,
     credited_progress_delta,
+    initial_race_task_state,
     make_jax_track,
     project_reference,
     quaternion_to_matrix,
@@ -186,7 +187,13 @@ class MjxRacingEnv:
 
     action_size = 2
 
-    def __init__(self, config: EnvConfig, track: TrackSpec | None = None):
+    def __init__(
+        self,
+        config: EnvConfig,
+        track: TrackSpec | None = None,
+        *,
+        minimum_collision_heightfield_spacing: float = 0.0,
+    ):
         if config.resolved_backend != "mjx" or config.observation.mode != "state":
             raise ValueError("MjxRacingEnv requires MJX state observations")
         self.config = config
@@ -237,7 +244,11 @@ class MjxRacingEnv:
                     f"{config.reset.corridor_edge_margin:.6g} m)"
                 )
         self.track: JaxTrack = make_jax_track(self.track_spec)
-        self.model_mujoco = load_mujoco_model(config.vehicle, track=self.track_spec)
+        self.model_mujoco = load_mujoco_model(
+            config.vehicle,
+            track=self.track_spec,
+            minimum_collision_heightfield_spacing=(minimum_collision_heightfield_spacing),
+        )
         self._vehicle_mass = float(self.model_mujoco.body_mass.sum())
         self.model = mjx.put_model(self.model_mujoco)
         self.model_ids = resolve_model_ids(self.model_mujoco)
@@ -709,6 +720,10 @@ class MjxRacingEnv:
         heading_error = heading_minimum + (heading_maximum - heading_minimum) * (
             jax.random.uniform(heading_key, (), dtype=jnp.float32)
         )
+        if self.config.reset.road_heading_mode == "bidirectional":
+            direction_key = jax.random.fold_in(key, 0xB1D1)
+            reverse = jax.random.bernoulli(direction_key)
+            heading_error += jnp.where(reverse, jnp.pi, 0.0)
         return self._road_reset_pose_from_samples(
             phase,
             lateral_fraction,
@@ -747,6 +762,9 @@ class MjxRacingEnv:
             )
         )
         lateral_error_cost, heading_error_cost = bounded_frenet_error_costs(projection)
+        initial_next_checkpoint, initial_lap_armed, initial_lap_valid = initial_race_task_state(
+            self.track, projection, self.config.reset
+        )
         state = EnvState(
             data=data,
             step=jnp.asarray(0, dtype=jnp.int32),
@@ -759,9 +777,9 @@ class MjxRacingEnv:
             reference_index=projection.index,
             progress=projection.progress,
             unwrapped_progress=jnp.asarray(0.0, dtype=jnp.float32),
-            next_checkpoint=jnp.asarray(0, dtype=jnp.int32),
+            next_checkpoint=initial_next_checkpoint,
             lap_count=jnp.asarray(0, dtype=jnp.int32),
-            lap_armed=jnp.asarray(self.config.reset.mode == "authored"),
+            lap_armed=initial_lap_armed,
             lap_start_time=jnp.asarray(0.0, dtype=jnp.float32),
             last_lap_time=jnp.asarray(0.0, dtype=jnp.float32),
             # A large finite sentinel avoids infinities in fixed PyTrees and an
@@ -769,6 +787,9 @@ class MjxRacingEnv:
             best_lap_time=jnp.asarray(1.0e30, dtype=jnp.float32),
             offroad_time=jnp.asarray(0.0, dtype=jnp.float32),
             done=jnp.asarray(False),
+            checkpoint_credit=jnp.asarray(0.0, dtype=jnp.float32),
+            lap_valid=initial_lap_valid,
+            lap_offroad_exposure=jnp.asarray(0.0, dtype=jnp.float32),
         )
         return self._observe(state, projection), state
 
@@ -886,6 +907,21 @@ class MjxRacingEnv:
             valid=projection.valid & ~implausible_motion,
         )
         sim_time = state.step.astype(jnp.float32) * self.control_timestep
+        surface_ids, traction, resistance, offroad_fraction = self._surface_state(data)
+        offroad = offroad_fraction > 0.0
+        offroad_event = offroad & (state.offroad_time <= 0.0)
+        offroad_time = jnp.where(
+            offroad,
+            state.offroad_time + self.control_timestep,
+            jnp.asarray(0.0, dtype=jnp.float32),
+        )
+        collision = self._collision(data)
+        rollover = (
+            jnp.dot(rotation[:, 2], projection.up_axis) < self.config.episode.rollover_up_z
+        )
+        unrecoverable = preexisting_unrecoverable | stepped_unrecoverable | implausible_motion
+        sustained_offroad = offroad_time >= self.config.episode.offroad_grace_seconds
+        terminated = collision | rollover | sustained_offroad | unrecoverable
         race = update_race_state(
             self.track,
             projection,
@@ -902,24 +938,16 @@ class MjxRacingEnv:
             position,
             self._maximum_progress_distance,
             lap_armed=state.lap_armed,
+            lap_valid=state.lap_valid,
+            lap_offroad_exposure=state.lap_offroad_exposure,
+            checkpoint_credit=state.checkpoint_credit,
+            gate_eligible=(offroad_fraction <= 0.0) & ~terminated,
+            unsafe=terminated,
+            offroad_fraction=offroad_fraction,
+            lap_offroad_exposure_limit=self.config.reward.lap_offroad_exposure_limit,
         )
-        surface_ids, traction, resistance, offroad_fraction = self._surface_state(data)
-        offroad = offroad_fraction > 0.0
-        offroad_event = offroad & (state.offroad_time <= 0.0)
-        offroad_time = jnp.where(
-            offroad,
-            state.offroad_time + self.control_timestep,
-            jnp.asarray(0.0, dtype=jnp.float32),
-        )
-        collision = self._collision(data)
-        rollover = (
-            jnp.dot(rotation[:, 2], projection.up_axis) < self.config.episode.rollover_up_z
-        )
-        unrecoverable = preexisting_unrecoverable | stepped_unrecoverable | implausible_motion
-        sustained_offroad = offroad_time >= self.config.episode.offroad_grace_seconds
-        terminated = collision | rollover | sustained_offroad | unrecoverable
         next_step = state.step + 1
-        truncated = next_step >= self.config.max_steps
+        truncated = (next_step >= self.config.max_steps) & ~terminated
         done = state.done | terminated | truncated
         termination_code = jnp.where(
             collision,
@@ -965,11 +993,7 @@ class MjxRacingEnv:
             previous_lateral_error_cost=state.previous_lateral_error_cost,
             previous_heading_error_cost=state.previous_heading_error_cost,
         )
-        reward = jnp.where(
-            unrecoverable,
-            -jnp.asarray(self.config.reward.unrecoverable, dtype=jnp.float32),
-            terms.total(),
-        )
+        reward = terms.total()
         retained_reference_index = jnp.where(
             projection.continuity_valid,
             projection.index,
@@ -1016,6 +1040,9 @@ class MjxRacingEnv:
             best_lap_time=race.best_lap_time,
             offroad_time=offroad_time,
             done=done,
+            checkpoint_credit=race.checkpoint_credit,
+            lap_valid=race.lap_valid,
+            lap_offroad_exposure=race.lap_offroad_exposure,
         )
         info = StepInfo(
             terminated=terminated,
@@ -1056,6 +1083,12 @@ class MjxRacingEnv:
             best_lap_time=race.best_lap_time,
             lap_completed=race.lap_completed,
             rewards=terms,
+            checkpoint_crossed=race.checkpoint_crossed,
+            checkpoint_progress_delta=race.checkpoint_progress_delta,
+            start_armed=race.start_armed,
+            lap_valid=race.lap_valid,
+            lap_invalidated=race.lap_invalidated,
+            lap_offroad_exposure=race.lap_offroad_exposure,
         )
         return self._observe(next_state, stable_projection), next_state, reward, done, info
 

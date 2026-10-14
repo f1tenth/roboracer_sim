@@ -51,6 +51,23 @@ def test_explicit_bundle_round_trip_and_programmatic_identity(tmp_path: Path) ->
     assert (bundle / "albedo.png").is_file()
 
 
+def test_export_preserves_full_resolution_browser_generation_metadata(
+    tmp_path: Path,
+) -> None:
+    source = load_track("flat_debug")
+    source = replace(
+        source,
+        metadata={**source.metadata, "browser_full_resolution": True},
+    )
+
+    bundle = export_bundle(source, tmp_path / "full-resolution")
+    loaded = load_track(bundle)
+
+    assert loaded.metadata["browser_full_resolution"] is True
+    assert "[generator]" in (bundle / "manifest.toml").read_text(encoding="utf-8")
+    assert loaded.mujoco_visual_obj_bytes() == source.mujoco_visual_obj_bytes()
+
+
 def test_programmatic_array_change_refreshes_resolved_hashes_and_identity() -> None:
     source = load_track("flat_debug")
     labels = np.array(source.surface_labels, copy=True)
@@ -188,7 +205,9 @@ def test_world_grid_round_trip_and_sampling() -> None:
     )
 
 
-@pytest.mark.parametrize("track_id", ("flat_debug", "repaired_terrain", "offroad_3d"))
+@pytest.mark.parametrize(
+    "track_id", ("flat_debug", "repaired_terrain", "offroad_3d", "rock_garden")
+)
 def test_loader_generated_gates_use_the_sampled_road_frame(track_id: str) -> None:
     track = load_track(track_id)
     reference = track.reference_line
@@ -206,4 +225,28 @@ def test_loader_generated_gates_use_the_sampled_road_frame(track_id: str) -> Non
         np.testing.assert_allclose(gate.up_axis, reference.up_axes[index], atol=2e-6)
         np.testing.assert_allclose(
             gate.center, point + gate.half_height * reference.up_axes[index], atol=2e-6
+        )
+
+
+def test_loader_terrain_anchored_gates_start_at_the_physical_heightfield() -> None:
+    track = load_track("rock_garden_v2")
+    reference = track.reference_line
+    for gate in (track.start_gate, *track.checkpoints):
+        distance = gate.reference_fraction * reference.total_length
+        index = int(np.searchsorted(reference.cumulative_s, distance, side="right") - 1)
+        index = max(0, min(index, len(reference.points) - 1))
+        fraction = (distance - reference.cumulative_s[index]) / reference.segment_lengths[index]
+        point = reference.points[index] + fraction * (
+            reference.points[(index + 1) % len(reference.points)] - reference.points[index]
+        )
+        physical_point = np.asarray(point, dtype=np.float64).copy()
+        physical_point[2] = track.sample_height(physical_point[None, :2])[0]
+
+        np.testing.assert_allclose(gate.normal, reference.tangents[index], atol=2e-6)
+        np.testing.assert_allclose(gate.lateral_axis, reference.lateral_axes[index], atol=2e-6)
+        np.testing.assert_allclose(gate.up_axis, reference.up_axes[index], atol=2e-6)
+        np.testing.assert_allclose(
+            gate.center,
+            physical_point + gate.half_height * reference.up_axes[index],
+            atol=2e-6,
         )

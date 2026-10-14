@@ -96,14 +96,23 @@ def _surface_and_albedo(
     labels = np.full(heightfield.shape, outside_surface_id, dtype=np.uint8)
     labels[distance <= road_half_width + shoulder_width] = shoulder_surface_id
     labels[distance <= road_half_width] = road_surface_id
+    return labels, _albedo_from_labels(heightfield, labels, colors)
+
+
+def _albedo_from_labels(
+    heightfield: np.ndarray,
+    labels: np.ndarray,
+    colors: Sequence[tuple[int, int, int]],
+) -> np.ndarray:
+    """Color categorical surfaces with deterministic relief shading."""
+
     palette = np.asarray(colors, dtype=np.float32)
     albedo = palette[labels]
     # Subtle deterministic relief shading makes the generated texture useful in
     # the browser without changing surface identity.
     gradient_y, gradient_x = np.gradient(heightfield.astype(np.float64))
     shade = np.clip(1.0 - 0.30 * gradient_x - 0.22 * gradient_y, 0.72, 1.18)
-    albedo = np.clip(albedo * shade[..., None], 0, 255).astype(np.uint8)
-    return labels, albedo
+    return np.clip(albedo * shade[..., None], 0, 255).astype(np.uint8)
 
 
 def _reference_fields(
@@ -259,6 +268,154 @@ def _periodic_profile_resample(values: np.ndarray, samples: int) -> np.ndarray:
         target_s,
         np.append(source_s, 1.0),
         np.append(profile, profile[0]),
+    )
+
+
+def _closed_arc_length_resample(points: np.ndarray, samples: int) -> np.ndarray:
+    """Resample a dense closed curve at uniform physical distances."""
+
+    curve = np.asarray(points, dtype=np.float64)
+    if curve.ndim != 2 or curve.shape[0] < 4 or curve.shape[1] not in {2, 3}:
+        raise ValueError("closed curve must contain at least four 2-D or 3-D points")
+    if samples < 8:
+        raise ValueError("reference.samples must be at least eight")
+    closed = np.vstack((curve, curve[0]))
+    segment_lengths = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+    if np.any(segment_lengths <= 1e-9):
+        raise ValueError("closed curve contains a degenerate segment")
+    cumulative = np.concatenate(([0.0], np.cumsum(segment_lengths)))
+    targets = np.linspace(0.0, cumulative[-1], samples, endpoint=False)
+    indices = np.searchsorted(cumulative, targets, side="right") - 1
+    fractions = (targets - cumulative[indices]) / segment_lengths[indices]
+    return closed[indices] + fractions[:, None] * (closed[indices + 1] - closed[indices])
+
+
+def _circular_gaussian(phase: np.ndarray, center: float, width: float) -> np.ndarray:
+    """Periodic Gaussian profile over normalized closed-loop phase."""
+
+    delta = np.abs(np.asarray(phase, dtype=np.float64) - float(center))
+    delta = np.minimum(delta, 1.0 - delta)
+    return np.exp(-0.5 * (delta / float(width)) ** 2)
+
+
+def _periodic_cosine_profile(
+    phase: np.ndarray,
+    knot_phase: Sequence[float],
+    knot_values: Sequence[float],
+) -> np.ndarray:
+    """Interpolate a closed scalar profile with zero-slope knot transitions."""
+
+    knots = np.asarray(knot_phase, dtype=np.float64)
+    values = np.asarray(knot_values, dtype=np.float64)
+    if (
+        knots.ndim != 1
+        or values.shape != knots.shape
+        or knots.size < 3
+        or knots[0] != 0.0
+        or knots[-1] != 1.0
+        or np.any(np.diff(knots) <= 0.0)
+        or not np.isclose(values[0], values[-1])
+    ):
+        raise ValueError(
+            "periodic cosine profile requires increasing [0, ..., 1] knots "
+            "with matching endpoint values"
+        )
+    query = np.mod(np.asarray(phase, dtype=np.float64), 1.0)
+    indices = np.searchsorted(knots, query, side="right") - 1
+    indices = np.clip(indices, 0, knots.size - 2)
+    fraction = (query - knots[indices]) / (knots[indices + 1] - knots[indices])
+    blend = 0.5 - 0.5 * np.cos(np.pi * fraction)
+    return values[indices] + blend * (values[indices + 1] - values[indices])
+
+
+def _rock_garden_safe_lateral(phase: np.ndarray) -> np.ndarray:
+    """Known connected avoidance line used to validate the generated course."""
+
+    phase = np.asarray(phase, dtype=np.float64)
+    rock_zone = _circular_gaussian(phase, 0.15, 0.065)
+    slalom_zone = _circular_gaussian(phase, 0.875, 0.050)
+    rock_weave = 0.38 * np.sin(2.0 * np.pi * (phase - 0.08) / 0.14)
+    slalom_weave = 0.42 * np.sin(5.0 * np.pi * (phase - 0.835) / 0.10)
+    return rock_zone * rock_weave + slalom_zone * slalom_weave
+
+
+def _rock_garden_v2_safe_lateral(phase: np.ndarray) -> np.ndarray:
+    """Connected vehicle-width avoidance line through the v2 boulders.
+
+    The taller v2 rocks exceed the vehicle's tire diameter, so they are line-
+    choice obstacles rather than compulsory square-edge steps. This authored
+    line is used both when placing rocks and by geometry acceptance tests.
+    """
+
+    phase = np.mod(np.asarray(phase, dtype=np.float64), 1.0)
+
+    def compact_s_curve(start: float, end: float, scale: float) -> np.ndarray:
+        unit = (phase - start) / (end - start)
+        active = (unit >= 0.0) & (unit <= 1.0)
+        clipped = np.clip(unit, 0.0, 1.0)
+        # One S-cycle with zero value, slope, and curvature at both joins.
+        value = scale * np.sin(2.0 * np.pi * clipped) * np.sin(np.pi * clipped) ** 2
+        return np.where(active, value, 0.0)
+
+    # Both sectors span roughly nine metres. The resulting 0.36 m maximum
+    # offset has a sampled turning radius above the vehicle's 1.5 m limit.
+    return compact_s_curve(0.075, 0.225, 0.55) + compact_s_curve(0.80, 0.95, 0.55)
+
+
+def _periodic_cubic_profile(
+    phase: np.ndarray,
+    knot_phase: Sequence[float],
+    knot_values: Sequence[float],
+) -> np.ndarray:
+    """Interpolate a closed profile without forcing a plateau at every knot."""
+
+    knots = np.asarray(knot_phase, dtype=np.float64)
+    values = np.asarray(knot_values, dtype=np.float64)
+    if (
+        knots.ndim != 1
+        or values.shape != knots.shape
+        or knots.size < 4
+        or knots[0] != 0.0
+        or knots[-1] != 1.0
+        or np.any(np.diff(knots) <= 0.0)
+        or not np.isclose(values[0], values[-1])
+    ):
+        raise ValueError(
+            "periodic cubic profile requires increasing [0, ..., 1] knots "
+            "with matching endpoint values"
+        )
+
+    unique_knots = knots[:-1]
+    unique_values = values[:-1]
+    count = len(unique_knots)
+    slopes = np.empty(count, dtype=np.float64)
+    for index in range(count):
+        previous = (index - 1) % count
+        following = (index + 1) % count
+        previous_phase = unique_knots[previous]
+        following_phase = unique_knots[following]
+        if previous >= index:
+            previous_phase -= 1.0
+        if following <= index:
+            following_phase += 1.0
+        slopes[index] = (unique_values[following] - unique_values[previous]) / (
+            following_phase - previous_phase
+        )
+
+    query = np.mod(np.asarray(phase, dtype=np.float64), 1.0)
+    indices = np.searchsorted(knots, query, side="right") - 1
+    indices = np.clip(indices, 0, count - 1)
+    following = (indices + 1) % count
+    segment_end = np.where(following == 0, 1.0, unique_knots[following])
+    duration = segment_end - unique_knots[indices]
+    fraction = (query - unique_knots[indices]) / duration
+    squared = fraction * fraction
+    cubed = squared * fraction
+    return (
+        (2.0 * cubed - 3.0 * squared + 1.0) * unique_values[indices]
+        + (cubed - 2.0 * squared + fraction) * duration * slopes[indices]
+        + (-2.0 * cubed + 3.0 * squared) * unique_values[following]
+        + (cubed - squared) * duration * slopes[following]
     )
 
 
@@ -469,6 +626,466 @@ def _offroad_loop(
     return GeneratedData(heightfield, albedo, labels, points, widths, speeds)
 
 
+def _rock_garden(
+    config: Mapping[str, Any],
+    reference_config: Mapping[str, Any],
+    bounds: TrackBounds,
+    shape: tuple[int, int],
+    colors: Sequence[tuple[int, int, int]],
+) -> GeneratedData:
+    """Generate a technical, non-oval rock-garden course.
+
+    Every obstacle is part of the shared heightfield.  Smooth, broad profiles
+    preserve MJX/Warp collision parity while remaining resolvable by the
+    downward-facing depth camera and the browser terrain mesh.
+    """
+
+    samples = int(reference_config.get("samples", 512))
+    variant = str(config.get("variant", "v1"))
+    if variant not in {"v1", "v2"}:
+        raise ValueError("rock_garden variant must be 'v1' or 'v2'")
+    is_v2 = variant == "v2"
+    if samples < 128:
+        raise ValueError("rock_garden requires at least 128 reference samples")
+    half_width = float(reference_config.get("half_width", 1.2))
+    shoulder_width = float(config.get("shoulder_width", 0.7))
+    if half_width <= 0.8:
+        raise ValueError("rock_garden reference.half_width must exceed 0.8 m")
+    if shoulder_width <= 0.0:
+        raise ValueError("rock_garden shoulder_width must be positive")
+
+    # A three-lobed kidney curve creates real steering reversals rather than an
+    # oval with varying radius. ``start_parameter_fraction`` is a normalized
+    # analytic phase: 0.125 corresponds to pi/4, the nearest clear low-curvature
+    # sector. Clockwise traversal places the broad right hairpin at progress
+    # 0.50--0.64, matching the authored off-camber sector.
+    start_fraction = float(config.get("start_parameter_fraction", 0.125)) % 1.0
+    direction = int(config.get("direction", -1))
+    if direction not in {-1, 1}:
+        raise ValueError("rock_garden direction must be -1 or 1")
+    start_parameter = 2.0 * np.pi * start_fraction
+    dense_count = max(4096, samples * 8)
+    angle = (
+        start_parameter
+        + direction
+        * np.linspace(0.0, 2.0 * np.pi, dense_count, endpoint=False, dtype=np.float64)
+    ) % (2.0 * np.pi)
+    dense_xy = np.column_stack(
+        (
+            (9.0 + 2.5 * np.cos(3.0 * angle)) * np.cos(angle) - 1.8,
+            (7.0 + 2.0 * np.cos(3.0 * angle)) * np.sin(angle),
+        )
+    )
+    xy = _closed_arc_length_resample(dense_xy, samples)
+    if (
+        np.any(xy[:, 0] <= bounds.x_min + half_width + shoulder_width)
+        or np.any(xy[:, 0] >= bounds.x_max - half_width - shoulder_width)
+        or np.any(xy[:, 1] <= bounds.y_min + half_width + shoulder_width)
+        or np.any(xy[:, 1] >= bounds.y_max - half_width - shoulder_width)
+    ):
+        raise ValueError("rock_garden route and shoulder must stay inside XY bounds")
+
+    closed_xy = np.vstack((xy, xy[0]))
+    segment_lengths = np.linalg.norm(np.diff(closed_xy, axis=0), axis=1)
+    total_length = float(np.sum(segment_lengths))
+    route_tangents = np.roll(xy, -1, axis=0) - np.roll(xy, 1, axis=0)
+    route_tangents /= np.maximum(np.linalg.norm(route_tangents, axis=1, keepdims=True), 1e-9)
+    route_laterals = np.column_stack((-route_tangents[:, 1], route_tangents[:, 0]))
+
+    x, y = _grid(bounds, shape)
+    distance, nearest, signed = _polyline_distance(x, y, xy)
+    if is_v2:
+        # Continuous along-track coordinates avoid transverse steps at the
+        # v2 grid's roughly 19 cm mean sampling resolution.
+        segment_start = xy[nearest]
+        segment_end = xy[(nearest + 1) % samples]
+        segment = segment_end - segment_start
+        segment_squared = np.sum(segment * segment, axis=-1)
+        fraction = np.clip(
+            (
+                (x - segment_start[..., 0]) * segment[..., 0]
+                + (y - segment_start[..., 1]) * segment[..., 1]
+            )
+            / np.maximum(segment_squared, 1e-12),
+            0.0,
+            1.0,
+        )
+        segment_cumulative = np.concatenate(([0.0], np.cumsum(segment_lengths[:-1])))
+        along_s = segment_cumulative[nearest] + fraction * np.sqrt(segment_squared)
+        route_phase = np.mod(along_s / total_length, 1.0)
+    else:
+        route_phase = nearest.astype(np.float64) / samples
+        along_s = route_phase * total_length
+    road_influence = np.exp(-((distance / max(half_width + shoulder_width + 0.2, 1e-6)) ** 6))
+
+    def gaussian(
+        center_x: float,
+        center_y: float,
+        scale_x: float,
+        scale_y: float,
+    ) -> np.ndarray:
+        return np.exp(
+            -0.5 * (((x - center_x) / scale_x) ** 2 + ((y - center_y) / scale_y) ** 2)
+        )
+
+    # Broad ridges and basins create repeated climbing and descending sectors.
+    macro_scale = float(config.get("macro_relief_scale", 1.7))
+    heightfield = (
+        0.15 * np.sin(0.35 * x + 0.20 * y)
+        + 0.12 * np.cos(0.28 * y - 0.10 * x)
+        + macro_scale
+        * (
+            1.05 * gaussian(-5.0, 4.0, 4.5, 3.2)
+            - 0.70 * gaussian(5.0, -2.0, 3.8, 3.0)
+            + 0.80 * gaussian(-5.0, -6.0, 3.8, 2.8)
+        )
+    )
+    # Keep the drivable ribbon on a smooth, explicit elevation profile while
+    # retaining the broader ridges and basins away from the course. The minimum
+    # at phase 0.34 starts the loose-gravel climb; its broad sinusoid provides
+    # more than 1.8 m of centerline relief without exceeding racing-safe grades.
+    profile_interpolator = _periodic_cubic_profile if is_v2 else _periodic_cosine_profile
+    route_height = profile_interpolator(
+        route_phase,
+        config.get(
+            "route_elevation_phase",
+            (0.0, 0.08, 0.22, 0.34, 0.50, 0.62, 0.80, 0.94, 1.0),
+        ),
+        config.get(
+            "route_elevation_m",
+            (0.60, 0.45, -0.50, -0.80, 0.20, 1.10, -0.15, 0.45, 0.60),
+        ),
+    )
+    heightfield += road_influence * (route_height - heightfield)
+    # V2's public Frenet reference follows the nominal macro ribbon. Obstacle-
+    # scale relief remains entirely physical and visible to the depth policy,
+    # but cannot inject 20--30 degree spikes into reference heading/lookahead.
+    nominal_reference_heightfield = heightfield.copy() if is_v2 else heightfield
+    route_public_phase = route_phase
+    route_public_cumulative: np.ndarray | None = None
+    route_public_lengths: np.ndarray | None = None
+    route_public_total = total_length
+    if is_v2:
+        nominal_route_z = _sample_height(nominal_reference_heightfield, bounds, xy)
+        nominal_route_points = np.column_stack((xy, nominal_route_z))
+        route_public_lengths = np.linalg.norm(
+            np.roll(nominal_route_points, -1, axis=0) - nominal_route_points,
+            axis=1,
+        )
+        route_public_cumulative = np.concatenate(([0.0], np.cumsum(route_public_lengths[:-1])))
+        route_public_total = float(np.sum(route_public_lengths))
+        route_public_phase = np.mod(
+            (route_public_cumulative[nearest] + fraction * route_public_lengths[nearest])
+            / route_public_total,
+            1.0,
+        )
+        # Multi-band, route-aligned relief reaches every drivable sector. Most
+        # variation is longitudinal, preventing an unavoidable cross-axle trap.
+        # Only the immediate spawn/start-gate pad is smoothly protected.
+        start_distance = np.minimum(route_phase, 1.0 - route_phase) * total_length
+        start_envelope = np.clip((start_distance - 0.65) / 0.90, 0.0, 1.0)
+        start_envelope = start_envelope * start_envelope * (3.0 - 2.0 * start_envelope)
+        long_amplitude = float(config.get("road_long_relief_amplitude", 0.080))
+        medium_amplitude = float(config.get("road_medium_relief_amplitude", 0.035))
+        fine_amplitude = float(config.get("road_fine_relief_amplitude", 0.015))
+        long_wavelength = float(config.get("road_long_relief_wavelength", 4.8))
+        medium_wavelength = float(config.get("road_medium_relief_wavelength", 2.4))
+        fine_wavelength = float(config.get("road_fine_relief_wavelength", 0.95))
+        if min(long_wavelength, medium_wavelength, fine_wavelength) <= 0.0:
+            raise ValueError("rock_garden v2 road-relief wavelengths must be positive")
+        if min(long_amplitude, medium_amplitude, fine_amplitude) < 0.0:
+            raise ValueError("rock_garden v2 road-relief amplitudes must be nonnegative")
+        rolling_relief = (
+            long_amplitude
+            * (
+                0.70 * np.sin(2.0 * np.pi * along_s / long_wavelength + 0.35)
+                + 0.30 * np.sin(2.0 * np.pi * along_s / (0.68 * long_wavelength) - 0.9)
+            )
+            + medium_amplitude
+            * np.sin(
+                2.0 * np.pi * along_s / medium_wavelength
+                + 0.55 * signed / max(half_width, 1e-6)
+            )
+            + fine_amplitude
+            * np.sin(
+                2.0 * np.pi * along_s / fine_wavelength - 0.40 * signed / max(half_width, 1e-6)
+            )
+        )
+        heightfield += rolling_relief * start_envelope * road_influence
+
+    def public_phase_for_route_phase(value: float) -> float:
+        if not is_v2:
+            return float(value % 1.0)
+        assert route_public_cumulative is not None
+        assert route_public_lengths is not None
+        wrapped = float(value % 1.0)
+        scaled = wrapped * samples
+        index = int(np.floor(scaled)) % samples
+        local = scaled - np.floor(scaled)
+        return float(
+            (route_public_cumulative[index] + local * route_public_lengths[index])
+            / route_public_total
+        )
+
+    # Outside the corridor is visibly and physically rougher without adding
+    # high-frequency cliffs at the road edge.
+    outside_blend = np.clip(
+        (distance - half_width) / max(shoulder_width, 1e-6),
+        0.0,
+        1.0,
+    )
+    heightfield += outside_blend * (
+        0.055 * np.sin(1.15 * x + 0.63 * y) + 0.035 * np.cos(1.72 * x - 0.91 * y)
+    )
+
+    washboard_zone = _circular_gaussian(route_phase, 0.275, 0.040)
+    climb_zone = _circular_gaussian(route_phase, 0.42, 0.055)
+    # Hold the complete authored hairpin at its nominal outward bank.  The
+    # transitions live just outside the 0.50--0.64 sector so neither endpoint
+    # silently tapers below the specified 8--10 degree off-camber range.
+    camber_zone = np.zeros_like(route_phase, dtype=np.float64)
+    camber_zone[(route_phase >= 0.50) & (route_phase <= 0.64)] = 1.0
+    camber_ramp_in = (route_phase > 0.48) & (route_phase < 0.50)
+    camber_zone[camber_ramp_in] = 0.5 - 0.5 * np.cos(
+        np.pi * (route_phase[camber_ramp_in] - 0.48) / 0.02
+    )
+    camber_ramp_out = (route_phase > 0.64) & (route_phase < 0.66)
+    camber_zone[camber_ramp_out] = 0.5 + 0.5 * np.cos(
+        np.pi * (route_phase[camber_ramp_out] - 0.64) / 0.02
+    )
+    rut_zone = _circular_gaussian(route_phase, 0.72, 0.050)
+    rock_zone = _circular_gaussian(route_phase, 0.15, 0.065)
+    slalom_zone = _circular_gaussian(route_phase, 0.875, 0.055)
+
+    washboard_amplitude = float(config.get("washboard_amplitude", 0.035))
+    washboard_wavelength = float(config.get("washboard_wavelength", 0.85))
+    if washboard_amplitude < 0.0 or washboard_wavelength <= 0.0:
+        raise ValueError(
+            "rock_garden washboard amplitude must be nonnegative and wavelength positive"
+        )
+    heightfield += (
+        washboard_amplitude
+        * np.sin(2.0 * np.pi * along_s / washboard_wavelength)
+        * washboard_zone
+        * road_influence
+    )
+
+    camber_degrees = float(config.get("camber_degrees", 9.0))
+    heightfield -= np.tan(np.deg2rad(camber_degrees)) * signed * camber_zone * road_influence
+    rut_depth = float(config.get("rut_depth", 0.045))
+    if rut_depth < 0.0:
+        raise ValueError("rock_garden rut_depth must be nonnegative")
+    rut_lateral_offset = float(config.get("rut_lateral_offset", 0.34))
+    rut_lateral_sigma = float(config.get("rut_lateral_sigma", 0.13))
+    if rut_lateral_sigma <= 0.0:
+        raise ValueError("rock_garden rut_lateral_sigma must be positive")
+    rut_profile = np.exp(
+        -0.5 * ((signed - rut_lateral_offset) / rut_lateral_sigma) ** 2
+    ) + np.exp(-0.5 * ((signed + rut_lateral_offset) / rut_lateral_sigma) ** 2)
+    heightfield -= rut_depth * np.clip(rut_profile, 0.0, 1.0) * rut_zone * road_influence
+
+    rock_relief = np.zeros(shape, dtype=np.float64)
+
+    def add_rock(
+        rock_phase: float,
+        lateral_offset: float,
+        height: float,
+        longitudinal_radius: float,
+        lateral_radius: float,
+    ) -> None:
+        nonlocal rock_relief
+        index = int(np.rint((rock_phase % 1.0) * samples)) % samples
+        center = xy[index] + lateral_offset * route_laterals[index]
+        delta_x = x - center[0]
+        delta_y = y - center[1]
+        along = delta_x * route_tangents[index, 0] + delta_y * route_tangents[index, 1]
+        lateral = delta_x * route_laterals[index, 0] + delta_y * route_laterals[index, 1]
+        contribution = height * np.exp(
+            -0.5 * ((along / longitudinal_radius) ** 2 + (lateral / lateral_radius) ** 2)
+        )
+        rock_relief = np.maximum(rock_relief, contribution)
+
+    seed = int(config.get("seed", 7402))
+    rng = np.random.default_rng(seed)
+    rock_count = int(config.get("rock_count", 22))
+    if is_v2:
+        if rock_count < 0:
+            raise ValueError("rock_garden rock_count must be nonnegative")
+        # Stratified phases keep the broad mounds from merging into an
+        # impassable wall. Each is opposite the connected avoidance line.
+        for index in range(rock_count):
+            rock_phase = 0.084 + (index + 0.5) * (0.132 / max(rock_count, 1))
+            rock_phase += float(rng.uniform(-0.0015, 0.0015))
+            rock_public_phase = public_phase_for_route_phase(rock_phase)
+            safe_lateral = float(_rock_garden_v2_safe_lateral(np.asarray(rock_public_phase)))
+            obstacle_side = -np.sign(safe_lateral)
+            if obstacle_side == 0.0:
+                obstacle_side = 1.0 if index % 2 == 0 else -1.0
+            lateral_offset = float(obstacle_side * rng.uniform(0.66, 0.82))
+            add_rock(
+                rock_phase,
+                lateral_offset,
+                float(rng.uniform(0.1625, 0.2860)),
+                float(rng.uniform(0.55, 0.80)),
+                float(rng.uniform(0.38, 0.48)),
+            )
+    else:
+        accepted: list[tuple[float, float]] = []
+        attempts = 0
+        while len(accepted) < rock_count and attempts < rock_count * 80:
+            attempts += 1
+            rock_phase = float(rng.uniform(0.08, 0.22))
+            lateral_offset = float(rng.uniform(-0.95, 0.95))
+            lateral_radius = float(rng.uniform(0.21, 0.30))
+            safe_lateral = float(_rock_garden_safe_lateral(np.asarray(rock_phase)))
+            if abs(lateral_offset) < lateral_radius + 0.34:
+                continue
+            if abs(lateral_offset - safe_lateral) < lateral_radius + 0.34:
+                continue
+            if any(
+                np.hypot(
+                    min(abs(rock_phase - old_phase), 1.0 - abs(rock_phase - old_phase))
+                    * total_length,
+                    lateral_offset - old_lateral,
+                )
+                < 0.48
+                for old_phase, old_lateral in accepted
+            ):
+                continue
+            accepted.append((rock_phase, lateral_offset))
+            add_rock(
+                rock_phase,
+                lateral_offset,
+                float(rng.uniform(0.050, 0.088)),
+                float(rng.uniform(0.22, 0.31)),
+                lateral_radius,
+            )
+        if len(accepted) != rock_count:
+            raise ValueError("rock_garden could not place all rocks around its safe corridor")
+
+    slalom_count = int(config.get("slalom_count", 6))
+    if slalom_count < 0:
+        raise ValueError("rock_garden slalom_count must be nonnegative")
+    slalom_height_minimum = float(config.get("slalom_height_minimum", 0.082))
+    slalom_height_step = float(config.get("slalom_height_step", 0.002))
+    slalom_longitudinal_radius = float(config.get("slalom_longitudinal_radius", 0.30))
+    slalom_lateral_radius = float(config.get("slalom_lateral_radius", 0.28))
+    slalom_lateral_offset = float(config.get("slalom_lateral_offset", 0.38))
+    for index, rock_phase in enumerate(np.linspace(0.835, 0.915, slalom_count)):
+        if is_v2:
+            safe_lateral = float(
+                _rock_garden_v2_safe_lateral(
+                    np.asarray(public_phase_for_route_phase(float(rock_phase)))
+                )
+            )
+            obstacle_side = -np.sign(safe_lateral)
+            if obstacle_side == 0.0:
+                obstacle_side = -1.0 if index < slalom_count / 2 else 1.0
+            authored_lateral_offset = float(obstacle_side * slalom_lateral_offset)
+        else:
+            authored_lateral_offset = (
+                slalom_lateral_offset if index % 2 == 0 else -slalom_lateral_offset
+            )
+        add_rock(
+            float(rock_phase),
+            authored_lateral_offset,
+            slalom_height_minimum + slalom_height_step * index,
+            slalom_longitudinal_radius,
+            slalom_lateral_radius,
+        )
+    if is_v2:
+        # Gaussian boulders are deliberately broad, but their infinite tails
+        # must not lift tires on the authored avoidance line. Carve a compact,
+        # C2-continuous vehicle-width tube only out of ``rock_relief``; the
+        # pervasive base relief, washboard, camber, and ruts remain physical.
+        safe_lateral = _rock_garden_v2_safe_lateral(route_public_phase)
+        safe_distance = np.abs(signed - safe_lateral)
+        safe_inner = float(config.get("rock_safe_corridor_inner", 0.46))
+        safe_outer = float(config.get("rock_safe_corridor_outer", 0.68))
+        if not 0.0 < safe_inner < safe_outer < half_width:
+            raise ValueError(
+                "rock_garden v2 rock-safe corridor requires "
+                "0 < inner < outer < reference half-width"
+            )
+        transition = np.clip(
+            (safe_distance - safe_inner) / (safe_outer - safe_inner),
+            0.0,
+            1.0,
+        )
+        compact_mask = transition**3 * (transition * (transition * 6.0 - 15.0) + 10.0)
+        rock_relief *= compact_mask
+    heightfield += rock_relief
+    heightfield = np.asarray(heightfield, dtype=np.float32)
+
+    packed_dirt_id = int(config.get("packed_dirt_surface_id", 0))
+    bedrock_id = int(config.get("bedrock_surface_id", 1))
+    loose_rock_id = int(config.get("loose_rock_surface_id", 2))
+    shoulder_id = int(config.get("shoulder_surface_id", 3))
+    outside_id = int(config.get("outside_surface_id", 4))
+    labels = np.full(shape, outside_id, dtype=np.uint8)
+    shoulder = distance <= half_width + shoulder_width
+    road = distance <= half_width
+    labels[shoulder] = shoulder_id
+    labels[road] = packed_dirt_id
+    loose = road & ((rock_zone > 0.20) | (climb_zone > 0.30) | (slalom_zone > 0.20))
+    labels[loose] = loose_rock_id
+    labels[road & (rock_relief > 0.020)] = bedrock_id
+    albedo = _albedo_from_labels(heightfield, labels, colors)
+
+    reference_phase = np.linspace(0.0, 1.0, samples, endpoint=False)
+    speed_scale = _curvature_speed_scale(xy)
+    for center, width, minimum in (
+        (0.15, 0.065, 0.42),
+        (0.275, 0.045, 0.55),
+        (0.42, 0.060, 0.65),
+        (0.55, 0.055, 0.50),
+        (0.72, 0.055, 0.55),
+        (0.875, 0.060, 0.42),
+    ):
+        profile = 1.0 - (1.0 - minimum) * _circular_gaussian(reference_phase, center, width)
+        speed_scale = np.minimum(speed_scale, profile)
+    # Preserve all relative slow zones while making the authored maximum an
+    # intentionally ambitious straight-line target.  A fixed 2 m/s floor
+    # avoids teaching a lap-time policy that crawling is the desired behavior.
+    authored_speed = float(reference_config.get("target_speed", 4.5))
+    minimum_speed = float(reference_config.get("minimum_target_speed", 2.0))
+    if authored_speed <= 0.0 or not 0.0 < minimum_speed <= authored_speed:
+        raise ValueError(
+            "rock_garden reference speeds require 0 < minimum_target_speed <= target_speed"
+        )
+    profile_minimum = float(np.min(speed_scale))
+    profile_span = float(np.max(speed_scale)) - profile_minimum
+    if profile_span <= 1e-9:
+        raise ValueError("rock_garden speed profile must vary around the loop")
+    minimum_scale = minimum_speed / authored_speed
+    speed_profile_exponent = float(config.get("speed_profile_exponent", 0.8))
+    if speed_profile_exponent <= 0.0:
+        raise ValueError("rock_garden speed_profile_exponent must be positive")
+    normalized_speed_scale = (speed_scale - profile_minimum) / profile_span
+    speed_scale = minimum_scale + (1.0 - minimum_scale) * (
+        normalized_speed_scale**speed_profile_exponent
+    )
+    # Resample after adding elevation so the public reference is uniformly
+    # spaced in physical 3-D arc length, not only in its XY projection.
+    dense_z = _sample_height(nominal_reference_heightfield, bounds, dense_xy)
+    points = _closed_arc_length_resample(
+        np.column_stack((dense_xy, dense_z)),
+        samples,
+    ).astype(np.float32)
+    for _ in range(2):
+        points = _closed_arc_length_resample(points, samples).astype(np.float32)
+    width_value = reference_config.get("half_width", 1.2)
+    if isinstance(width_value, (int, float)):
+        widths = np.full((samples, 2), float(width_value), dtype=np.float32)
+    else:
+        width_array = np.asarray(width_value, dtype=np.float32)
+        if width_array.shape != (2,):
+            raise ValueError("reference.half_width must be a scalar or [left, right]")
+        widths = np.broadcast_to(width_array, (samples, 2)).copy()
+    speeds = np.asarray(authored_speed * speed_scale, dtype=np.float32)
+    return GeneratedData(heightfield, albedo, labels, points, widths, speeds)
+
+
 def generate(
     generator_config: Mapping[str, Any],
     reference_config: Mapping[str, Any],
@@ -495,4 +1112,6 @@ def generate(
         )
     if kind == "offroad_loop":
         return _offroad_loop(generator_config, reference_config, bounds, shape, colors)
+    if kind == "rock_garden":
+        return _rock_garden(generator_config, reference_config, bounds, shape, colors)
     raise ValueError(f"unknown procedural track generator {kind!r}")

@@ -48,6 +48,20 @@ export interface ViewerConfig {
   vehicle_asset?: string;
   albedo_asset?: string;
   track_metadata?: string;
+  sensor_camera?: SensorCameraConfig;
+}
+
+export interface SensorCameraConfig {
+  name?: string;
+  /** Chassis-local MuJoCo Z-up coordinates. */
+  position: number[];
+  /** Chassis-local optical direction in MuJoCo Z-up coordinates. */
+  forward: number[];
+  /** Chassis-local image-up direction in MuJoCo Z-up coordinates. */
+  up: number[];
+  fovy: number;
+  near: number;
+  far: number;
 }
 
 export interface ManifestConfig {
@@ -57,15 +71,28 @@ export interface ManifestConfig {
   checkpoints?: Array<number[] | { position: number[] }>;
   surface_names?: string[] | Record<string, string>;
   reward_component_names?: string[];
+  sensor_observation?: {
+    field?: string;
+    policy_frame_stack?: number;
+    stored_representation?: string;
+    source_depth_min?: number;
+    source_depth_max?: number;
+  };
   observation?: {
+    camera?: string;
+    mode?: string;
     width?: number;
     height?: number;
+    depth_min?: number;
     depth_max?: number;
   };
   environment?: {
     observation?: {
+      camera?: string;
+      mode?: string;
       width?: number;
       height?: number;
+      depth_min?: number;
       depth_max?: number;
     };
     [key: string]: unknown;
@@ -124,6 +151,19 @@ export interface ReplayChunk {
   start: number;
   count: number;
   fields: FrameFields;
+}
+
+/** Exact normalized policy-depth frames returned by the binary replay endpoint. */
+export interface ReplayDepthChunk {
+  run_id: string;
+  index: number;
+  count: number | null;
+  width: number | null;
+  height: number | null;
+  depth_min: number | null;
+  depth_max: number | null;
+  /** Exact policy-normalized depth, decoded from little-endian float32. */
+  values: Float32Array;
 }
 
 export interface PlayerFrameDetail {

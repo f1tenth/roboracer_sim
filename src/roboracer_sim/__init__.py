@@ -9,8 +9,11 @@ from .config import (
     ResetConfig,
     ResetMode,
     RewardConfig,
+    RoadHeadingMode,
     TrackConfig,
     VehicleConfig,
+    WarpExecutionConfig,
+    WarpGraphMode,
 )
 from .env_types import (
     AutoResetInfo,
@@ -34,6 +37,7 @@ __all__ = [
     "ReplayConfig",
     "ResetConfig",
     "ResetMode",
+    "RoadHeadingMode",
     "RewardConfig",
     "RewardTerms",
     "StepInfo",
@@ -43,6 +47,8 @@ __all__ = [
     "TruncationCode",
     "VehicleConfig",
     "VisionObservation",
+    "WarpExecutionConfig",
+    "WarpGraphMode",
     "list_tracks",
     "load_track",
     "make",
