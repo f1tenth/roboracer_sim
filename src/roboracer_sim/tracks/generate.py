@@ -119,6 +119,8 @@ def _render_manifest(track: TrackSpec, hashes: dict[str, str]) -> str:
             'kind = "assets"',
             "browser_full_resolution = "
             + _toml_value(bool(track.metadata.get("browser_full_resolution", False))),
+            "browser_grid_stride = "
+            + _toml_value(int(track.metadata.get("browser_grid_stride", 0))),
         )
     )
     lines.extend(

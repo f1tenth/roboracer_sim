@@ -227,3 +227,6 @@ rollouts/
 # Local experiment logging and run databases (from any working directory)
 wandb/
 *.wandb
+
+# Locally imported real-world track bundles (regenerable; source data may carry its own license)
+external_tracks/

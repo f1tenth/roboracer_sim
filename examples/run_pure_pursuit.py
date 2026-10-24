@@ -242,6 +242,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--track", default="rock_garden_v2")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--duration-seconds", type=float, default=120.0)
     parser.add_argument(
         "--replay-root",
         type=Path,
@@ -288,7 +289,7 @@ def main(argv: list[str] | None = None) -> None:
             observation=ObservationConfig(mode="state"),
             action=ActionConfig(mode="physical"),
             reward=RewardConfig.traversability_focused(),
-            episode=EpisodeConfig(duration_seconds=120.0),
+            episode=EpisodeConfig(duration_seconds=args.duration_seconds),
         )
     )
     route, route_phase, route_offset = planned_reference(environment.track_spec)

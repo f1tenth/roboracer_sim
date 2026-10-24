@@ -981,11 +981,7 @@ class TrackSpec:
         simulation always consumes the full-resolution heightfield.
         """
 
-        full_resolution = bool(self.metadata.get("browser_full_resolution", False))
-        if max_rows is None:
-            max_rows = self.shape[0] if full_resolution else 129
-        if max_columns is None:
-            max_columns = self.shape[1] if full_resolution else 129
+        max_rows, max_columns = self._browser_grid_limits(max_rows, max_columns)
         return self._vertex_colored_terrain_glb_bytes(
             colors_rgb=self.albedo_rgb,
             max_rows=max_rows,
@@ -993,6 +989,22 @@ class TrackSpec:
             visual_kind="terrain",
             material_name="track_surface",
             opacity=1.0,
+        )
+
+    def _browser_grid_limits(
+        self, max_rows: int | None, max_columns: int | None
+    ) -> tuple[int, int]:
+        """Default browser display grid: full, every Nth sample, or at most 129."""
+
+        if bool(self.metadata.get("browser_full_resolution", False)):
+            defaults = self.shape
+        elif (stride := int(self.metadata.get("browser_grid_stride", 0))) > 0:
+            defaults = tuple(-(-(count - 1) // stride) + 1 for count in self.shape)
+        else:
+            defaults = (129, 129)
+        return (
+            defaults[0] if max_rows is None else max_rows,
+            defaults[1] if max_columns is None else max_columns,
         )
 
     def surface_glb_bytes(
@@ -1009,11 +1021,7 @@ class TrackSpec:
         only a small render-space offset to prevent z-fighting.
         """
 
-        full_resolution = bool(self.metadata.get("browser_full_resolution", False))
-        if max_rows is None:
-            max_rows = self.shape[0] if full_resolution else 129
-        if max_columns is None:
-            max_columns = self.shape[1] if full_resolution else 129
+        max_rows, max_columns = self._browser_grid_limits(max_rows, max_columns)
         palette = np.asarray([surface.color_rgb for surface in self.surfaces], dtype=np.uint8)
         colors = palette[self.surface_labels]
         return self._vertex_colored_terrain_glb_bytes(

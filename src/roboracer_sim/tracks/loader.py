@@ -631,6 +631,7 @@ def _load_from_manifest(manifest: Path, *, trusted_builtin: bool) -> TrackSpec:
             "browser_full_resolution": bool(
                 generator_config.get("browser_full_resolution", False)
             ),
+            "browser_grid_stride": int(generator_config.get("browser_grid_stride", 0)),
         },
     )
     for name, value in browser_assets.items():

@@ -137,3 +137,87 @@ bypass removes only their infinite Gaussian tails while retaining washboard,
 ruts, camber, and rolling surface relief. Loose-rock traction and rolling
 resistance are `0.62` and `0.06`, respectively, so the harder geometry does not
 reduce the climb to the V1 low-traction wheel-spin equilibrium.
+
+## Importing a real-world circuit
+
+`roboracer_sim.tracks.centerline_import` converts a closed centerline with
+per-point widths into an asset-backed bundle. The input uses the
+[TUMFTM racetrack-database](https://github.com/TUMFTM/racetrack-database) CSV
+layout, `x_m,y_m,w_tr_right_m,w_tr_left_m`, in metres, ordered in the racing
+direction with the first row on the start line.
+
+```bash
+uv run python -m roboracer_sim.tracks.centerline_import --tumftm Spielberg \
+    --id red_bull_ring --display-name "Red Bull Ring (1:10)" \
+    --width-scale 1.5 --elevation srtm --land-cover --anchor 47.2197,14.7647 \
+    external_tracks/red_bull_ring
+```
+
+The importer scales positions by `--scale` (default 1:10, matching the vehicle)
+and widths by `scale * --width-scale`. It smooths and arc-length-resamples the
+line at 0.15 m and rasterizes asphalt, kerb, gravel run-off, and grass on a
+0.15 m grid. It also derives target speeds from curvature with lateral and
+longitudinal acceleration limits, places evenly spaced checkpoints, and
+validates the result with `load_track()`. A local CSV path or URL can replace
+`--tumftm`. Omit `--elevation` (or pass `flat`) for a flat circuit.
+
+### Real elevation
+
+TUMFTM centerlines are in an unreferenced local frame. With `--elevation srtm`,
+`roboracer_sim.tracks.georeference` downloads OpenStreetMap `highway=raceway`
+ways within 2 km of `--anchor`, then registers the centerline to them. A coarse
+search maximizes the number of centerline points near any mapped way, which is
+robust to pit lanes, kart tracks, and alternative layouts. Trimmed ICP then
+refines the rigid transform. The importer prints the rotation and residuals,
+and `source.json` in the bundle records them.
+
+SRTM 1-arc-second elevation (about 30 m resolution) is sampled along the
+aligned centerline and smoothed over 30 m to form the road profile. The road is
+level across its width, and its run-off blends over 1.5 m into the
+Gaussian-smoothed hillside. Heights use the horizontal scale (times
+`--vertical-scale`), so real gradients are preserved: the Red Bull Ring's
+roughly 60 m climb becomes about 6 m at 1:10. SRTM is a surface model, so tree
+canopy and earthworks can add a few metres of error before smoothing; it cannot
+resolve banking. Downloads are cached under
+`$XDG_CACHE_HOME/roboracer_sim/geodata`. OSM data is used only for alignment
+(ODbL); SRTM is public domain.
+
+### Real land cover
+
+`--land-cover` replaces the default grass beyond the run-off with real
+surfaces: forest, shrub, farmland, paved area, building, gravel, water, and
+grass. Each has its own traction, rolling resistance, and color, and all are
+off-track. OpenStreetMap area polygons (buildings, car parks, gravel traps,
+woods, meadows, and so on) take priority. Elsewhere, the ESA WorldCover 2021
+10 m map fills in. The importer reads WorldCover tiles directly from its
+public cloud-optimized GeoTIFFs with HTTP range requests, so only a few hundred
+kilobytes are downloaded. The road, kerbs, and run-off always come from the
+centerline. Land cover is flat; trees and buildings are not raised. WorldCover
+is CC BY 4.0 (ESA WorldCover project 2021; contains modified Copernicus
+Sentinel data).
+
+### Terrain appearance
+
+The importer colours terrain to make real gradients readable:
+
+- a north-west hillshade, exaggerated by `hillshade_relief` (4×);
+- an elevation tint on vegetation, darker in valleys and lighter on hilltops;
+- contour lines every `--contour-interval` metres (0.5 m by default; every
+  fifth line is darker; `0` disables them).
+
+These cues change only the albedo, never the heightfield or surface labels.
+The browser mesh normally decimates to at most 129×129 vertices. Imported
+bundles instead set `browser_grid_stride` in `[generator]` (`--display-stride`,
+default 2), so the viewer mesh keeps every second sample and contours and kerbs
+survive. Any bundle may set this key.
+
+TUMFTM data is LGPL-3.0, so bundles derived from it are written to the
+git-ignored `external_tracks/` directory rather than packaged. Load one by path,
+or register the directory:
+
+```bash
+uv run python examples/run_pure_pursuit.py --track external_tracks/red_bull_ring \
+    --duration-seconds 240 --replay-root artifacts/rollouts
+ROBORACER_SIM_TRACK_DIR=external_tracks uv run python -c \
+    "from roboracer_sim import load_track; print(load_track('red_bull_ring'))"
+```
