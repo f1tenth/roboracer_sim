@@ -91,6 +91,12 @@ class CenterlineImportConfig:
     contour_interval: float = 0.5
     hillshade_relief: float = 4.0
     browser_grid_stride: int = 2
+    turn_banking: tuple[float, float] = (0.0, 0.0)
+    straight_banking: float = 0.0
+
+    @property
+    def banked(self) -> bool:
+        return max(*self.turn_banking, self.straight_banking) > 0.0
 
     def __post_init__(self) -> None:
         positive = (
@@ -124,6 +130,9 @@ class CenterlineImportConfig:
                 raise ValueError(f"{name} must be non-negative")
         if self.minimum_speed > self.maximum_speed:
             raise ValueError("minimum_speed cannot exceed maximum_speed")
+        for angle in (*self.turn_banking, self.straight_banking):
+            if not 0.0 <= angle < 45.0:
+                raise ValueError("banking angles must lie in [0, 45) degrees")
         if self.browser_grid_stride < 1:
             raise ValueError("browser_grid_stride must be at least one")
         if self.checkpoints < 1:
@@ -346,6 +355,59 @@ def _smoothstep(value: np.ndarray) -> np.ndarray:
     return value * value * (3.0 - 2.0 * value)
 
 
+def _banking_profile(
+    points_xy: np.ndarray, config: CenterlineImportConfig
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Per-sample inner/outer edge bank angles (radians) and the inside side.
+
+    Corners blend from ``straight_banking`` to ``turn_banking`` with curvature,
+    measured over about 20 real metres. The inside is +1 when it is the
+    track-left side; it follows the loop's overall turning direction so ovals
+    keep their straights tilted toward the infield.
+    """
+
+    forward = np.roll(points_xy, -1, axis=0) - points_xy
+    spacing = np.linalg.norm(forward, axis=1)
+    incoming = np.roll(forward, 1, axis=0)
+    cross = incoming[:, 0] * forward[:, 1] - incoming[:, 1] * forward[:, 0]
+    turn = np.arctan2(cross, np.sum(incoming * forward, axis=1))
+    window = 20.0 * config.scale / float(np.mean(spacing))
+    curvature = _periodic_smooth(turn / np.maximum(spacing, 1e-9), window / 3.0)
+    lap_window = points_xy.shape[0] / 6.0
+    overall = _periodic_smooth(curvature, lap_window / 3.0)
+    inside = np.where(np.abs(overall) > 1e-9, np.sign(overall), np.sign(curvature))
+    inside[inside == 0] = 1.0
+    peak = float(np.abs(curvature).max())
+    weight = _smoothstep(np.abs(curvature) / max(0.5 * peak, 1e-9))
+    straight = np.radians(config.straight_banking)
+    inner = straight + weight * (np.radians(config.turn_banking[0]) - straight)
+    outer = straight + weight * (np.radians(config.turn_banking[1]) - straight)
+    return inner, outer, inside
+
+
+def _bank_rise(
+    outward: np.ndarray,
+    inner_width: np.ndarray,
+    outer_width: np.ndarray,
+    inner_angle: np.ndarray,
+    outer_angle: np.ndarray,
+) -> np.ndarray:
+    """Height above the centerline across a progressively banked section.
+
+    The bank angle varies linearly from the inner to the outer edge; beyond
+    the edges the surface stays level at the edge height.
+    """
+
+    clipped = np.clip(outward, -inner_width, outer_width)
+    span = np.maximum(inner_width + outer_width, 1e-9)
+
+    def angle(offset: np.ndarray) -> np.ndarray:
+        return inner_angle + (outer_angle - inner_angle) * (offset + inner_width) / span
+
+    # Trapezoidal integral of the slope; exact for a linear tangent profile.
+    return clipped * 0.5 * (np.tan(angle(np.zeros_like(clipped))) + np.tan(angle(clipped)))
+
+
 def build_circuit(
     table: np.ndarray,
     config: CenterlineImportConfig,
@@ -397,7 +459,7 @@ def build_circuit(
     x_axis = lower[0] + config.cell_size * np.arange(columns)
     y_axis = lower[1] + config.cell_size * np.arange(rows)
 
-    blend = config.road_blend if terrain is not None else 0.0
+    blend = config.road_blend if terrain is not None or config.banked else 0.0
     distance, index, fraction, signed = _banded_nearest(
         x_axis, y_axis, points_xy, outer + blend + 0.5
     )
@@ -428,7 +490,7 @@ def build_circuit(
         labels[outside] = cover[outside]
 
     road_z = np.zeros(samples)
-    heightfield = np.zeros((rows, columns), dtype=np.float32)
+    hill_z = np.zeros((rows, columns))
     if terrain is not None:
         from scipy import ndimage
 
@@ -446,7 +508,22 @@ def build_circuit(
             mode="nearest",
         )
         hill_z = (hill_real - baseline) * vertical
+    heightfield = hill_z.astype(np.float32)
+    if terrain is not None or config.banked:
         road_cell = road_z[index] * (1 - fraction) + road_z[following] * fraction
+        if config.banked:
+            inner_angle, outer_angle, inside = _banking_profile(points_xy, config)
+            side = inside[index]
+            outward = -side * signed
+            inner_width = np.where(side > 0, left, right)
+            outer_width = np.where(side > 0, right, left)
+            road_cell = road_cell + _bank_rise(
+                outward,
+                inner_width,
+                outer_width,
+                inner_angle[index] * (1 - fraction) + inner_angle[following] * fraction,
+                outer_angle[index] * (1 - fraction) + outer_angle[following] * fraction,
+            )
         platform = config.kerb_width + config.runoff_width
         weight = 1.0 - _smoothstep((beyond_edge - platform) / max(blend, 1e-9))
         weight[~np.isfinite(beyond_edge)] = 0.0
@@ -466,6 +543,14 @@ def build_circuit(
         reference_widths=reference_widths,
         target_speeds=_speed_profile(points_xy, config),
     )
+
+
+def _tags(circuit: ImportedCircuit, config: CenterlineImportConfig) -> list[str]:
+    tags = ["imported", "real_world"]
+    tags.append("elevation" if float(np.ptp(circuit.reference_points[:, 2])) > 0 else "flat")
+    if config.banked:
+        tags.append("banked")
+    return tags
 
 
 def _render_manifest(
@@ -489,7 +574,7 @@ def _render_manifest(
         f"display_name = {value(config.display_name)}",
         f"description = {value(config.description)}",
         f"license = {value(config.license)}",
-        f"tags = {value(['imported', 'real_world', 'elevation' if z_max > z_min else 'flat'])}",
+        f"tags = {value(_tags(circuit, config))}",
         "",
         "[coordinate]",
         'handedness = "right"',
@@ -617,6 +702,33 @@ def write_bundle(
     return destination
 
 
+def loop_table(loop_xy: np.ndarray, track_width: float, *, spacing: float = 5.0) -> np.ndarray:
+    """A centerline table for a closed polyline with constant width.
+
+    The loop is densified to ``spacing`` metres and rotated so the first row
+    lies mid-way along its straightest section, a sensible start/finish line.
+    """
+
+    if track_width <= 0:
+        raise ValueError("track_width must be positive")
+    closed = np.vstack((loop_xy, loop_xy[:1]))
+    dense = []
+    for start, end in zip(closed[:-1], closed[1:], strict=True):
+        count = max(1, int(np.ceil(np.linalg.norm(end - start) / spacing)))
+        dense.append(
+            start + np.linspace(0.0, 1.0, count, endpoint=False)[:, None] * (end - start)
+        )
+    xy = np.vstack(dense)
+    forward = np.roll(xy, -1, axis=0) - xy
+    incoming = np.roll(forward, 1, axis=0)
+    cross = incoming[:, 0] * forward[:, 1] - incoming[:, 1] * forward[:, 0]
+    turn = np.abs(np.arctan2(cross, np.sum(incoming * forward, axis=1)))
+    straightest = int(np.argmin(_periodic_smooth(turn, xy.shape[0] / 30.0)))
+    xy = np.roll(xy, -straightest, axis=0)
+    half = np.full((xy.shape[0], 1), track_width / 2.0)
+    return np.hstack((xy, half, half))
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -624,6 +736,24 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("source", nargs="?", help="centerline CSV path or URL")
     parser.add_argument("output", type=Path, help="new output bundle directory")
     parser.add_argument("--tumftm", metavar="NAME", help="TUMFTM racetrack-database track name")
+    parser.add_argument(
+        "--osm-centerline",
+        action="store_true",
+        help="use the longest closed OpenStreetMap raceway near --anchor as the centerline",
+    )
+    parser.add_argument(
+        "--osm-name", help="only consider OpenStreetMap raceways with this name"
+    )
+    parser.add_argument(
+        "--track-width", type=float, help="real track width in metres for --osm-centerline"
+    )
+    parser.add_argument(
+        "--turn-banking",
+        metavar="INNER,OUTER",
+        default="0,0",
+        help="corner bank angles in degrees at the inner and outer track edge",
+    )
+    parser.add_argument("--straight-banking", type=float, default=0.0, help="degrees")
     parser.add_argument(
         "--id", dest="track_id", help="track ID (default: output directory name)"
     )
@@ -653,21 +783,39 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--display-stride", type=int, default=2, help="browser mesh uses every Nth grid sample"
     )
     args = parser.parse_args(argv)
-    if (args.source is None) == (args.tumftm is None):
-        parser.error("provide exactly one of a source CSV or --tumftm NAME")
-    if (args.elevation == "srtm" or args.land_cover) and args.anchor is None:
-        parser.error("--elevation srtm and --land-cover require --anchor LAT,LON")
+    if sum((args.source is not None, args.tumftm is not None, args.osm_centerline)) != 1:
+        parser.error("provide exactly one of a source CSV, --tumftm NAME, or --osm-centerline")
+    needs_anchor = args.elevation == "srtm" or args.land_cover or args.osm_centerline
+    if needs_anchor and args.anchor is None:
+        parser.error("--elevation srtm, --land-cover, and --osm-centerline require --anchor")
+    if args.osm_centerline and args.track_width is None:
+        parser.error("--osm-centerline requires --track-width METRES")
+    turn_banking = tuple(float(part) for part in args.turn_banking.split(","))
+    if len(turn_banking) != 2:
+        parser.error("--turn-banking takes INNER,OUTER degrees")
 
-    source = TUMFTM_URL.format(name=args.tumftm) if args.tumftm else args.source
-    table = read_centerline_csv(source)
+    if args.osm_centerline:
+        from .georeference import LocalProjection, fetch_osm_centerline
+
+        latitude, longitude = (float(part) for part in args.anchor.split(","))
+        loop = fetch_osm_centerline(LocalProjection(latitude, longitude), name=args.osm_name)
+        table = loop_table(loop, args.track_width)
+        source = "OpenStreetMap highway=raceway" + (
+            f" '{args.osm_name}'" if args.osm_name else ""
+        )
+    else:
+        source = TUMFTM_URL.format(name=args.tumftm) if args.tumftm else args.source
+        table = read_centerline_csv(source)
     terrain = land_cover = alignment = None
     provenance: dict[str, object] = {"centerline": str(source)}
     if args.anchor is not None:
         from .georeference import georeference_centerline
 
         latitude, longitude = (float(part) for part in args.anchor.split(","))
-        georeferenced, real_cover = georeference_centerline(table[:, :2], latitude, longitude)
-        alignment = georeferenced.alignment
+        georeferenced, real_cover = georeference_centerline(
+            table[:, :2], latitude, longitude, already_local=args.osm_centerline
+        )
+        alignment = None if args.osm_centerline else georeferenced.alignment
         provenance["georeference"] = georeferenced.describe()
         if args.elevation == "srtm":
             terrain = georeferenced
@@ -683,6 +831,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     relief = "SRTM elevation" if terrain is not None else "flat"
     if land_cover is not None:
         relief += ", real land cover"
+    if max(*turn_banking, args.straight_banking) > 0:
+        relief += (
+            f", banking {turn_banking[0]:g}-{turn_banking[1]:g} deg in turns"
+            f" and {args.straight_banking:g} deg on straights"
+        )
     track_id = args.track_id or args.output.name
     if args.tumftm:
         description = (
@@ -690,6 +843,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"scaled 1:{1 / args.scale:g} (widths x{args.width_scale:g}); {relief}."
         )
         license_name = "LGPL-3.0 (TUMFTM racetrack-database derived data)"
+    elif args.osm_centerline:
+        description = (
+            f"Centerline from OpenStreetMap, {args.track_width:g} m wide, scaled "
+            f"1:{1 / args.scale:g} (widths x{args.width_scale:g}); {relief}."
+        )
+        license_name = "ODbL (OpenStreetMap derived data)"
     else:
         description = f"Imported from {Path(str(source)).name}; {relief}."
         license_name = ""
@@ -706,6 +865,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         vertical_scale=args.vertical_scale,
         contour_interval=args.contour_interval,
         browser_grid_stride=args.display_stride,
+        turn_banking=turn_banking,  # type: ignore[arg-type]
+        straight_banking=args.straight_banking,
     )
     circuit = build_circuit(table, config, terrain, land_cover)
     destination = write_bundle(circuit, config, args.output, provenance=provenance)

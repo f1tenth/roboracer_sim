@@ -182,6 +182,36 @@ resolve banking. Downloads are cached under
 `$XDG_CACHE_HOME/roboracer_sim/geodata`. OSM data is used only for alignment
 (ODbL); SRTM is public domain.
 
+### OpenStreetMap centerlines and banking
+
+Circuits missing from TUMFTM can use a closed OpenStreetMap
+`highway=raceway` way as the centerline. Banked ovals get a progressive bank
+cross-section:
+
+```bash
+uv run python -m roboracer_sim.tracks.centerline_import --osm-centerline \
+    --osm-name "Bristol Motor Speedway" --anchor 36.5157,-82.2570 \
+    --track-width 12.2 --width-scale 1.5 --turn-banking 24,28 \
+    --straight-banking 7 --land-cover --id bristol_motor_speedway \
+    --display-name "Bristol Motor Speedway (1:10)" external_tracks/bristol_motor_speedway
+```
+
+`--osm-centerline` picks the longest closed raceway near the anchor, or the
+one named by `--osm-name`. It keeps the way's node order, which is the travel
+direction for `oneway=yes` ways. The loop is densified with the constant
+`--track-width`, and the start line goes mid-way along its straightest
+section. No alignment is needed because the line is already georeferenced.
+
+`--turn-banking INNER,OUTER` sets the corner bank angle at the inner and outer
+track edge, interpolated linearly across the width. `--straight-banking` sets
+the straights. The bank angle blends from straight to turn with curvature,
+measured over about 20 real metres. The surface always falls toward the
+inside of the loop's overall turning direction, and stays level beyond the
+track edges before blending into the surroundings. Angles are preserved at
+any scale. Satellite elevation cannot resolve banking, so angles come from
+published track specifications. Stadium ovals should also stay
+`--elevation flat`: SRTM measures the tops of surrounding grandstands.
+
 ### Real land cover
 
 `--land-cover` replaces the default grass beyond the run-off with real

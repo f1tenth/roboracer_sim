@@ -20,6 +20,8 @@ import gzip
 import json
 import os
 import struct
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
@@ -29,7 +31,11 @@ from pathlib import Path
 import numpy as np
 
 EARTH_RADIUS_M = 6_371_008.8
-OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+OVERPASS_URLS = (
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+)
 SRTM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/skadi/{lat_tag}/{name}.hgt.gz"
 WORLDCOVER_URL = (
     "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/"
@@ -82,21 +88,42 @@ def default_cache_dir() -> Path:
 
 
 def _download(
-    url: str,
+    url: str | tuple[str, ...],
     destination: Path,
     *,
     data: bytes | None = None,
     byte_range: tuple[int, int] | None = None,
+    attempts: int = 3,
 ) -> Path:
+    """Fetch into a cache file, retrying transient failures across mirror URLs."""
+
     if destination.is_file():
         return destination
     destination.parent.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": _USER_AGENT}
     if byte_range is not None:
         headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1] - 1}"
-    request = urllib.request.Request(url, data=data, headers=headers)
-    with urllib.request.urlopen(request, timeout=180) as response:  # noqa: S310
-        payload = response.read()
+    urls = (url,) if isinstance(url, str) else url
+    payload = None
+    failures = []
+    for attempt in range(attempts):
+        for candidate in urls:
+            request = urllib.request.Request(candidate, data=data, headers=headers)
+            try:
+                with urllib.request.urlopen(request, timeout=180) as response:  # noqa: S310
+                    payload = response.read()
+                break
+            except urllib.error.HTTPError as error:
+                if error.code not in {429, 500, 502, 503, 504}:
+                    raise
+                failures.append(f"{candidate}: HTTP {error.code}")
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+                failures.append(f"{candidate}: {error}")
+        if payload is not None:
+            break
+        time.sleep(5.0 * (attempt + 1))
+    if payload is None:
+        raise ConnectionError("download failed:\n  " + "\n  ".join(failures))
     partial = destination.with_suffix(destination.suffix + ".partial")
     partial.write_bytes(payload)
     partial.replace(destination)
@@ -166,7 +193,7 @@ def _overpass_ways(
         f"_{radius_m:.0f}.json"
     )
     path = _download(
-        OVERPASS_URL,
+        OVERPASS_URLS,
         cache_dir / name,
         data=urllib.parse.urlencode({"data": query}).encode(),
     )
@@ -184,6 +211,38 @@ def _overpass_ways(
         longitude = np.array([node["lon"] for node in geometry])
         ways.append((projection.to_local(latitude, longitude), element.get("tags", {})))
     return ways
+
+
+def fetch_osm_centerline(
+    projection: LocalProjection,
+    *,
+    name: str | None = None,
+    radius_m: float = 1500.0,
+    cache_dir: Path | None = None,
+) -> np.ndarray:
+    """The longest closed ``highway=raceway`` way near the anchor, as local metres.
+
+    The way's node order is kept, which is the travel direction for ways tagged
+    ``oneway=yes``. ``name`` restricts the choice to ways with that exact name.
+    The returned loop does not repeat its first point.
+    """
+
+    loops = [
+        line
+        for line, tags in _overpass_ways(
+            projection, '["highway"="raceway"]', "raceway", radius_m, cache_dir
+        )
+        if line.shape[0] >= 4
+        and np.allclose(line[0], line[-1])
+        and (name is None or tags.get("name") == name)
+    ]
+    if not loops:
+        raise ValueError("no closed OpenStreetMap raceway found near the anchor")
+
+    def length(line: np.ndarray) -> float:
+        return float(np.linalg.norm(np.diff(line, axis=0), axis=1).sum())
+
+    return max(loops, key=length)[:-1]
 
 
 def _densify(polylines: list[np.ndarray], spacing: float) -> np.ndarray:
@@ -373,18 +432,36 @@ class GeoreferencedTerrain:
         }
 
 
+IDENTITY_ALIGNMENT = Alignment(
+    rotation=np.eye(2),
+    translation=np.zeros(2),
+    median_residual_m=0.0,
+    p95_residual_m=0.0,
+    inlier_fraction=1.0,
+)
+"""For centerlines already in anchor-local metres, such as an OSM centerline."""
+
+
 def srtm_terrain_for(
     centerline_xy: np.ndarray,
     latitude: float,
     longitude: float,
     *,
     cache_dir: Path | None = None,
+    already_local: bool = False,
 ) -> GeoreferencedTerrain:
-    """Align a centerline near ``(latitude, longitude)`` and return its terrain sampler."""
+    """Align a centerline near ``(latitude, longitude)`` and return its terrain sampler.
+
+    ``already_local`` skips alignment for a centerline that is already in
+    east/north metres about the anchor.
+    """
 
     projection = LocalProjection(latitude, longitude)
-    ways = fetch_osm_raceways(projection, cache_dir=cache_dir)
-    alignment = align_centerline(centerline_xy, ways)
+    if already_local:
+        alignment = IDENTITY_ALIGNMENT
+    else:
+        ways = fetch_osm_raceways(projection, cache_dir=cache_dir)
+        alignment = align_centerline(centerline_xy, ways)
     return GeoreferencedTerrain(projection, alignment, SrtmElevation(cache_dir))
 
 
@@ -616,10 +693,13 @@ def georeference_centerline(
     longitude: float,
     *,
     cache_dir: Path | None = None,
+    already_local: bool = False,
 ) -> tuple[GeoreferencedTerrain, GeoreferencedLandCover]:
     """Align a centerline near ``(latitude, longitude)``; return terrain and land cover."""
 
-    terrain = srtm_terrain_for(centerline_xy, latitude, longitude, cache_dir=cache_dir)
+    terrain = srtm_terrain_for(
+        centerline_xy, latitude, longitude, cache_dir=cache_dir, already_local=already_local
+    )
     land_cover = GeoreferencedLandCover(
         terrain.projection, terrain.alignment, WorldCover(cache_dir), cache_dir
     )

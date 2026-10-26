@@ -207,3 +207,44 @@ def test_worldcover_reader_samples_tiles_from_cached_geotiff(tmp_path: Path) -> 
     latitude = np.array([47.5, 47.5, 45.5, 45.5])
     longitude = np.array([12.5, 14.5, 12.5, 14.5])
     assert reader.sample(latitude, longitude).tolist() == [10, 30, 50, 80]
+
+
+def test_progressive_banking_tilts_turns_toward_the_infield(tmp_path: Path) -> None:
+    from roboracer_sim.tracks.centerline_import import loop_table
+
+    # A counter-clockwise real-scale stadium loop given as bare points.
+    loop = read_centerline_csv(_stadium_csv(tmp_path / "s.csv"))[:, :2]
+    table = loop_table(loop, track_width=12.0)
+    # The start lies mid-straight: on the bottom (y = -50 m) or top straight.
+    assert abs(abs(table[0, 1]) - 50.0) < 1e-6
+    assert abs(table[0, 0]) < 15.0
+
+    config = CenterlineImportConfig(
+        track_id="oval",
+        display_name="Oval",
+        turn_banking=(24.0, 28.0),
+        straight_banking=7.0,
+    )
+    track = load_track(write_bundle(build_circuit(table, config), config, tmp_path / "oval"))
+    assert "banked" in track.metadata["tags"]
+    line = track.reference_line
+    points, lateral = line.points[:, :2], line.lateral_axes[:, :2]
+
+    def slope_degrees(index: int, offset: float) -> float:
+        # Track-left is the infield on a counter-clockwise loop, so the
+        # surface must fall toward +lateral (positive angle = falls left).
+        direction = lateral[index] / np.linalg.norm(lateral[index])
+        a, b = (
+            points[index] + (offset - 0.1) * direction,
+            points[index] + (offset + 0.1) * direction,
+        )
+        heights = track.sample_height(np.stack((a, b)))
+        return float(np.degrees(np.arctan((heights[0] - heights[1]) / 0.2)))
+
+    straight = int(np.argmin(np.abs(points[:, 0]) + 100 * (points[:, 1] > 0)))
+    corner = int(np.argmax(points[:, 0]))
+    assert slope_degrees(straight, 0.0) == pytest.approx(7.0, abs=0.7)
+    inner, outer = slope_degrees(corner, 0.4), slope_degrees(corner, -0.4)
+    assert 23.0 < inner < outer < 29.0
+    # The centerline itself stays at the base elevation.
+    assert float(np.abs(line.points[:, 2]).max()) < 1e-6
