@@ -137,6 +137,9 @@ export interface RunDiscovery {
   created_at: string;
   track: string;
   track_version: string;
+  /** Track content hash; rebuilt tracks keep their ID/version but change this. */
+  track_hash?: string;
+  policy?: string;
   frame_count: number;
   duration_seconds: number;
   return: number;

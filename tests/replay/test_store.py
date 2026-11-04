@@ -351,3 +351,43 @@ def test_asset_paths_cannot_escape_run(tmp_path: Path, path: str) -> None:
     with pytest.raises(ReplaySchemaError):
         writer.add_asset(asset, path)
     writer.abort()
+
+
+def _set_created(run, stamp: str) -> None:
+    manifest = json.loads((run.path / "manifest.json").read_text())
+    manifest["created_at"] = stamp
+    (run.path / "manifest.json").write_text(json.dumps(manifest))
+
+
+def test_discovery_reports_track_build_and_policy(tmp_path: Path) -> None:
+    write_run(tmp_path, "run-a", "oval")
+    entry = RolloutStore(tmp_path).list_runs()[0].discovery_dict()
+    assert entry["track_hash"] == "sha256:track"
+    assert entry["policy"] == "unit-test"
+
+
+def test_prune_keeps_newest_runs_per_track_and_defaults_to_dry_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from roboracer_sim.replay.server import main
+
+    for day, (run_id, track) in enumerate(
+        [("oval-1", "oval"), ("oval-2", "oval"), ("oval-3", "oval"), ("hill-1", "hill")],
+        start=1,
+    ):
+        _set_created(write_run(tmp_path, run_id, track), f"2026-01-0{day}T00:00:00.000000Z")
+    store = RolloutStore(tmp_path)
+
+    doomed = store.prune(keep_per_track=2)
+    assert [run.manifest.run_id for run in doomed] == ["oval-1"]
+    assert len(store.list_runs()) == 4  # dry run deletes nothing
+
+    main(["prune", "--root", str(tmp_path), "--keep", "1"])
+    assert "would delete 2 run(s)" in capsys.readouterr().out
+    assert len(store.list_runs()) == 4
+
+    main(["prune", "--root", str(tmp_path), "--keep", "1", "--yes"])
+    assert [run.manifest.run_id for run in store.list_runs()] == ["hill-1", "oval-3"]
+    assert not [path for path in tmp_path.iterdir() if path.name.startswith(".deleting-")]
+    with pytest.raises(ValueError):
+        store.prune(keep_per_track=-1)

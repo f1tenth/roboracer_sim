@@ -413,7 +413,34 @@ def serve(
     uvicorn.run(create_app(root), host=host, port=port, reload=reload)
 
 
+def prune_main(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(
+        prog="roboracer-viewer prune",
+        description="Keep only the newest completed runs of each track (dry run by default)",
+    )
+    parser.add_argument("--root", help="rollout store root (defaults to environment/data dir)")
+    parser.add_argument("--keep", type=int, default=5, help="runs kept per track (default 5)")
+    parser.add_argument("--yes", action="store_true", help="actually delete the listed runs")
+    arguments = parser.parse_args(argv)
+    store = RolloutStore(arguments.root)
+    doomed = store.prune(keep_per_track=arguments.keep, dry_run=not arguments.yes)
+    verb = "deleted" if arguments.yes else "would delete"
+    for run in doomed:
+        manifest = run.manifest
+        print(f"{verb} {manifest.run_id}  ({manifest.track.id}, {manifest.created_at})")
+    print(
+        f"{verb} {len(doomed)} run(s); kept the newest {arguments.keep} per track"
+        + ("" if arguments.yes else ". Re-run with --yes to delete.")
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
+    import sys
+
+    arguments_in = sys.argv[1:] if argv is None else argv
+    if arguments_in[:1] == ["prune"]:
+        prune_main(arguments_in[1:])
+        return
     parser = argparse.ArgumentParser(description="Serve local RoboRacer rollouts")
     parser.add_argument("--root", help="rollout store root (defaults to environment/data dir)")
     parser.add_argument(
@@ -422,7 +449,7 @@ def main(argv: list[str] | None = None) -> None:
         help=f"bind address (default: {DEFAULT_HOST}, local machine only)",
     )
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    arguments = parser.parse_args(argv)
+    arguments = parser.parse_args(arguments_in)
     serve(arguments.root, host=arguments.host, port=arguments.port)
 
 

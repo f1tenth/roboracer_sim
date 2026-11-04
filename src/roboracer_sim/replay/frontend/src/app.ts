@@ -2,6 +2,8 @@ import "./styles.css";
 
 import { ReplayAPI } from "./api";
 import { DepthViewport } from "./depth";
+import { ElevationProfile } from "./elevation";
+import { latestPerTrack } from "./runs";
 import { ReplayPlayer } from "./player";
 import { ReplayScene } from "./scene";
 import type {
@@ -34,6 +36,10 @@ const elements = {
   toggleCheckpoints: required<HTMLInputElement>("toggle-checkpoints"),
   toggleSurface: required<HTMLInputElement>("toggle-surface"),
   toggleFrustum: required<HTMLInputElement>("toggle-frustum"),
+  togglePhoto: required<HTMLInputElement>("toggle-photo"),
+  elevationChart: required<HTMLCanvasElement>("elevation-chart"),
+  elevationReadout: required<HTMLElement>("elevation-readout"),
+  elevationEmpty: required<HTMLDivElement>("elevation-empty"),
   eventBanner: required<HTMLDivElement>("event-banner"),
   restart: required<HTMLButtonElement>("restart"),
   stepBack: required<HTMLButtonElement>("step-back"),
@@ -98,7 +104,24 @@ const depthViewport = new DepthViewport(
   ],
   elements.depthError,
 );
+const elevation = new ElevationProfile(
+  elements.elevationChart,
+  elements.elevationReadout,
+  elements.elevationEmpty,
+);
+scene.onReferenceLine = (points) => elevation.configure(points);
 let runs: RunDiscovery[] = [];
+
+const PHOTO_KEY = "roboracer.photoTerrain";
+function storedPhotoPreference(): boolean {
+  try {
+    return localStorage.getItem(PHOTO_KEY) !== "off";
+  } catch {
+    return true;
+  }
+}
+elements.togglePhoto.checked = storedPhotoPreference();
+scene.setPhotoTerrain(elements.togglePhoto.checked);
 
 function setStatus(text: string, state: "ready" | "error" | "" = "ready"): void {
   elements.statusText.textContent = text;
@@ -182,6 +205,13 @@ function updateTelemetry({ frame, frameIndex, time }: PlayerFrameDetail): void {
   const lap = scalar(frame.lap_count);
   elements.metricSpeed.textContent = speed(frame)?.toFixed(2) ?? "—";
   elements.metricProgress.textContent = fixed(frame.progress, 3);
+  const position = vector(frame.position);
+  elevation.update(
+    scalar(frame.progress),
+    position && position[0] !== null && position[1] !== null
+      ? [position[0] ?? 0, position[1] ?? 0]
+      : null,
+  );
   elements.metricLap.textContent = lap === null ? "—" : String(Math.trunc(lap));
   elements.metricCurrentLap.textContent = formatClock(scalar(frame.current_lap_time));
   elements.metricLastLap.textContent = formatClock(scalar(frame.last_lap_time));
@@ -226,33 +256,67 @@ function updatePlayerState({ playing, speed: playbackSpeed, loop }: PlayerStateD
   elements.playbackState.textContent = `${playing ? "PLAYING" : "PAUSED"} · ${playbackSpeed}×${loop ? " · LOOP" : ""}`;
 }
 
-function populateTracks(): void {
-  const selected = elements.trackFilter.value;
-  const tracks = [...new Set(runs.map((run) => run.track))].sort();
+function populateTracks(preferredTrack = ""): void {
+  const selected = elements.trackFilter.value || preferredTrack;
+  const counts = new Map<string, number>();
+  for (const run of runs) counts.set(run.track, (counts.get(run.track) ?? 0) + 1);
+  const tracks = [...counts.keys()].sort();
   elements.trackFilter.replaceChildren(
-    option("All maps", ""),
-    ...tracks.map((track) => option(track, track)),
+    option(`All maps (${runs.length})`, ""),
+    ...tracks.map((track) => option(`${track} (${counts.get(track)})`, track)),
   );
-  if (tracks.includes(selected)) elements.trackFilter.value = selected;
+  elements.trackFilter.value = tracks.includes(selected) ? selected : "";
+}
+
+function runLabel(run: RunDiscovery, showTrack: boolean): string {
+  const created = new Date(run.created_at);
+  const timestamp = Number.isNaN(created.valueOf())
+    ? run.created_at
+    // Chromium can inherit glibc locale tags such as `en-US@posix`, which
+    // ECMA-402 rejects. Use an explicit browser-safe locale for discovery.
+    : created.toLocaleString("en-US", {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+  const plural = run.completed_laps === 1 ? "" : "s";
+  const best = run.best_lap_time !== null && Number.isFinite(run.best_lap_time)
+    ? ` · best ${run.best_lap_time.toFixed(1)} s`
+    : "";
+  const policy = run.policy ? ` · ${run.policy.replace(`-${run.track}`, "")}` : "";
+  return `${timestamp}${showTrack ? ` · ${run.track}` : ""}${policy} · ${run.completed_laps} lap${plural}${best}`;
+}
+
+/**
+ * Group the rollout list: by map when showing all maps, otherwise by track
+ * build, since a rebuilt track keeps its ID but changes content (hash).
+ */
+function runGroups(visible: RunDiscovery[], track: string): HTMLOptGroupElement[] {
+  const groups = new Map<string, RunDiscovery[]>();
+  const keyOf = (run: RunDiscovery) => (track ? run.track_hash ?? run.track_version : run.track);
+  for (const run of visible) {
+    const key = keyOf(run);
+    groups.set(key, [...(groups.get(key) ?? []), run]);
+  }
+  return [...groups.entries()].map(([key, members], index) => {
+    const group = document.createElement("optgroup");
+    if (track) {
+      const short = key.slice(0, 7);
+      group.label = index === 0 ? `Current build · ${short}` : `Earlier build · ${short}`;
+    } else {
+      group.label = `${key} · ${members.length} run${members.length === 1 ? "" : "s"}`;
+    }
+    group.append(...members.map((run) => option(runLabel(run, !track), run.run_id)));
+    return group;
+  });
 }
 
 function populateRuns(preferredRun = ""): string | undefined {
   const track = elements.trackFilter.value;
-  const visible = runs.filter((run) => !track || run.track === track);
-  const options = visible.map((run) => {
-    const created = new Date(run.created_at);
-    const timestamp = Number.isNaN(created.valueOf())
-      ? run.created_at
-      // Chromium can inherit glibc locale tags such as `en-US@posix`, which
-      // ECMA-402 rejects. Use an explicit browser-safe locale for discovery.
-      : created.toLocaleString("en-US");
-    const plural = run.completed_laps === 1 ? "" : "s";
-    return option(
-      `${timestamp} · ${run.track} · ${run.completed_laps} lap${plural}`,
-      run.run_id,
-    );
-  });
-  elements.rolloutSelect.replaceChildren(...options);
+  // Older runs stay on disk (see `roboracer-viewer prune`) but are not listed.
+  const visible = latestPerTrack(runs).filter((run) => !track || run.track === track);
+  elements.rolloutSelect.replaceChildren(...runGroups(visible, track));
   const wanted = visible.some((run) => run.run_id === preferredRun)
     ? preferredRun
     : visible[0]?.run_id;
@@ -283,8 +347,10 @@ async function refreshRuns(): Promise<void> {
   try {
     const response = await api.listRuns();
     runs = response.runs;
-    populateTracks();
     const queryRun = new URLSearchParams(location.search).get("run") ?? "";
+    // Open on the map of the requested run, or else of the newest run,
+    // instead of mixing every map's history into one list.
+    populateTracks(runs.find((run) => run.run_id === queryRun)?.track ?? runs[0]?.track ?? "");
     const selected = populateRuns(queryRun);
     if (!selected) {
       setStatus("No completed runs", "error");
@@ -372,6 +438,14 @@ for (const [input, overlay] of overlayBindings) {
   input.addEventListener("change", () => scene.setOverlay(overlay, input.checked));
 }
 elements.refreshRuns.addEventListener("click", () => void refreshRuns());
+elements.togglePhoto.addEventListener("change", () => {
+  scene.setPhotoTerrain(elements.togglePhoto.checked);
+  try {
+    localStorage.setItem(PHOTO_KEY, elements.togglePhoto.checked ? "on" : "off");
+  } catch {
+    // Storage can be unavailable (private mode); the switch still works.
+  }
+});
 
 document.addEventListener("keydown", (event) => {
   if (["INPUT", "SELECT", "BUTTON"].includes(document.activeElement?.tagName ?? "")) return;
@@ -383,6 +457,7 @@ window.addEventListener("beforeunload", () => {
   player.dispose();
   scene.dispose();
   depthViewport.dispose();
+  elevation.destroy();
 });
 
 void refreshRuns();

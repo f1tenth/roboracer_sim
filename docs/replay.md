@@ -108,3 +108,39 @@ predate these fields remain playable with a rigid vehicle pose.
 
 Live WebSocket following, hosted multi-user access, and remote experiment-store
 history are deliberately outside this release.
+
+## Run history and retention
+
+The viewer reads runs from the rollout root on the machine that runs
+`roboracer-viewer`; browsers only display that server's list. Anyone opening
+the same server URL sees the same runs, and a different machine or `--root`
+has its own history. Completed runs are immutable and are never deleted
+automatically.
+
+The **Map** list shows each map's run count and opens on the newest run's
+map. The **Historical rollout** list shows the newest 5 runs of each map
+(older runs stay on disk) and groups them by track build:
+the content hash, which changes whenever a track is rebuilt even when its ID
+and version stay the same. "All maps" groups by map instead.
+
+To keep the store small, prune old runs explicitly. It is a dry run unless
+`--yes` is given:
+
+```bash
+uv run roboracer-viewer prune --root artifacts/rollouts --keep 5        # list only
+uv run roboracer-viewer prune --root artifacts/rollouts --keep 5 --yes  # delete
+```
+
+## Scene and telemetry extras
+
+- **Trail** (scene toolbar slider) draws the car's driven path behind it, as
+  a share of the whole run; 0 hides it.
+- **Photorealistic terrain** (scene toolbar switch, on by default and remembered per
+  browser) drapes the run's `albedo.png` over the terrain. Imported tracks
+  ship aerial or scan imagery finer than the heightfield grid. Switched off,
+  the terrain shows one colour per grid cell. Vertex colours are decoded from
+  sRGB, so both views show true colours.
+- **Elevation profile** (telemetry panel, below Speed) plots reference-line
+  height against lap distance. It marks the car using recorded `progress`,
+  falling back to the nearest point to `position`. It highlights the next 12 %
+  of the lap (5–40 m). The readout shows the current height and grade.

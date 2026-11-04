@@ -218,7 +218,12 @@ export function disposeObjectResources(root: THREE.Object3D): void {
     const geometry = (object as THREE.Mesh).geometry;
     if (geometry instanceof THREE.BufferGeometry) geometries.add(geometry);
     const value = (object as THREE.Mesh).material;
-    const objectMaterials = Array.isArray(value) ? value : value ? [value] : [];
+    const objectMaterials = Array.isArray(value) ? [...value] : value ? [value] : [];
+    // Terrain keeps both looks for the photo toggle; release whichever is hidden.
+    for (const key of ["vertexColorMaterial", "photoMaterial"]) {
+      const stashed = object.userData[key] as THREE.Material | undefined;
+      if (stashed instanceof THREE.Material) objectMaterials.push(stashed);
+    }
     for (const material of objectMaterials) {
       materials.add(material);
       for (const property of Object.values(material)) {
@@ -253,6 +258,121 @@ export function prepareSurfaceOverlay(root: THREE.Object3D, visible: boolean): v
       material.polygonOffsetUnits = -1;
       material.needsUpdate = true;
     }
+  });
+}
+
+/**
+ * Drape a top-down albedo image over the terrain mesh instead of its
+ * per-vertex colours, so the image can be sharper than the display grid.
+ *
+ * Terrain GLBs keep Z-up track coordinates, so UVs come straight from each
+ * vertex's x/y. The image covers the track bounds with pixel centres on the
+ * outermost grid samples (row zero is the north edge, as written by the track
+ * PNG helpers), hence the half-pixel inset.
+ */
+export function applyAlbedoTexture(
+  root: THREE.Object3D,
+  texture: THREE.Texture,
+  maxAnisotropy = 1,
+): boolean {
+  const meshes: THREE.Mesh[] = [];
+  const bounds = new THREE.Box3();
+  root.traverse((object) => {
+    if (!(object instanceof THREE.Mesh)) return;
+    const position = object.geometry.getAttribute("position");
+    if (!position) return;
+    object.geometry.computeBoundingBox();
+    if (object.geometry.boundingBox) bounds.union(object.geometry.boundingBox);
+    meshes.push(object);
+  });
+  const image = texture.image as { width?: number; height?: number } | undefined;
+  const width = image?.width ?? 0;
+  const height = image?.height ?? 0;
+  const spanX = bounds.max.x - bounds.min.x;
+  const spanY = bounds.max.y - bounds.min.y;
+  if (!meshes.length || width < 2 || height < 2 || spanX <= 0 || spanY <= 0) return false;
+
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = maxAnisotropy;
+  texture.wrapS = THREE.ClampToEdgeWrapping;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.needsUpdate = true;
+  const scaleU = (width - 1) / width;
+  const scaleV = (height - 1) / height;
+  for (const mesh of meshes) {
+    const position = mesh.geometry.getAttribute("position");
+    const uv = new Float32Array(position.count * 2);
+    for (let index = 0; index < position.count; index += 1) {
+      uv[index * 2] = ((position.getX(index) - bounds.min.x) / spanX) * scaleU + 0.5 / width;
+      uv[index * 2 + 1] = ((position.getY(index) - bounds.min.y) / spanY) * scaleV + 0.5 / height;
+    }
+    mesh.geometry.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+    // Track GLBs carry no normals (GLTFLoader falls back to flat shading), so
+    // a replacement lit material needs them computed or it renders black.
+    if (!mesh.geometry.getAttribute("normal")) mesh.geometry.computeVertexNormals();
+    const previous = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+    const roughness = previous instanceof THREE.MeshStandardMaterial ? previous.roughness : 0.9;
+    const side = previous?.side ?? THREE.FrontSide;
+    const photo = new THREE.MeshStandardMaterial({
+      map: texture,
+      roughness,
+      metalness: 0,
+      side,
+      vertexColors: false,
+    });
+    // Keep the per-cell colour material so the viewer can switch back to it.
+    const existing = mesh.userData.photoMaterial as THREE.Material | undefined;
+    existing?.dispose();
+    if (!mesh.userData.vertexColorMaterial && previous) {
+      mesh.userData.vertexColorMaterial = previous;
+    } else if (previous && previous !== mesh.userData.vertexColorMaterial) {
+      previous.dispose();
+    }
+    mesh.userData.photoMaterial = photo;
+    mesh.material = photo;
+  }
+  return true;
+}
+
+/** Show the draped photo texture, or the per-cell vertex colours, on terrain meshes. */
+export function setTerrainPhoto(root: THREE.Object3D, enabled: boolean): boolean {
+  let available = false;
+  root.traverse((object) => {
+    if (!(object instanceof THREE.Mesh)) return;
+    const photo = object.userData.photoMaterial as THREE.Material | undefined;
+    const cells = object.userData.vertexColorMaterial as THREE.Material | undefined;
+    if (!photo || !cells) return;
+    available = true;
+    object.material = enabled ? photo : cells;
+  });
+  return available;
+}
+
+/**
+ * Convert glTF vertex colours that hold sRGB-encoded bytes to linear values.
+ *
+ * Track GLBs store display colours as written into images (sRGB), while
+ * glTF and three.js treat COLOR_0 as linear, which renders them washed out.
+ */
+export function srgbToLinear(value: number): number {
+  return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+}
+
+export function linearizeVertexColors(root: THREE.Object3D): void {
+  root.traverse((object) => {
+    if (!(object instanceof THREE.Mesh) || object.userData.colorsLinearized) return;
+    const color = object.geometry.getAttribute("color");
+    if (!color) return;
+    const linear = new Float32Array(color.count * color.itemSize);
+    for (let index = 0; index < color.count; index += 1) {
+      for (let channel = 0; channel < color.itemSize; channel += 1) {
+        const value = color.getComponent(index, channel);
+        linear[index * color.itemSize + channel] =
+          channel < 3 ? srgbToLinear(value) : value;
+      }
+    }
+    object.geometry.setAttribute("color", new THREE.BufferAttribute(linear, color.itemSize));
+    object.userData.colorsLinearized = true;
   });
 }
 
@@ -434,6 +554,9 @@ export class ReplayScene {
   private assetGeneration = 0;
   private chaseInitialized = false;
   private chaseControlActive = false;
+  private photoTerrain = true;
+  /** Called with the reference line's MuJoCo points whenever guides change. */
+  onReferenceLine: ((points: number[][] | null) => void) | null = null;
   private readonly overlayVisibility: Record<OverlayName, boolean> = {
     reference: true,
     checkpoints: true,
@@ -589,6 +712,7 @@ export class ReplayScene {
       this.checkpointGroup.add(marker);
     }
     this.checkpointGroup.visible = this.overlayVisibility.checkpoints;
+    this.onReferenceLine?.(reference && reference.length ? reference : null);
   }
 
   private async loadAssets(viewer: ViewerConfig): Promise<void> {
@@ -648,8 +772,29 @@ export class ReplayScene {
           object.castShadow = true;
         }
       });
+      linearizeVertexColors(this.trackAsset);
       this.surfaceGroup.add(this.trackAsset);
       this.fallbackSurface.visible = false;
+      if (viewer.albedo_asset) {
+        try {
+          const texture = await new THREE.TextureLoader().loadAsync(
+            assetURL(viewer.albedo_asset),
+          );
+          if (generation !== this.assetGeneration) {
+            texture.dispose();
+            return;
+          }
+          applyAlbedoTexture(
+            this.trackAsset,
+            texture,
+            this.renderer.capabilities.getMaxAnisotropy(),
+          );
+          setTerrainPhoto(this.trackAsset, this.photoTerrain);
+        } catch (error: unknown) {
+          // Vertex colours remain a complete fallback.
+          console.warn("Could not apply terrain albedo texture", error);
+        }
+      }
     }
     if (viewer.surface_asset) {
       const gltf = await load(viewer.surface_asset);
@@ -658,6 +803,7 @@ export class ReplayScene {
         return;
       }
       this.surfaceOverlay = gltf.scene;
+      linearizeVertexColors(this.surfaceOverlay);
       prepareSurfaceOverlay(this.surfaceOverlay, this.overlayVisibility.surface);
       this.surfaceGroup.add(this.surfaceOverlay);
     }
@@ -830,6 +976,12 @@ export class ReplayScene {
 
   setTrailLength(percent: number): void {
     this.trailLengthPercent = Math.max(0, Math.min(100, percent || 0));
+  }
+
+  /** Switch terrain between the photo texture and per-cell colours. */
+  setPhotoTerrain(enabled: boolean): void {
+    this.photoTerrain = enabled;
+    if (this.trackAsset) setTerrainPhoto(this.trackAsset, enabled);
   }
 
   setOverlay(name: OverlayName, visible: boolean): void {

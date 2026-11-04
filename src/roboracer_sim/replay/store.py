@@ -114,6 +114,11 @@ class StoredRun:
             "created_at": self.manifest.created_at,
             "track": self.manifest.track.id,
             "track_version": self.manifest.track.version,
+            # Content hash: rebuilt tracks keep their ID/version but change this.
+            "track_hash": self.manifest.track.hash,
+            "policy": str(
+                self.manifest.policy.get("name") or self.manifest.policy.get("algorithm") or ""
+            ),
             "frame_count": self.manifest.frame_count,
             "duration_seconds": self.summary.duration_seconds,
             "return": self.summary.return_,
@@ -524,6 +529,30 @@ class RolloutStore:
         runs.sort(key=lambda run: (run.manifest.created_at, run.manifest.run_id), reverse=True)
         selected = runs[offset:]
         return selected if limit is None else selected[:limit]
+
+    def prune(self, *, keep_per_track: int, dry_run: bool = True) -> list[StoredRun]:
+        """Delete all but the newest ``keep_per_track`` completed runs of each track.
+
+        Returns the runs selected for deletion; nothing is removed unless
+        ``dry_run`` is false. Each run is first renamed to a hidden sibling so
+        discovery never sees a half-deleted directory.
+        """
+
+        if keep_per_track < 0:
+            raise ValueError("keep_per_track must be non-negative")
+        kept: dict[str, int] = {}
+        doomed = []
+        for run in self.list_runs():
+            track = run.manifest.track.id
+            kept[track] = kept.get(track, 0) + 1
+            if kept[track] > keep_per_track:
+                doomed.append(run)
+        if not dry_run:
+            for run in doomed:
+                hidden = run.path.with_name(f".deleting-{run.path.name}-{secrets.token_hex(4)}")
+                run.path.rename(hidden)
+                shutil.rmtree(hidden)
+        return doomed
 
     def latest(self, *, track_id: str | None = None) -> StoredRun | None:
         runs = self.list_runs(track_id=track_id, limit=1)

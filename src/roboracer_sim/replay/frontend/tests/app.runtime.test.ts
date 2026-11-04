@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   setCameraMode: vi.fn(),
   setTrailLength: vi.fn(),
   setOverlay: vi.fn(),
+  setPhotoTerrain: vi.fn(),
   player: undefined as EventTarget | undefined,
 }));
 
@@ -93,6 +94,8 @@ vi.mock("../src/scene", () => ({
     setCameraMode = mocks.setCameraMode;
     setTrailLength = mocks.setTrailLength;
     setOverlay = mocks.setOverlay;
+    setPhotoTerrain = mocks.setPhotoTerrain;
+    onReferenceLine: ((points: number[][] | null) => void) | null = null;
     dispose = vi.fn();
   },
 }));
@@ -166,8 +169,28 @@ describe("replay application DOM runtime", () => {
     expect(document.querySelector("#event-offroad")?.classList.contains("active")).toBe(true);
     expect(document.querySelectorAll(".chart")).toHaveLength(3);
 
+    // The list opens on the newest run's map rather than every map's history.
+    const filter = document.querySelector<HTMLSelectElement>("#track-filter");
     const select = document.querySelector<HTMLSelectElement>("#rollout-select");
-    if (!select) throw new Error("missing rollout select");
+    if (!filter || !select) throw new Error("missing run picker");
+    expect(filter.value).toBe("flat_debug");
+    expect([...filter.options].map((item) => item.textContent)).toEqual([
+      "All maps (2)",
+      "flat_debug (1)",
+      "offroad_3d (1)",
+    ]);
+    expect([...select.options].map((item) => item.value)).toEqual(["newest"]);
+    expect(select.querySelector("optgroup")?.label).toMatch(/^Current build/);
+
+    filter.value = "offroad_3d";
+    filter.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(mocks.load).toHaveBeenLastCalledWith("historic"));
+    filter.value = "";
+    filter.dispatchEvent(new Event("change"));
+    expect([...select.querySelectorAll("optgroup")].map((group) => group.label)).toEqual([
+      "flat_debug · 1 run",
+      "offroad_3d · 1 run",
+    ]);
     select.value = "historic";
     select.dispatchEvent(new Event("change"));
     await vi.waitFor(() => expect(mocks.load).toHaveBeenLastCalledWith("historic"));
@@ -218,5 +241,16 @@ describe("replay application DOM runtime", () => {
     reference.checked = false;
     reference.dispatchEvent(new Event("change"));
     expect(mocks.setOverlay).toHaveBeenCalledWith("reference", false);
+
+    // Photo terrain is on by default and its choice is remembered.
+    const photo = document.querySelector<HTMLInputElement>("#toggle-photo");
+    if (!photo) throw new Error("missing photo terrain switch");
+    expect(photo.checked).toBe(true);
+    expect(mocks.setPhotoTerrain).toHaveBeenCalledWith(true);
+    photo.checked = false;
+    photo.dispatchEvent(new Event("change"));
+    expect(mocks.setPhotoTerrain).toHaveBeenLastCalledWith(false);
+    expect(localStorage.getItem("roboracer.photoTerrain")).toBe("off");
+    localStorage.removeItem("roboracer.photoTerrain");
   });
 });

@@ -433,3 +433,91 @@ describe("ReplayScene MJCF vehicle articulation", () => {
     expect(() => bindVehicleJoints(wrongType)).toThrow(/expected hinge/);
   });
 });
+
+describe("terrain albedo texture", () => {
+  it("maps Z-up track x/y onto pixel centres and replaces vertex colours", async () => {
+    const { applyAlbedoTexture } = await import("../src/scene");
+    const geometry = new THREE.BufferGeometry();
+    // A 2 x 3 m terrain patch in Z-up track coordinates.
+    const positions = new Float32Array([-1, 0, 0.2, 1, 0, 0.1, -1, 3, 0.0, 1, 3, 0.4]);
+    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(12), 3));
+    geometry.setIndex([0, 1, 2, 2, 1, 3]);
+    const mesh = new THREE.Mesh(
+      geometry,
+      new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 0.7,
+        side: THREE.DoubleSide,
+        flatShading: true,
+      }),
+    );
+    const root = new THREE.Group();
+    root.add(mesh);
+    const texture = new THREE.Texture({ width: 5, height: 11 } as unknown as HTMLImageElement);
+
+    expect(applyAlbedoTexture(root, texture, 8)).toBe(true);
+    const uv = mesh.geometry.getAttribute("uv");
+    expect(uv.getX(0)).toBeCloseTo(0.5 / 5);
+    expect(uv.getY(0)).toBeCloseTo(0.5 / 11);
+    expect(uv.getX(3)).toBeCloseTo(1 - 0.5 / 5);
+    expect(uv.getY(3)).toBeCloseTo(1 - 0.5 / 11);
+    const material = mesh.material as THREE.MeshStandardMaterial;
+    expect(material.map).toBe(texture);
+    expect(material.vertexColors).toBe(false);
+    expect(material.roughness).toBeCloseTo(0.7);
+    expect(material.side).toBe(THREE.DoubleSide);
+    // Normals are generated because track GLBs omit them; unlit-black otherwise.
+    const normal = mesh.geometry.getAttribute("normal");
+    expect(normal).toBeDefined();
+    expect(Math.abs(normal.getZ(0))).toBeGreaterThan(0.9);
+    expect(texture.anisotropy).toBe(8);
+    expect(texture.colorSpace).toBe(THREE.SRGBColorSpace);
+  });
+
+  it("leaves the terrain untouched without a usable image", async () => {
+    const { applyAlbedoTexture } = await import("../src/scene");
+    const root = new THREE.Group();
+    root.add(new THREE.Mesh(new THREE.BufferGeometry(), new THREE.MeshStandardMaterial()));
+    expect(applyAlbedoTexture(root, new THREE.Texture())).toBe(false);
+  });
+});
+
+describe("terrain photo switch and colour decoding", () => {
+  it("swaps between photo and per-cell materials", async () => {
+    const { applyAlbedoTexture, setTerrainPhoto } = await import("../src/scene");
+    const geometry = new THREE.PlaneGeometry(2, 2);
+    const cells = new THREE.MeshStandardMaterial({ vertexColors: true });
+    const mesh = new THREE.Mesh(geometry, cells);
+    const root = new THREE.Group();
+    root.add(mesh);
+    const texture = new THREE.Texture({ width: 4, height: 4 } as unknown as HTMLImageElement);
+    expect(applyAlbedoTexture(root, texture)).toBe(true);
+    const photo = mesh.material;
+    expect(photo).not.toBe(cells);
+    expect(setTerrainPhoto(root, false)).toBe(true);
+    expect(mesh.material).toBe(cells);
+    setTerrainPhoto(root, true);
+    expect(mesh.material).toBe(photo);
+    expect(setTerrainPhoto(new THREE.Group(), true)).toBe(false);
+  });
+
+  it("decodes sRGB vertex colours to linear once", async () => {
+    const { linearizeVertexColors, srgbToLinear } = await import("../src/scene");
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(3), 3));
+    geometry.setAttribute(
+      "color",
+      new THREE.BufferAttribute(new Uint8Array([128, 255, 0]), 3, true),
+    );
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial());
+    linearizeVertexColors(mesh);
+    linearizeVertexColors(mesh);
+    const color = mesh.geometry.getAttribute("color");
+    // 128/255 in sRGB is about 0.216 linear.
+    expect(srgbToLinear(128 / 255)).toBeCloseTo(0.2158, 3);
+    expect(color.getX(0)).toBeCloseTo(srgbToLinear(128 / 255), 5);
+    expect(color.getY(0)).toBeCloseTo(1, 5);
+    expect(color.getZ(0)).toBeCloseTo(0, 5);
+  });
+});
