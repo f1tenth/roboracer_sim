@@ -1,0 +1,192 @@
+schema_version = 1
+id = "spa_francorchamps"
+version = "1.0.0"
+display_name = "Spa-Francorchamps (1:10)"
+description = "Spa centerline and widths from the TUMFTM racetrack-database, scaled 1:10 (widths x1.5); SRTM elevation, real land cover, aerial imagery: Service public de Wallonie (SPW) - Orthophotos - Vues a\u00e9riennes les plus r\u00e9centes (resampled and composited) (CC BY 4.0)."
+license = "LGPL-3.0 (TUMFTM racetrack-database derived data)"
+tags = ["imported", "real_world", "elevation"]
+
+[coordinate]
+handedness = "right"
+up_axis = "+z"
+forward_axis = "+x"
+quaternion_order = "wxyz"
+grid_origin = "lower_left"
+row_axis = "+y"
+column_axis = "+x"
+length_unit = "m"
+
+[bounds]
+x = [-66.84908230003961, 66.95091769996037]
+y = [-105.3282299631651, 105.4217700368349]
+z = [-0.22835808992385864, 15.317853927612305]
+
+[grid]
+shape = [1406, 893]
+
+[generator]
+kind = "assets"
+browser_grid_stride = 2
+
+[assets]
+heightfield = "heightfield.npy"
+albedo = "albedo.npy"
+surface_labels = "surface_labels.npy"
+reference_line = "reference_line.npz"
+
+[start_gate]
+name = "start_finish"
+reference_fraction = 0.0
+half_width = 1.5224
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_1"
+reference_fraction = 0.111111
+half_width = 1.5224
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_2"
+reference_fraction = 0.222222
+half_width = 1.5224
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_3"
+reference_fraction = 0.333333
+half_width = 1.5224
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_4"
+reference_fraction = 0.444444
+half_width = 1.5224
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_5"
+reference_fraction = 0.555556
+half_width = 1.5224
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_6"
+reference_fraction = 0.666667
+half_width = 1.5224
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_7"
+reference_fraction = 0.777778
+half_width = 1.5224
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_8"
+reference_fraction = 0.888889
+half_width = 1.5224
+half_height = 1.0
+
+[[spawns]]
+name = "grid"
+reference_fraction = 0.001428
+clearance = 0.12
+
+[[surfaces]]
+id = 0
+name = "asphalt"
+traction_scale = 1.0
+rolling_resistance = 0.015
+off_track = false
+color_rgb = [72, 76, 82]
+
+[[surfaces]]
+id = 1
+name = "kerb"
+traction_scale = 0.9
+rolling_resistance = 0.03
+off_track = false
+color_rgb = [196, 48, 42]
+
+[[surfaces]]
+id = 2
+name = "gravel_runoff"
+traction_scale = 0.55
+rolling_resistance = 0.08
+off_track = true
+color_rgb = [166, 152, 124]
+
+[[surfaces]]
+id = 3
+name = "grass"
+traction_scale = 0.4
+rolling_resistance = 0.12
+off_track = true
+color_rgb = [78, 122, 58]
+
+[[surfaces]]
+id = 4
+name = "forest"
+traction_scale = 0.35
+rolling_resistance = 0.2
+off_track = true
+color_rgb = [36, 70, 38]
+
+[[surfaces]]
+id = 5
+name = "shrub"
+traction_scale = 0.4
+rolling_resistance = 0.16
+off_track = true
+color_rgb = [102, 110, 56]
+
+[[surfaces]]
+id = 6
+name = "farmland"
+traction_scale = 0.45
+rolling_resistance = 0.14
+off_track = true
+color_rgb = [158, 148, 82]
+
+[[surfaces]]
+id = 7
+name = "paved_area"
+traction_scale = 0.95
+rolling_resistance = 0.02
+off_track = true
+color_rgb = [116, 116, 120]
+
+[[surfaces]]
+id = 8
+name = "building"
+traction_scale = 0.9
+rolling_resistance = 0.02
+off_track = true
+color_rgb = [150, 98, 86]
+
+[[surfaces]]
+id = 9
+name = "gravel"
+traction_scale = 0.5
+rolling_resistance = 0.1
+off_track = true
+color_rgb = [178, 166, 140]
+
+[[surfaces]]
+id = 10
+name = "water"
+traction_scale = 0.3
+rolling_resistance = 0.3
+off_track = true
+color_rgb = [62, 102, 140]
+
+[browser]
+albedo_texture = "albedo.png"
+
+[hashes]
+"albedo" = "2056336d8461c8e0015b0de2fb0b056269372a80fcb2d7745b0b5dfce16c662e"
+"browser.albedo_texture" = "5a1923a49358443d9b02f284246d17036f4207667b9a89f1ee3c0ccd29358f02"
+"heightfield" = "f91bf31ac89d25761c6966370e2ba5c0d698e7463e2230920e780ebb9fd677fd"
+"reference_line" = "1c13e9169b9fe07af285135cc7e0db639447eb2e2c5a975b99ce896812460fdc"
+"surface_labels" = "a81d30402e6a5dfa7c93dd71441a6ae967418d3f2cb255b362ec468fcba1bdd0"

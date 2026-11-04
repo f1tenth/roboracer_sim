@@ -1,0 +1,28 @@
+{
+  "centerline": "OpenStreetMap highway=raceway 'Bristol Motor Speedway'",
+  "georeference": {
+    "alignment_source": "OpenStreetMap highway=raceway (c) OpenStreetMap contributors, ODbL",
+    "anchor_lat_lon": [
+      36.5157,
+      -82.257
+    ],
+    "inlier_fraction": 1.0,
+    "median_residual_m": 0.0,
+    "p95_residual_m": 0.0,
+    "rotation_degrees": 0.0,
+    "translation_m": [
+      0.0,
+      0.0
+    ]
+  },
+  "imagery": {
+    "attribution": "USDA NAIP imagery via USGS The National Map",
+    "ground_resolution_m": 0.3,
+    "license": "Public domain",
+    "provider": "usgs-naip"
+  },
+  "land_cover_sources": [
+    "OpenStreetMap area polygons, (c) OpenStreetMap contributors, ODbL",
+    "ESA WorldCover 10 m 2021 v200, (c) ESA WorldCover project, CC BY 4.0; contains modified Copernicus Sentinel data (2021)"
+  ]
+}

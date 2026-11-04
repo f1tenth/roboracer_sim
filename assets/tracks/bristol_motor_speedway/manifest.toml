@@ -1,0 +1,192 @@
+schema_version = 1
+id = "bristol_motor_speedway"
+version = "1.0.0"
+display_name = "Bristol Motor Speedway (1:10)"
+description = "Centerline from OpenStreetMap, 12.2 m wide, scaled 1:10 (widths x1.5); flat, real land cover, aerial imagery: USDA NAIP imagery via USGS The National Map (Public domain), banking 24-28 deg in turns and 7 deg on straights."
+license = "ODbL (OpenStreetMap derived data)"
+tags = ["imported", "real_world", "flat", "banked"]
+
+[coordinate]
+handedness = "right"
+up_axis = "+z"
+forward_axis = "+x"
+quaternion_order = "wxyz"
+grid_origin = "lower_left"
+row_axis = "+y"
+column_axis = "+x"
+length_unit = "m"
+
+[bounds]
+x = [-15.203299415211786, 15.246700584788213]
+y = [-18.427858850158476, 18.472141149841523]
+z = [-0.4268297851085663, 0.46639472246170044]
+
+[grid]
+shape = [247, 204]
+
+[generator]
+kind = "assets"
+browser_grid_stride = 2
+
+[assets]
+heightfield = "heightfield.npy"
+albedo = "albedo.npy"
+surface_labels = "surface_labels.npy"
+reference_line = "reference_line.npz"
+
+[start_gate]
+name = "start_finish"
+reference_fraction = 0.0
+half_width = 1.165
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_1"
+reference_fraction = 0.111111
+half_width = 1.165
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_2"
+reference_fraction = 0.222222
+half_width = 1.165
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_3"
+reference_fraction = 0.333333
+half_width = 1.165
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_4"
+reference_fraction = 0.444444
+half_width = 1.165
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_5"
+reference_fraction = 0.555556
+half_width = 1.165
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_6"
+reference_fraction = 0.666667
+half_width = 1.165
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_7"
+reference_fraction = 0.777778
+half_width = 1.165
+half_height = 1.0
+
+[[checkpoints]]
+name = "sector_8"
+reference_fraction = 0.888889
+half_width = 1.165
+half_height = 1.0
+
+[[spawns]]
+name = "grid"
+reference_fraction = 0.011829
+clearance = 0.12
+
+[[surfaces]]
+id = 0
+name = "asphalt"
+traction_scale = 1.0
+rolling_resistance = 0.015
+off_track = false
+color_rgb = [72, 76, 82]
+
+[[surfaces]]
+id = 1
+name = "kerb"
+traction_scale = 0.9
+rolling_resistance = 0.03
+off_track = false
+color_rgb = [196, 48, 42]
+
+[[surfaces]]
+id = 2
+name = "gravel_runoff"
+traction_scale = 0.55
+rolling_resistance = 0.08
+off_track = true
+color_rgb = [166, 152, 124]
+
+[[surfaces]]
+id = 3
+name = "grass"
+traction_scale = 0.4
+rolling_resistance = 0.12
+off_track = true
+color_rgb = [78, 122, 58]
+
+[[surfaces]]
+id = 4
+name = "forest"
+traction_scale = 0.35
+rolling_resistance = 0.2
+off_track = true
+color_rgb = [36, 70, 38]
+
+[[surfaces]]
+id = 5
+name = "shrub"
+traction_scale = 0.4
+rolling_resistance = 0.16
+off_track = true
+color_rgb = [102, 110, 56]
+
+[[surfaces]]
+id = 6
+name = "farmland"
+traction_scale = 0.45
+rolling_resistance = 0.14
+off_track = true
+color_rgb = [158, 148, 82]
+
+[[surfaces]]
+id = 7
+name = "paved_area"
+traction_scale = 0.95
+rolling_resistance = 0.02
+off_track = true
+color_rgb = [116, 116, 120]
+
+[[surfaces]]
+id = 8
+name = "building"
+traction_scale = 0.9
+rolling_resistance = 0.02
+off_track = true
+color_rgb = [150, 98, 86]
+
+[[surfaces]]
+id = 9
+name = "gravel"
+traction_scale = 0.5
+rolling_resistance = 0.1
+off_track = true
+color_rgb = [178, 166, 140]
+
+[[surfaces]]
+id = 10
+name = "water"
+traction_scale = 0.3
+rolling_resistance = 0.3
+off_track = true
+color_rgb = [62, 102, 140]
+
+[browser]
+albedo_texture = "albedo.png"
+
+[hashes]
+"albedo" = "cbe595fe006b373b202df40812640910d40b900d67f8cb3c36927eceb5ef6811"
+"browser.albedo_texture" = "420ea86295e815e815febe9731aaae29b27a3354384458b25f808c7e483dd977"
+"heightfield" = "ae3e4574e74dbcf57db479f8980149eb191c08c8b1ae7fdea920eef5961efa09"
+"reference_line" = "bd7e0f5daea06dc0d4ca34e25080bd9a9d9ff7ced3e2dd43c18ea52a7886088f"
+"surface_labels" = "85d92a393764f203bcf16109a423e1aead84071da7e1f0cbc87cec1e69a5c154"

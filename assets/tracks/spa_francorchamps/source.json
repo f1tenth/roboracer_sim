@@ -1,0 +1,29 @@
+{
+  "centerline": "https://raw.githubusercontent.com/TUMFTM/racetrack-database/master/tracks/Spa.csv",
+  "georeference": {
+    "alignment_source": "OpenStreetMap highway=raceway (c) OpenStreetMap contributors, ODbL",
+    "anchor_lat_lon": [
+      50.4372,
+      5.9714
+    ],
+    "elevation_source": "SRTM 1 arc-second (AWS Terrain Tiles, public domain)",
+    "inlier_fraction": 1.0,
+    "median_residual_m": 0.7986674217757417,
+    "p95_residual_m": 2.0356605451454786,
+    "rotation_degrees": -2.2800122890002594,
+    "translation_m": [
+      -382.3225108800822,
+      655.720264205557
+    ]
+  },
+  "imagery": {
+    "attribution": "Service public de Wallonie (SPW) - Orthophotos - Vues a\u00e9riennes les plus r\u00e9centes (resampled and composited)",
+    "ground_resolution_m": 0.5146520146520146,
+    "license": "CC BY 4.0",
+    "provider": "wallonia"
+  },
+  "land_cover_sources": [
+    "OpenStreetMap area polygons, (c) OpenStreetMap contributors, ODbL",
+    "ESA WorldCover 10 m 2021 v200, (c) ESA WorldCover project, CC BY 4.0; contains modified Copernicus Sentinel data (2021)"
+  ]
+}

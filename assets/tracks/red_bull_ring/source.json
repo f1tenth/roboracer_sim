@@ -1,0 +1,29 @@
+{
+  "centerline": "https://raw.githubusercontent.com/TUMFTM/racetrack-database/master/tracks/Spielberg.csv",
+  "georeference": {
+    "alignment_source": "OpenStreetMap highway=raceway (c) OpenStreetMap contributors, ODbL",
+    "anchor_lat_lon": [
+      47.2197,
+      14.7647
+    ],
+    "elevation_source": "SRTM 1 arc-second (AWS Terrain Tiles, public domain)",
+    "inlier_fraction": 1.0,
+    "median_residual_m": 0.754107740874401,
+    "p95_residual_m": 3.8484715732823775,
+    "rotation_degrees": 0.15630646926683087,
+    "translation_m": [
+      152.4847340627778,
+      67.62653261084449
+    ]
+  },
+  "imagery": {
+    "attribution": "Datenquelle: basemap.at (orthophoto, resampled and composited)",
+    "ground_resolution_m": 0.32197802197802194,
+    "license": "CC BY 4.0",
+    "provider": "basemap-at"
+  },
+  "land_cover_sources": [
+    "OpenStreetMap area polygons, (c) OpenStreetMap contributors, ODbL",
+    "ESA WorldCover 10 m 2021 v200, (c) ESA WorldCover project, CC BY 4.0; contains modified Copernicus Sentinel data (2021)"
+  ]
+}

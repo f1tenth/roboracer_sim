@@ -194,6 +194,24 @@ albedo and surface labels, 3D reference line, corridor widths and target speeds,
 directed gates, spawns, surface physics, browser assets, and hashes. See
 [Track bundles](docs/tracks.md) for the manifest and programmatic interfaces.
 
+### Real-world tracks
+
+[`assets/tracks/`](assets/tracks/README.md) ships three real circuits, scaled 1:10:
+`red_bull_ring`, `spa_francorchamps`, and the banked NASCAR oval
+`bristol_motor_speedway`. Each has real elevation, land-cover surfaces, and a
+high-resolution aerial-photo texture for the viewer. Load one by path, or set
+`ROBORACER_SIM_TRACK_DIR=$PWD/assets/tracks` and use its ID:
+
+```bash
+uv run python examples/run_pure_pursuit.py --track assets/tracks/red_bull_ring --duration-seconds 240
+```
+
+These bundles are third-party-derived data under their own licences (see the
+folder README). `roboracer_sim.tracks.centerline_import` builds more circuits from
+TUMFTM or OpenStreetMap centre lines, and `roboracer_sim.tracks.mesh_import`
+stitches scanned meshes, such as ZED exports, into custom maps
+([docs](docs/tracks.md)).
+
 ## Rollout history and web replay
 
 PPO/SAC evaluation can export a replay automatically. A custom evaluator can
