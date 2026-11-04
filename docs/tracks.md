@@ -140,6 +140,11 @@ reduce the climb to the V1 low-traction wheel-spin equilibrium.
 
 ## Importing a real-world circuit
 
+Prebuilt Red Bull Ring, Spa-Francorchamps, and Bristol Motor Speedway bundles are
+in [`assets/tracks/`](../assets/tracks/README.md). Pass `--no-browser-mesh` to omit
+`terrain.glb` from shared bundles; replays regenerate it. `--imagery basemap-at`,
+`wallonia`, or `usgs-naip` adds an aerial-photo viewer texture.
+
 `roboracer_sim.tracks.centerline_import` converts a closed centerline with
 per-point widths into an asset-backed bundle. The input uses the
 [TUMFTM racetrack-database](https://github.com/TUMFTM/racetrack-database) CSV
@@ -251,3 +256,60 @@ uv run python examples/run_pure_pursuit.py --track external_tracks/red_bull_ring
 ROBORACER_SIM_TRACK_DIR=external_tracks uv run python -c \
     "from roboracer_sim import load_track; print(load_track('red_bull_ring'))"
 ```
+
+## Importing a scanned mesh
+
+`roboracer_sim.tracks.mesh_import` stitches coloured mesh sections, such as
+ZED SDK spatial-mapping exports, into one heightfield track:
+
+```bash
+uv run python -m roboracer_sim.tracks.mesh_import external_tracks/skatepark \
+    ~/scans/skatepark_*/mesh.obj --id skatepark --display-name "Skatepark (ZED scan)"
+```
+
+Meshes are read as right-handed Y-up (ZED, glTF; pass `--up z` otherwise) and
+must be gravity-aligned, as ZED meshes are when the IMU is enabled. Sections
+recorded separately then differ only by a yaw and a 3-D translation. The
+scan is used at real size; no scaling is applied.
+
+**Registration.** Every pair of sections is matched as follows:
+
+1. A coarse search over yaw (2° steps) and shift correlates rasters of height
+   gradient, normalized luminance texture, and chroma.
+2. The best candidates are refined with trimmed ICP.
+3. The winning placement is polished with colour-aware ICP against a dense
+   2 cm sampling of the target surface, which avoids snapping to the vertex
+   lattice.
+
+A pair is accepted only with at least 30 m² of surface matched within 6 cm
+and both luminance (≥ 0.65) and chroma (≥ 0.60) correlation of the matched
+points. Concrete floors and walls repeat, so geometry alone gives confident
+false matches; paint and vegetation make colour the deciding evidence.
+Accepted pairs form a maximum-score spanning tree from the reference section
+(`--reference`, default: the largest). Sections that cannot be connected are
+reported and left out, never guessed. Every pair's evidence and every pose
+are saved to the bundle's `source.json`.
+
+**Fusion.** Triangles are sampled and binned on a `--cell-size` grid (0.08 m
+by default):
+
+- each cell keeps the top of its lowest continuous surface, split at 0.5 m
+  gaps, so canopy over scanned ground is dropped while walls stay solid;
+- sections are averaged where they agree within 15 cm, otherwise the lower
+  surface wins;
+- the long-range fringe is trimmed by opening the coverage mask;
+- green raised cells with no ground beneath are removed;
+- holes are filled by multi-scale normalized convolution.
+
+**Route.** Without `--route x,y.csv`, the importer traces the longest closed
+loop inside the drivable area: slopes under `--max-slope` (12°), at least
+0.35 m from steeper ground, with narrow necks removed. It verifies that the
+whole track band (`--half-width`, 0.6 m) is drivable and never touches its
+other lane. Surfaces are labelled `track` (the route band, on-track),
+`ground`, `steep_ground` (≥ 20°), `grass` (by colour), and `unscanned`;
+everything except `track` is off-track. The albedo is the scan colour with a
+light hillshade.
+
+The heightfield is single-valued, so overhangs, rails, and the undersides of
+ledges cannot be represented, and anything the scanner missed is
+interpolated.

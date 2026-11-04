@@ -704,3 +704,224 @@ def georeference_centerline(
         terrain.projection, terrain.alignment, WorldCover(cache_dir), cache_dir
     )
     return terrain, land_cover
+
+
+_MERCATOR_RADIUS = 6_378_137.0
+
+
+@dataclass(frozen=True, slots=True)
+class ImageryProvider:
+    """An open aerial-orthophoto service queried in Web Mercator (EPSG:3857)."""
+
+    name: str
+    kind: str  # "xyz" tiles, "wms" GetMap, or "arcgis" ImageServer exportImage
+    url: str
+    native_m: float
+    attribution: str
+    license: str
+    max_zoom: int = 19
+    layers: str = ""
+
+
+IMAGERY_PROVIDERS = {
+    "basemap-at": ImageryProvider(
+        "basemap-at",
+        "xyz",
+        "https://maps.wien.gv.at/basemap/bmaporthofoto30cm/normal/google3857/{z}/{y}/{x}.jpeg",
+        native_m=0.3,
+        attribution="Datenquelle: basemap.at (orthophoto, resampled and composited)",
+        license="CC BY 4.0",
+        max_zoom=19,
+    ),
+    "wallonia": ImageryProvider(
+        "wallonia",
+        "wms",
+        "https://geoservices.wallonie.be/arcgis/services/IMAGERIE/ORTHO_LAST/MapServer/WMSServer",
+        native_m=0.25,
+        attribution=(
+            "Service public de Wallonie (SPW) - Orthophotos - Vues aériennes les plus récentes"
+            " (resampled and composited)"
+        ),
+        license="CC BY 4.0",
+        layers="0",
+    ),
+    "usgs-naip": ImageryProvider(
+        "usgs-naip",
+        "arcgis",
+        "https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer/exportImage",
+        native_m=0.6,
+        attribution="USDA NAIP imagery via USGS The National Map",
+        license="Public domain",
+    ),
+}
+
+
+def _to_mercator(latitude: np.ndarray, longitude: np.ndarray) -> np.ndarray:
+    x = _MERCATOR_RADIUS * np.radians(longitude)
+    y = _MERCATOR_RADIUS * np.log(np.tan(np.pi / 4.0 + np.radians(latitude) / 2.0))
+    return np.stack((x, y), axis=-1)
+
+
+def _read_image(path: Path) -> np.ndarray:
+    from PIL import Image
+
+    with Image.open(path) as image:
+        return np.asarray(image.convert("RGB"), dtype=np.float32) / 255.0
+
+
+@dataclass(frozen=True, slots=True)
+class _Mosaic:
+    pixels: np.ndarray  # [rows, columns, 3], row zero at the northern edge
+    left: float  # Web Mercator x of the first column's left edge
+    top: float  # Web Mercator y of the first row's top edge
+    pixel: float  # Web Mercator metres per pixel
+
+    def sample(self, mercator: np.ndarray) -> np.ndarray:
+        from scipy import ndimage
+
+        column = (mercator[:, 0] - self.left) / self.pixel - 0.5
+        row = (self.top - mercator[:, 1]) / self.pixel - 0.5
+        return np.stack(
+            [
+                ndimage.map_coordinates(
+                    self.pixels[..., k], (row, column), order=1, mode="nearest"
+                )
+                for k in range(3)
+            ],
+            axis=-1,
+        )
+
+
+def fetch_mosaic(
+    provider: ImageryProvider,
+    mercator_lower: np.ndarray,
+    mercator_upper: np.ndarray,
+    ground_resolution_m: float,
+    latitude: float,
+    *,
+    cache_dir: Path | None = None,
+) -> _Mosaic:
+    """Fetch and stitch imagery covering a Web Mercator box at about the given resolution."""
+
+    import hashlib
+
+    cache = (default_cache_dir() if cache_dir is None else cache_dir) / "aerial" / provider.name
+    scale = 1.0 / np.cos(np.radians(latitude))  # Mercator metres per ground metre
+    if provider.kind == "xyz":
+        world = 2.0 * np.pi * _MERCATOR_RADIUS
+        wanted = max(ground_resolution_m, provider.native_m) * scale
+        zoom = int(min(provider.max_zoom, np.ceil(np.log2(world / (256.0 * wanted)))))
+        pixel = world / (256.0 * 2**zoom)
+        x0 = int((mercator_lower[0] + world / 2) // (256 * pixel))
+        x1 = int((mercator_upper[0] + world / 2) // (256 * pixel))
+        y0 = int((world / 2 - mercator_upper[1]) // (256 * pixel))
+        y1 = int((world / 2 - mercator_lower[1]) // (256 * pixel))
+        rows = []
+        for ty in range(y0, y1 + 1):
+            row = []
+            for tx in range(x0, x1 + 1):
+                url = provider.url.format(z=zoom, x=tx, y=ty)
+                path = _download(url, cache / str(zoom) / str(ty) / f"{tx}.img")
+                row.append(_read_image(path))
+            rows.append(np.concatenate(row, axis=1))
+        pixels = np.concatenate(rows, axis=0)
+        return _Mosaic(
+            pixels, x0 * 256 * pixel - world / 2, world / 2 - y0 * 256 * pixel, pixel
+        )
+
+    pixel = max(ground_resolution_m, provider.native_m) * scale
+    width = int(np.ceil((mercator_upper[0] - mercator_lower[0]) / pixel))
+    height = int(np.ceil((mercator_upper[1] - mercator_lower[1]) / pixel))
+    block = 2048
+    rows = []
+    for r in range(0, height, block):
+        row = []
+        for c in range(0, width, block):
+            w, h = min(block, width - c), min(block, height - r)
+            left = mercator_lower[0] + c * pixel
+            top = mercator_upper[1] - r * pixel
+            box = (left, top - h * pixel, left + w * pixel, top)
+            bbox = ",".join(f"{value:.3f}" for value in box)
+            if provider.kind == "wms":
+                query = {
+                    "SERVICE": "WMS",
+                    "VERSION": "1.3.0",
+                    "REQUEST": "GetMap",
+                    "LAYERS": provider.layers,
+                    "STYLES": "",
+                    "CRS": "EPSG:3857",
+                    "BBOX": bbox,
+                    "WIDTH": str(w),
+                    "HEIGHT": str(h),
+                    "FORMAT": "image/png",
+                }
+            else:
+                query = {
+                    "bbox": bbox,
+                    "bboxSR": "3857",
+                    "imageSR": "3857",
+                    "size": f"{w},{h}",
+                    "format": "jpgpng",
+                    "f": "image",
+                }
+            url = provider.url + "?" + urllib.parse.urlencode(query)
+            key = hashlib.sha1(url.encode()).hexdigest()[:20]
+            image = _read_image(_download(url, cache / f"{key}.img"))
+            if image.shape[:2] != (h, w):
+                raise ValueError(
+                    f"{provider.name} returned {image.shape[:2]}, expected {(h, w)}"
+                )
+            row.append(image)
+        rows.append(np.concatenate(row, axis=1))
+    return _Mosaic(np.concatenate(rows, axis=0), mercator_lower[0], mercator_upper[1], pixel)
+
+
+@dataclass
+class AerialImagery:
+    """RGB aerial-photo colour in [0, 1] for points in the centerline's source frame."""
+
+    projection: LocalProjection
+    alignment: Alignment
+    provider: ImageryProvider
+    ground_resolution_m: float = 0.3
+    cache_dir: Path | None = None
+
+    _mosaic: _Mosaic | None = None
+    _covered: tuple[np.ndarray, np.ndarray, float] | None = None
+
+    def __call__(
+        self, source_xy: np.ndarray, ground_resolution_m: float | None = None
+    ) -> np.ndarray:
+        """Colour at each point; the stitched mosaic is reused while it covers them."""
+
+        if ground_resolution_m is not None:
+            self.ground_resolution_m = ground_resolution_m
+        latitude, longitude = self.projection.to_geographic(self.alignment.apply(source_xy))
+        mercator = _to_mercator(latitude, longitude)
+        lower, upper = mercator.min(axis=0), mercator.max(axis=0)
+        covered = self._covered
+        if (
+            covered is None
+            or covered[2] != self.ground_resolution_m
+            or np.any(lower < covered[0])
+            or np.any(upper > covered[1])
+        ):
+            margin = 20.0
+            self._mosaic = fetch_mosaic(
+                self.provider,
+                lower - margin,
+                upper + margin,
+                self.ground_resolution_m,
+                self.projection.latitude,
+                cache_dir=self.cache_dir,
+            )
+            self._covered = (lower - margin, upper + margin, self.ground_resolution_m)
+        return self._mosaic.sample(mercator)
+
+    def describe(self) -> dict[str, object]:
+        return {
+            "provider": self.provider.name,
+            "attribution": self.provider.attribution,
+            "license": self.provider.license,
+            "ground_resolution_m": self.ground_resolution_m,
+        }

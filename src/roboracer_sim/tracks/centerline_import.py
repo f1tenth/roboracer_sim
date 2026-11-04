@@ -150,6 +150,12 @@ class ImportedCircuit:
     reference_points: np.ndarray
     reference_widths: np.ndarray
     target_speeds: np.ndarray
+    # (id, name, traction_scale, rolling_resistance, off_track, color_rgb) rows.
+    surfaces: tuple[tuple[int, str, float, float, bool, tuple[int, int, int]], ...] = _SURFACES
+    extra_tags: tuple[str, ...] = ()
+    # Optional display texture covering the bounds at a finer resolution than
+    # the grid (row zero at y_min, like albedo_rgb). Physics never reads it.
+    browser_albedo: np.ndarray | None = None
 
     @property
     def length(self) -> float:
@@ -408,18 +414,120 @@ def _bank_rise(
     return clipped * 0.5 * (np.tan(angle(np.zeros_like(clipped))) + np.tan(angle(clipped)))
 
 
+ImagerySampler = Callable[[np.ndarray, float], np.ndarray]
+"""Maps source-frame positions and a ground resolution (m) to RGB in [0, 1]."""
+
+
+def _photo_texture(
+    imagery: ImagerySampler,
+    to_source: Callable[[np.ndarray], np.ndarray],
+    points_xy: np.ndarray,
+    reference_widths: np.ndarray,
+    heightfield: np.ndarray,
+    x_axis: np.ndarray,
+    y_axis: np.ndarray,
+    config: CenterlineImportConfig,
+    max_size: int,
+) -> np.ndarray:
+    """A viewer texture finer than the grid: aerial photo plus the sim road.
+
+    The photo shows everything around the track. The sim's own asphalt and
+    striped kerbs are painted on top at the sim road width (which may be wider
+    than the real road), so the drawn road always matches physics. A light
+    hillshade from the sim heightfield keeps relief readable.
+    """
+
+    from scipy import ndimage
+
+    span_x, span_y = float(x_axis[-1] - x_axis[0]), float(y_axis[-1] - y_axis[0])
+    step = max(span_x, span_y) / (max_size - 1)
+    # No finer than half the source's native pixel: more pixels add no detail.
+    native = getattr(getattr(imagery, "provider", None), "native_m", None)
+    if native:
+        step = max(step, 0.5 * native * config.scale)
+    columns, rows = int(round(span_x / step)) + 1, int(round(span_y / step)) + 1
+    xs = np.linspace(x_axis[0], x_axis[-1], columns)
+    ys = np.linspace(y_axis[0], y_axis[-1], rows)
+    ground_resolution = step / config.scale
+    # Fetch once for the whole texture (its border bounds the area), then sample in blocks.
+    border = np.concatenate(
+        (
+            np.column_stack((xs, np.full(columns, ys[0]))),
+            np.column_stack((xs, np.full(columns, ys[-1]))),
+            np.column_stack((np.full(rows, xs[0]), ys)),
+            np.column_stack((np.full(rows, xs[-1]), ys)),
+        )
+    )
+    imagery(to_source(border), ground_resolution)
+    photo = np.empty((rows, columns, 3), dtype=np.float32)
+    for start in range(0, rows, 256):
+        yy, xx = np.meshgrid(ys[start : start + 256], xs, indexing="ij")
+        block = np.column_stack((xx.ravel(), yy.ravel()))
+        photo[start : start + 256] = imagery(to_source(block), ground_resolution).reshape(
+            yy.shape + (3,)
+        )
+
+    cell = config.cell_size
+    grid_rows = (ys - y_axis[0]) / cell
+    grid_cols = (xs - x_axis[0]) / cell
+    rr, cc = np.meshgrid(grid_rows, grid_cols, indexing="ij")
+    fine_height = ndimage.map_coordinates(heightfield, (rr, cc), order=1, mode="nearest")
+    gradient_y, gradient_x = np.gradient(fine_height.astype(np.float64), step)
+    relief = config.hillshade_relief
+    normal = np.stack((-relief * gradient_x, -relief * gradient_y, np.ones_like(gradient_x)))
+    normal /= np.linalg.norm(normal, axis=0)
+    altitude, azimuth = np.radians(45.0), np.radians(315.0)
+    light = np.array(
+        (
+            np.sin(azimuth) * np.cos(altitude),
+            np.cos(azimuth) * np.cos(altitude),
+            np.sin(altitude),
+        )
+    )
+    shade = np.clip(np.einsum("k,kij->ij", light, normal) / np.sin(altitude), 0.7, 1.2)
+    image = photo * shade[..., None]
+
+    samples = points_xy.shape[0]
+    outer = float(reference_widths.max()) + config.kerb_width
+    distance, index, fraction, signed = _banded_nearest(xs, ys, points_xy, outer + 0.1)
+    following = (index + 1) % samples
+    left = (
+        reference_widths[index, 0] * (1 - fraction) + reference_widths[following, 0] * fraction
+    )
+    right = (
+        reference_widths[index, 1] * (1 - fraction) + reference_widths[following, 1] * fraction
+    )
+    beyond = np.where(
+        np.isfinite(distance), np.abs(signed) - np.where(signed >= 0.0, left, right), np.inf
+    )
+    road = beyond <= 0.0
+    kerb = (beyond > 0.0) & (beyond <= config.kerb_width)
+    palette = {
+        surface[0]: np.asarray(surface[5], dtype=np.float32) / 255.0 for surface in _SURFACES
+    }
+    image[road] = palette[ASPHALT] * shade[road][:, None]
+    arc = config.reference_spacing * (index + fraction)
+    white = kerb & (np.floor(arc / config.kerb_stripe_length) % 2 == 1)
+    image[kerb & ~white] = palette[KERB]
+    image[white] = np.asarray(_KERB_STRIPE_RGB, dtype=np.float32) / 255.0
+    return np.clip(image * 255.0, 0, 255).astype(np.uint8)
+
+
 def build_circuit(
     table: np.ndarray,
     config: CenterlineImportConfig,
     terrain: TerrainSampler | None = None,
     land_cover: LandCoverSampler | None = None,
+    imagery: ImagerySampler | None = None,
+    texture_size: int = 4096,
 ) -> ImportedCircuit:
     """Scale, smooth, resample, and rasterize a closed centerline table.
 
     ``terrain`` supplies real elevation. The road follows a smoothed elevation
     profile sampled along the centerline and stays level across its width; its
     run-off blends over ``road_blend`` metres into the smoothed hillside.
-    ``land_cover`` replaces the default grass beyond the run-off with real
+    ``imagery`` (aerial photos) adds a viewer texture up to ``texture_size``
+    pixels per side. ``land_cover`` replaces the default grass beyond the run-off with real
     land-cover surfaces; the road, kerbs, and run-off always come from the
     centerline.
     """
@@ -534,6 +642,19 @@ def build_circuit(
     albedo[white] = _KERB_STRIPE_RGB
 
     points = np.column_stack((points_xy, road_z)).astype(np.float32)
+    browser_albedo = None
+    if imagery is not None:
+        browser_albedo = _photo_texture(
+            imagery,
+            to_source,
+            points_xy,
+            reference_widths,
+            heightfield,
+            x_axis,
+            y_axis,
+            config,
+            texture_size,
+        )
     return ImportedCircuit(
         bounds_xy=np.array([[x_axis[0], x_axis[-1]], [y_axis[0], y_axis[-1]]]),
         heightfield_m=heightfield,
@@ -542,6 +663,7 @@ def build_circuit(
         reference_points=points,
         reference_widths=reference_widths,
         target_speeds=_speed_profile(points_xy, config),
+        browser_albedo=browser_albedo,
     )
 
 
@@ -550,6 +672,7 @@ def _tags(circuit: ImportedCircuit, config: CenterlineImportConfig) -> list[str]
     tags.append("elevation" if float(np.ptp(circuit.reference_points[:, 2])) > 0 else "flat")
     if config.banked:
         tags.append("banked")
+    tags.extend(tag for tag in circuit.extra_tags if tag not in tags)
     return tags
 
 
@@ -627,7 +750,7 @@ def _render_manifest(
         f"reference_fraction = {spawn_fraction!r}",
         "clearance = 0.12",
     ]
-    for surface_id, name, traction, rolling, off_track, color in _SURFACES:
+    for surface_id, name, traction, rolling, off_track, color in circuit.surfaces:
         lines += [
             "",
             "[[surfaces]]",
@@ -639,12 +762,10 @@ def _render_manifest(
             f"color_rgb = {list(color)}",
         ]
     if hashes is not None:
-        lines += [
-            "",
-            "[browser]",
-            'terrain_glb = "terrain.glb"',
-            'albedo_texture = "albedo.png"',
-        ]
+        lines += ["", "[browser]"]
+        if "browser.terrain_glb" in hashes:
+            lines.append('terrain_glb = "terrain.glb"')
+        lines.append('albedo_texture = "albedo.png"')
         lines += ["", "[hashes]"]
         lines += [f"{value(name)} = {value(digest)}" for name, digest in sorted(hashes.items())]
     lines.append("")
@@ -657,6 +778,7 @@ def write_bundle(
     destination: str | Path,
     *,
     provenance: dict[str, object] | None = None,
+    browser_mesh: bool = True,
 ) -> Path:
     """Write a new bundle directory and validate it with ``load_track()``.
 
@@ -684,8 +806,15 @@ def write_bundle(
     # final manifest then pins every file by hash.
     manifest.write_text(_render_manifest(circuit, config), encoding="utf-8")
     track = load_track(manifest)
-    (destination / "terrain.glb").write_bytes(track.terrain_glb_bytes())
-    (destination / "albedo.png").write_bytes(track.albedo_png_bytes())
+    # Without a stored mesh, replay snapshots generate it from the heightfield.
+    if browser_mesh:
+        (destination / "terrain.glb").write_bytes(track.terrain_glb_bytes())
+    if circuit.browser_albedo is None:
+        (destination / "albedo.png").write_bytes(track.albedo_png_bytes())
+    else:
+        from PIL import Image
+
+        Image.fromarray(np.flipud(circuit.browser_albedo)).save(destination / "albedo.png")
     hashes = {
         name: sha256((destination / filename).read_bytes()).hexdigest()
         for name, filename in (
@@ -696,6 +825,7 @@ def write_bundle(
             ("browser.terrain_glb", "terrain.glb"),
             ("browser.albedo_texture", "albedo.png"),
         )
+        if (destination / filename).is_file()
     }
     manifest.write_text(_render_manifest(circuit, config, hashes=hashes), encoding="utf-8")
     load_track(manifest)
@@ -755,6 +885,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     parser.add_argument("--straight-banking", type=float, default=0.0, help="degrees")
     parser.add_argument(
+        "--imagery",
+        choices=("basemap-at", "wallonia", "usgs-naip"),
+        help="open aerial orthophotos for a sharp viewer texture (requires --anchor)",
+    )
+    parser.add_argument(
+        "--texture-size", type=int, default=4096, help="max viewer texture pixels per side"
+    )
+    parser.add_argument(
+        "--no-browser-mesh",
+        action="store_true",
+        help="omit terrain.glb (replays regenerate it); keeps shared bundles small",
+    )
+    parser.add_argument(
         "--id", dest="track_id", help="track ID (default: output directory name)"
     )
     parser.add_argument("--display-name")
@@ -785,9 +928,13 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if sum((args.source is not None, args.tumftm is not None, args.osm_centerline)) != 1:
         parser.error("provide exactly one of a source CSV, --tumftm NAME, or --osm-centerline")
-    needs_anchor = args.elevation == "srtm" or args.land_cover or args.osm_centerline
+    needs_anchor = (
+        args.elevation == "srtm" or args.land_cover or args.osm_centerline or args.imagery
+    )
     if needs_anchor and args.anchor is None:
-        parser.error("--elevation srtm, --land-cover, and --osm-centerline require --anchor")
+        parser.error(
+            "--elevation srtm, --land-cover, --osm-centerline, and --imagery require --anchor"
+        )
     if args.osm_centerline and args.track_width is None:
         parser.error("--osm-centerline requires --track-width METRES")
     turn_banking = tuple(float(part) for part in args.turn_banking.split(","))
@@ -806,7 +953,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     else:
         source = TUMFTM_URL.format(name=args.tumftm) if args.tumftm else args.source
         table = read_centerline_csv(source)
-    terrain = land_cover = alignment = None
+    terrain = land_cover = alignment = imagery = None
     provenance: dict[str, object] = {"centerline": str(source)}
     if args.anchor is not None:
         from .georeference import georeference_centerline
@@ -821,6 +968,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             terrain = georeferenced
         else:
             provenance["georeference"].pop("elevation_source")  # type: ignore[union-attr]
+        if args.imagery:
+            from .georeference import IMAGERY_PROVIDERS, AerialImagery
+
+            imagery = AerialImagery(
+                georeferenced.projection,
+                georeferenced.alignment,
+                IMAGERY_PROVIDERS[args.imagery],
+            )
+            provenance["imagery"] = imagery.describe()
         if args.land_cover:
             land_cover = real_cover
             provenance["land_cover_sources"] = [
@@ -831,6 +987,10 @@ def main(argv: Sequence[str] | None = None) -> None:
     relief = "SRTM elevation" if terrain is not None else "flat"
     if land_cover is not None:
         relief += ", real land cover"
+    if imagery is not None:
+        relief += (
+            f", aerial imagery: {imagery.provider.attribution} ({imagery.provider.license})"
+        )
     if max(*turn_banking, args.straight_banking) > 0:
         relief += (
             f", banking {turn_banking[0]:g}-{turn_banking[1]:g} deg in turns"
@@ -868,8 +1028,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         turn_banking=turn_banking,  # type: ignore[arg-type]
         straight_banking=args.straight_banking,
     )
-    circuit = build_circuit(table, config, terrain, land_cover)
-    destination = write_bundle(circuit, config, args.output, provenance=provenance)
+    circuit = build_circuit(
+        table, config, terrain, land_cover, imagery=imagery, texture_size=args.texture_size
+    )
+    if imagery is not None:
+        provenance["imagery"] = imagery.describe()
+    destination = write_bundle(
+        circuit,
+        config,
+        args.output,
+        provenance=provenance,
+        browser_mesh=not args.no_browser_mesh,
+    )
     rows, columns = circuit.heightfield_m.shape
     road = circuit.reference_points
     closed = np.vstack((road, road[:1]))

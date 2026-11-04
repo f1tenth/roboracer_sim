@@ -248,3 +248,53 @@ def test_progressive_banking_tilts_turns_toward_the_infield(tmp_path: Path) -> N
     assert 23.0 < inner < outer < 29.0
     # The centerline itself stays at the base elevation.
     assert float(np.abs(line.points[:, 2]).max()) < 1e-6
+
+
+def test_photo_texture_paints_sim_road_over_imagery(tmp_path: Path) -> None:
+    table = read_centerline_csv(_stadium_csv(tmp_path / "s.csv"))
+    config = CenterlineImportConfig(track_id="photo", display_name="Photo")
+    calls: list[float] = []
+
+    # A "photo" that is pure green west of x = 0 and pure blue east of it.
+    def imagery(source_xy: np.ndarray, ground_resolution: float) -> np.ndarray:
+        calls.append(ground_resolution)
+        east = (source_xy[:, 0] > 0.0)[:, None]
+        return np.where(east, (0.0, 0.0, 1.0), (0.0, 1.0, 0.0))
+
+    circuit = build_circuit(table, config, imagery=imagery, texture_size=512)
+    texture = circuit.browser_albedo
+    assert texture is not None and texture.dtype == np.uint8
+    assert max(texture.shape[:2]) == 512
+    # Real metres per pixel: map span / 511 pixels, divided by the 1:10 scale.
+    span = float(np.ptp(circuit.bounds_xy, axis=1).max())
+    assert calls[-1] == pytest.approx(span / 511 / config.scale)
+
+    track = load_track(write_bundle(circuit, config, tmp_path / "photo"))
+    from PIL import Image
+
+    stored = np.flipud(np.asarray(Image.open(tmp_path / "photo" / "albedo.png")))
+    np.testing.assert_array_equal(stored, texture)
+    assert track.shape != stored.shape[:2]
+
+    def pixel(x: float, y: float) -> np.ndarray:
+        (x0, x1), (y0, y1) = circuit.bounds_xy
+        column = round((x - x0) / (x1 - x0) * (texture.shape[1] - 1))
+        row = round((y - y0) / (y1 - y0) * (texture.shape[0] - 1))
+        return texture[row, column].astype(int)
+
+    # The sim road (bottom straight at y = -5 m) is painted asphalt grey...
+    road = pixel(3.0, -5.0)
+    assert abs(road[0] - road[2]) < 20 and road[1] < 120
+    # ...while the infield keeps the photo, east blue and west green.
+    assert pixel(4.0, 0.0)[2] > 150 and pixel(-4.0, 0.0)[1] > 150
+
+
+def test_mosaic_sampling_uses_pixel_centres() -> None:
+    from roboracer_sim.tracks.georeference import _Mosaic
+
+    pixels = np.zeros((2, 2, 3), dtype=np.float32)
+    pixels[0, 1] = (1.0, 0.0, 0.0)  # north-east pixel
+    mosaic = _Mosaic(pixels, left=100.0, top=50.0, pixel=10.0)
+    # Pixel (row 0, column 1) is centred at x = 115, y = 45.
+    np.testing.assert_allclose(mosaic.sample(np.array([[115.0, 45.0]]))[0], (1.0, 0.0, 0.0))
+    np.testing.assert_allclose(mosaic.sample(np.array([[110.0, 45.0]]))[0], (0.5, 0.0, 0.0))
