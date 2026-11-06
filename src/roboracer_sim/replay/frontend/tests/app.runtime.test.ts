@@ -95,6 +95,10 @@ vi.mock("../src/scene", () => ({
     setTrailLength = mocks.setTrailLength;
     setOverlay = mocks.setOverlay;
     setPhotoTerrain = mocks.setPhotoTerrain;
+    startPathEdit = vi.fn().mockReturnValue(null);
+    stopPathEdit = vi.fn();
+    reference: number[][] | null = null;
+    onReferenceDoubleClick: (() => void) | null = null;
     onReferenceLine: ((points: number[][] | null) => void) | null = null;
     dispose = vi.fn();
   },

@@ -40,9 +40,19 @@ export interface AssetDescriptor {
   media_type: string | null;
 }
 
+/** A checkpoint as a bare point (legacy) or a directed gate from track metadata. */
+export type CheckpointMarker = number[] | {
+  position: number[];
+  normal?: number[];
+  lateral_axis?: number[];
+  up_axis?: number[];
+  half_width?: number;
+  half_height?: number;
+};
+
 export interface ViewerConfig {
   reference_line?: number[][];
-  checkpoints?: Array<number[] | { position: number[] }>;
+  checkpoints?: CheckpointMarker[];
   track_asset?: string;
   surface_asset?: string;
   vehicle_asset?: string;
@@ -68,7 +78,7 @@ export interface ManifestConfig {
   viewer?: ViewerConfig;
   track?: { viewer?: ViewerConfig };
   reference_line?: number[][];
-  checkpoints?: Array<number[] | { position: number[] }>;
+  checkpoints?: CheckpointMarker[];
   surface_names?: string[] | Record<string, string>;
   reward_component_names?: string[];
   sensor_observation?: {
@@ -179,4 +189,52 @@ export interface PlayerStateDetail {
   playing: boolean;
   speed: number;
   loop: boolean;
+}
+
+export interface ServerHealth {
+  status: string;
+  read_only: boolean;
+  imports?: boolean;
+}
+
+export interface ImportJob {
+  job_id: string;
+  name: string;
+  state: "queued" | "running" | "done" | "failed";
+  stage: string;
+  progress: number;
+  message: string;
+  track_id: string | null;
+  run_id: string | null;
+  lap_length_m: number | null;
+  route: string | null;
+}
+
+export interface ImportOptions {
+  name: string;
+  up: "y" | "z";
+  units: "m" | "cm" | "mm";
+  route: "auto" | "path-colour" | "drivable";
+  overwrite?: boolean;
+  /** Add a numeric suffix instead of failing when the name is taken. */
+  unique?: boolean;
+}
+
+export interface CustomMap {
+  track_id: string;
+  display_name: string;
+  description: string;
+  lap_length_m: number;
+  created: number;
+  latest_run_id: string | null;
+}
+
+export interface SavedPath {
+  name: string;
+  kind: string;
+  track_id: string;
+  waypoints: number;
+  length_m: number;
+  saved: number;
+  file: string;
 }

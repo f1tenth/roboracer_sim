@@ -27,6 +27,17 @@ from .model import (
 TRACK_SCHEMA_VERSION = 1
 MANIFEST_NAME = "manifest.toml"
 TRACK_PATH_ENV = "ROBORACER_SIM_TRACK_DIR"
+USER_TRACK_ENV = "ROBORACER_SIM_USER_TRACK_DIR"
+
+
+def user_track_dir() -> Path:
+    """Default folder for custom maps, searched after every configured root."""
+
+    configured = os.environ.get(USER_TRACK_ENV)
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".local" / "share" / "roboracer_sim" / "tracks"
+
 
 _PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 _BUILTIN_ROOT = Path(__file__).resolve().parent / "builtin"
@@ -78,6 +89,9 @@ def _external_roots() -> tuple[Path, ...]:
     for entry in raw.split(os.pathsep):
         if entry.strip():
             roots.append(Path(entry).expanduser().resolve())
+    # Custom maps added with `roboracer-add-map` are found by ID with the
+    # lowest priority, so explicit roots and the environment still win.
+    roots.append(user_track_dir().resolve())
     return tuple(roots)
 
 

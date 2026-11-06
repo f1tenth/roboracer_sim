@@ -257,6 +257,35 @@ ROBORACER_SIM_TRACK_DIR=external_tracks uv run python -c \
     "from roboracer_sim import load_track; print(load_track('red_bull_ring'))"
 ```
 
+## Adding your own map from one OBJ file
+
+The simplest route from a coloured mesh, such as a ZED spatial-mapping export,
+to a map every example can drive:
+
+```bash
+uv run roboracer-add-map ~/scans/mesh.obj --name pump_track
+uv run python examples/run_pure_pursuit.py --track pump_track
+```
+
+`roboracer-add-map` (also `examples/add_custom_map.py`) runs the scanned-mesh
+pipeline below on a single file:
+
+1. Read the mesh (`--up y|z`, `--units m|cm|mm`).
+2. Build the elevation map.
+3. Choose a route (`--route auto` follows a distinct grey path when there is one,
+   otherwise the largest verified drivable loop, narrowing the track until one
+   fits).
+4. Render the 2 cm photorealistic viewer texture.
+5. Save the bundle to `~/.local/share/roboracer_sim/tracks/<name>`
+   (`ROBORACER_SIM_USER_TRACK_DIR` overrides the folder).
+
+`load_track`, `list_tracks`, and every `--track` option search that folder after
+explicit search paths and `ROBORACER_SIM_TRACK_DIR`. A custom map is therefore
+used by name, like a packaged one, and can never shadow a packaged ID.
+`--preview-root DIR` also records a physics-free map-preview replay so the map
+appears in the viewer immediately. The viewer's **+ Add Custom Map** button does all
+of this from the browser (see [replay](replay.md)).
+
 ## Importing a scanned mesh
 
 `roboracer_sim.tracks.mesh_import` stitches coloured mesh sections, such as

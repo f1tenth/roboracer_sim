@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -68,8 +68,13 @@ class MeshSection:
     colors: np.ndarray
 
 
-def read_obj(path: str | Path, *, up: str = "y", name: str | None = None) -> MeshSection:
-    """Read a triangle/polygon OBJ with optional ``v x y z r g b`` vertex colours."""
+def read_obj(
+    path: str | Path, *, up: str = "y", name: str | None = None, unit_scale: float = 1.0
+) -> MeshSection:
+    """Read a triangle/polygon OBJ with optional ``v x y z r g b`` vertex colours.
+
+    ``unit_scale`` converts file units to metres (0.01 for centimetres).
+    """
 
     path = Path(path).expanduser()
     vertex_lines: list[str] = []
@@ -92,7 +97,9 @@ def read_obj(path: str | Path, *, up: str = "y", name: str | None = None) -> Mes
     face_array = np.where(face_array < 0, face_array + count, face_array - 1)
     if face_array.min() < 0 or face_array.max() >= count:
         raise ValueError(f"{path} has face indices outside its vertex list")
-    xyz = table[:, :3]
+    if not unit_scale > 0:
+        raise ValueError("unit_scale must be positive")
+    xyz = table[:, :3] * unit_scale
     if up == "y":
         # Right-handed Y-up (ZED, glTF) to right-handed Z-up.
         xyz = np.column_stack((xyz[:, 0], -xyz[:, 2], xyz[:, 1]))
@@ -562,6 +569,9 @@ class FusedTerrain:
     origin: np.ndarray
     cell: float
     stats: dict[str, float] = field(default_factory=dict)
+    # Cells known to be obstacles (walls, furniture), never drivable even
+    # where their top happens to be flat. None when the source has no such map.
+    blocked: np.ndarray | None = None
 
     def grid_xy(self) -> np.ndarray:
         rows, columns = self.heights.shape
@@ -587,8 +597,13 @@ def _lowest_surface(
     shape: tuple[int, int],
     cell: float,
     gap: float,
+    statistic: str = "top",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Top of the lowest height cluster per cell; clusters split at ``gap`` metres."""
+    """Height of the lowest cluster per cell; clusters split at ``gap`` metres.
+
+    ``statistic`` is ``top`` (exact mesh surfaces) or ``median`` (robust to the
+    soft, blobby edges of Gaussian splats).
+    """
 
     # Cell (row, column) is centred on origin + (column, row) * cell.
     ix = np.rint((points[:, 0] - origin[0]) / cell).astype(np.int64)
@@ -602,9 +617,18 @@ def _lowest_surface(
     first = np.maximum.accumulate(np.where(starts, cluster, 0))
     keep = cluster == first
     size = shape[0] * shape[1]
-    top = np.full(size, -np.inf)
-    np.maximum.at(top, flat[keep], z[keep])
     counts = np.bincount(flat[keep], minlength=size)
+    if statistic == "median":
+        # Kept points are sorted by cell then height, so each cell's median is
+        # at its first index plus half its count.
+        kept_cells, first_index = np.unique(flat[keep], return_index=True)
+        top = np.full(size, np.nan)
+        top[kept_cells] = z[keep][first_index + counts[kept_cells] // 2]
+    elif statistic == "top":
+        top = np.full(size, -np.inf)
+        np.maximum.at(top, flat[keep], z[keep])
+    else:
+        raise ValueError("statistic must be 'top' or 'median'")
     mean_color = (
         np.stack(
             [np.bincount(flat[keep], weights=color[keep, k], minlength=size) for k in range(3)],
@@ -627,13 +651,36 @@ def fuse_heightfield(
 ) -> FusedTerrain:
     """Merge placed sections into one ground-surface heightfield."""
 
-    from scipy import ndimage
-
     placed = [(s, poses[s.name]) for s in sections if s.name in poses]
     clouds = []
     for section, pose in placed:
         points, colors = _surface_samples(section, 3)
         clouds.append((pose.apply(points.astype(np.float64)), colors))
+    return fuse_point_clouds(
+        clouds, cell=cell, layer_gap=layer_gap, agreement=agreement, fringe_trim=fringe_trim
+    )
+
+
+def fuse_point_clouds(
+    clouds: Sequence[tuple[np.ndarray, np.ndarray]],
+    *,
+    cell: float = 0.08,
+    layer_gap: float = 0.5,
+    agreement: float = 0.15,
+    fringe_trim: float = 0.32,
+    close_gaps: float = 0.0,
+    fill_enclosed: bool = True,
+    statistic: str = "top",
+) -> FusedTerrain:
+    """Merge coloured Z-up point clouds (one per source) into a ground heightfield.
+
+    Sparse sources such as Gaussian splats can ``close_gaps`` (metres) in the
+    coverage mask before the fringe is trimmed, and skip ``fill_enclosed`` so
+    unscanned rooms inside a loop stay unscanned.
+    """
+
+    from scipy import ndimage
+
     lower = np.min([p[:, :2].min(axis=0) for p, _ in clouds], axis=0)
     upper = np.max([p[:, :2].max(axis=0) for p, _ in clouds], axis=0)
     shape = tuple((np.ceil((upper - lower) / cell).astype(int) + 1)[::-1].tolist())
@@ -641,7 +688,9 @@ def fuse_heightfield(
     colors = np.zeros(shape + (3,))
     disagreed = overlap = 0
     for points, sample_colors in clouds:
-        top, color = _lowest_surface(points, sample_colors, lower, shape, cell, layer_gap)
+        top, color = _lowest_surface(
+            points, sample_colors, lower, shape, cell, layer_gap, statistic
+        )
         new = np.isfinite(top)
         old = np.isfinite(heights)
         both = new & old
@@ -658,12 +707,18 @@ def fuse_heightfield(
     valid = np.isfinite(heights)
 
     # Long-range fringe forms thin spikes: open the coverage, keep the main blob.
+    scanned = valid
+    if close_gaps > 0:
+        gap = max(1, int(round(close_gaps / cell)))
+        scanned = ndimage.binary_closing(scanned, structure=np.ones((3, 3)), iterations=gap)
     radius = max(1, int(round(fringe_trim / cell)))
-    scanned = ndimage.binary_opening(valid, structure=np.ones((3, 3)), iterations=radius)
+    scanned = ndimage.binary_opening(scanned, structure=np.ones((3, 3)), iterations=radius)
     labels, count = ndimage.label(scanned)
     if count:
         sizes = ndimage.sum(scanned, labels, range(1, count + 1))
-        scanned = ndimage.binary_fill_holes(labels == 1 + int(np.argmax(sizes)))
+        scanned = labels == 1 + int(np.argmax(sizes))
+        if fill_enclosed:
+            scanned = ndimage.binary_fill_holes(scanned)
 
     # Canopy with no ground scanned beneath it: green and well above local ground.
     window = max(3, int(round(2.0 / cell)))
@@ -717,6 +772,8 @@ def drivable_mask(
     from scipy import ndimage
 
     steep = (_slope_degrees(terrain) >= max_slope_deg) | ~terrain.scanned
+    if terrain.blocked is not None:
+        steep |= terrain.blocked
     radius = max(1, int(round(clearance / terrain.cell)))
     yy, xx = np.mgrid[-radius : radius + 1, -radius : radius + 1]
     drive = ~ndimage.binary_dilation(steep, structure=(yy**2 + xx**2) <= radius**2)
@@ -973,12 +1030,20 @@ def build_scan_circuit(
     sections: Sequence[MeshSection] | None = None,
     poses: dict[str, Pose] | None = None,
     texture_resolution: float = 0.02,
+    texture_renderer: Callable[[FusedTerrain, np.ndarray, float], np.ndarray] | None = None,
+    drivable_track: bool = False,
+    max_slope_deg: float = 12.0,
 ) -> ImportedCircuit:
     """Crop to the scan, label surfaces, and attach the route as the reference line.
 
     ``half_width`` is a constant or one value per ``loop_xy`` point. With the
     source ``sections`` and ``poses``, a ``texture_resolution`` orthophoto of
     the scan becomes the viewer texture, sharper than the heightfield grid.
+    ``texture_renderer(terrain, bounds, resolution)`` replaces that renderer,
+    for sources other than meshes (for example Gaussian splats); it returns
+    an RGB image in [0, 1] whose row zero is ``bounds`` y_min. With
+    ``drivable_track`` all connected drivable ground is on-track (indoor
+    corridors), not just the band around the route.
     """
 
     rows_any = np.nonzero(terrain.scanned.any(axis=1))[0]
@@ -993,6 +1058,7 @@ def build_scan_circuit(
         terrain.scanned[r0:r1, c0:c1],
         origin,
         terrain.cell,
+        blocked=None if terrain.blocked is None else terrain.blocked[r0:r1, c0:c1],
     )
     loop_xy = np.asarray(loop_xy, dtype=np.float64)
     widths = np.broadcast_to(np.asarray(half_width, dtype=np.float64), (loop_xy.shape[0],))
@@ -1000,14 +1066,24 @@ def build_scan_circuit(
     loop, widths = resampled[:, :2], resampled[:, 2]
     baseline = float(cropped.sample(loop).min())
     heights = (cropped.heights - baseline).astype(np.float32)
-    shifted = FusedTerrain(heights, cropped.colors, cropped.scanned, origin, terrain.cell)
+    shifted = FusedTerrain(
+        heights, cropped.colors, cropped.scanned, origin, terrain.cell, blocked=cropped.blocked
+    )
 
     slope = _slope_degrees(shifted)
     r, g, b = (cropped.colors[..., k] for k in range(3))
     labels = np.full(heights.shape, GROUND, dtype=np.uint8)
     labels[slope >= steep_deg] = STEEP
     labels[(g > r + 0.03) & (g > b + 0.03)] = GRASS
-    labels[_band(shifted, loop, widths)] = TRACK
+    band = _band(shifted, loop, widths)
+    if drivable_track:
+        # All connected drivable ground is track, and nothing else: obstacles
+        # inside the route band stay off-track.
+        drive = drivable_mask(shifted, max_slope_deg=max_slope_deg, clearance=0.05)
+        blocked = shifted.blocked if shifted.blocked is not None else np.zeros_like(band)
+        labels[drive | (band & (labels != STEEP) & ~blocked)] = TRACK
+    else:
+        labels[band] = TRACK
     labels[~shifted.scanned] = UNSCANNED
 
     # Scan colours with gentle hillshade so relief reads in the viewer.
@@ -1029,12 +1105,16 @@ def build_scan_circuit(
         )
     )
     browser_albedo = None
-    if sections is not None and poses is not None and texture_resolution > 0:
-        from scipy import ndimage
-
+    photo = None
+    if texture_resolution > 0 and texture_renderer is not None:
+        photo = texture_renderer(cropped, bounds, texture_resolution)
+    elif texture_resolution > 0 and sections is not None and poses is not None:
         photo = render_orthophoto(
             sections, poses, cropped, bounds, resolution=texture_resolution
         )
+    if photo is not None:
+        from scipy import ndimage
+
         # Same light hillshade and unscanned dimming as the grid albedo.
         zoom = ((rows - 1) / (photo.shape[0] - 1), (columns - 1) / (photo.shape[1] - 1))
         grid_rows = np.arange(photo.shape[0]) * zoom[0]

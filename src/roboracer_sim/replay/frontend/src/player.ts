@@ -1,5 +1,6 @@
 import { ChunkCache, ReplayAPI } from "./api";
 import { TelemetryCharts } from "./charts";
+import { interpolateFrame } from "./interpolate";
 import type { ReplayScene } from "./scene";
 import type {
   PlayerFrameDetail,
@@ -97,12 +98,19 @@ export class ReplayPlayer extends EventTarget {
           this.dispatchState();
         }
       }
-      const desired = Math.min(
-        this.manifest.frame_count - 1,
-        Math.floor(this.playbackTime / this.manifest.timestep + 1e-8),
-      );
+      const exact = this.playbackTime / this.manifest.timestep;
+      const desired = Math.min(this.manifest.frame_count - 1, Math.floor(exact + 1e-8));
       if (desired !== this.currentFrame) {
         void this.seek(desired, { setClock: false }).catch((error: unknown) => this.fail(error));
+      }
+      // Blend between the recorded frames around the clock, so motion stays
+      // smooth at any playback speed instead of snapping frame to frame.
+      const before = this.cache?.peek(desired);
+      const after = this.cache?.peek(Math.min(this.manifest.frame_count - 1, desired + 1));
+      if (this.playing && before) {
+        this.scene.showInterpolated(
+          after ? interpolateFrame(before, after, exact - desired) : before,
+        );
       }
     }
     this.scene.render();
@@ -120,7 +128,7 @@ export class ReplayPlayer extends EventTarget {
     if (generation !== this.seekGeneration) return;
     this.currentFrame = bounded;
     if (setClock) this.playbackTime = bounded * this.manifest.timestep;
-    this.scene.update(frame, bounded);
+    this.scene.update(frame, bounded, this.playing);
     const time = bounded * this.manifest.timestep;
     this.charts?.setPlayhead(time);
     const detail: PlayerFrameDetail = { frame, frameIndex: bounded, time };

@@ -3,6 +3,8 @@ import "./styles.css";
 import { ReplayAPI } from "./api";
 import { DepthViewport } from "./depth";
 import { ElevationProfile } from "./elevation";
+import { MapImportDialog } from "./mapimport";
+import { PathEditor } from "./patheditor";
 import { latestPerTrack } from "./runs";
 import { ReplayPlayer } from "./player";
 import { ReplayScene } from "./scene";
@@ -36,6 +38,7 @@ const elements = {
   toggleCheckpoints: required<HTMLInputElement>("toggle-checkpoints"),
   toggleSurface: required<HTMLInputElement>("toggle-surface"),
   toggleFrustum: required<HTMLInputElement>("toggle-frustum"),
+  toggleFollowed: required<HTMLInputElement>("toggle-followed"),
   togglePhoto: required<HTMLInputElement>("toggle-photo"),
   elevationChart: required<HTMLCanvasElement>("elevation-chart"),
   elevationReadout: required<HTMLElement>("elevation-readout"),
@@ -82,6 +85,7 @@ const elements = {
   depthError: required<HTMLParagraphElement>("depth-error"),
   rewardComponents: required<HTMLDListElement>("reward-components"),
   emptyState: required<HTMLDivElement>("empty-state"),
+  addMap: required<HTMLButtonElement>("add-map"),
   refreshRuns: required<HTMLButtonElement>("refresh-runs"),
 };
 
@@ -249,7 +253,10 @@ function updateTelemetry({ frame, frameIndex, time }: PlayerFrameDetail): void {
 }
 
 function updatePlayerState({ playing, speed: playbackSpeed, loop }: PlayerStateDetail): void {
-  elements.playToggle.textContent = playing ? "Ⅱ" : "▶";
+  const icon = document.createElement("span");
+  icon.className = playing ? "pause-icon" : "play-icon";
+  icon.setAttribute("aria-hidden", "true");
+  elements.playToggle.replaceChildren(icon);
   elements.playToggle.setAttribute("aria-label", playing ? "Pause" : "Play");
   elements.playbackSpeed.value = String(playbackSpeed);
   elements.loopToggle.checked = loop;
@@ -342,6 +349,68 @@ async function selectRun(runID: string): Promise<void> {
   }
 }
 
+const mapImport = new MapImportDialog(
+  api,
+  {
+    openButton: elements.addMap,
+    dialog: required<HTMLDialogElement>("map-import"),
+    form: required<HTMLFormElement>("map-import-form"),
+    file: required<HTMLInputElement>("map-import-file"),
+    name: required<HTMLInputElement>("map-import-name"),
+    up: required<HTMLSelectElement>("map-import-up"),
+    units: required<HTMLSelectElement>("map-import-units"),
+    route: required<HTMLSelectElement>("map-import-route"),
+    submit: required<HTMLButtonElement>("map-import-submit"),
+    cancel: required<HTMLButtonElement>("map-import-cancel"),
+    status: required<HTMLElement>("map-import-status"),
+    bar: required<HTMLProgressElement>("map-import-bar"),
+    result: required<HTMLElement>("map-import-result"),
+  },
+  (job) => {
+    // Open the new map's preview run in the replay list.
+    if (job.run_id) history.replaceState(null, "", `?run=${encodeURIComponent(job.run_id)}`);
+    elements.trackFilter.value = job.track_id ?? "";
+    void refreshRuns();
+  },
+);
+
+const pathEditor = new PathEditor(
+  api,
+  scene,
+  {
+    panel: required<HTMLElement>("path-panel"),
+    close: required<HTMLButtonElement>("path-close"),
+    count: required<HTMLElement>("path-count"),
+    length: required<HTMLElement>("path-length"),
+    countRange: required<HTMLInputElement>("path-count-range"),
+    countInput: required<HTMLInputElement>("path-count-input"),
+    name: required<HTMLInputElement>("path-name"),
+    kind: required<HTMLSelectElement>("path-kind"),
+    overwrite: required<HTMLInputElement>("path-overwrite"),
+    save: required<HTMLButtonElement>("path-save"),
+    status: required<HTMLElement>("path-status"),
+    savedCount: required<HTMLElement>("path-saved-count"),
+    savedList: required<HTMLUListElement>("path-saved-list"),
+    reset: required<HTMLButtonElement>("path-reset"),
+    done: required<HTMLButtonElement>("path-done"),
+  },
+  // Editing pauses playback so the car stays put.
+  () => player.pause(),
+);
+// Double-click the centre line to edit it.
+scene.onReferenceDoubleClick = () => {
+  if (player.manifest) pathEditor.open(player.manifest.track.id);
+};
+player.addEventListener("loaded", () => pathEditor.close());
+
+async function detectImports(): Promise<void> {
+  try {
+    mapImport.setAvailable(Boolean((await api.health()).imports));
+  } catch {
+    mapImport.setAvailable(false);
+  }
+}
+
 async function refreshRuns(): Promise<void> {
   setStatus("Discovering runs", "");
   try {
@@ -383,6 +452,8 @@ player.addEventListener("loaded", (event) => {
     [elements.toggleCheckpoints, "checkpoints"],
     [elements.toggleSurface, "surface"],
     [elements.toggleFrustum, "frustum"],
+  [elements.toggleFollowed, "followed"],
+    [elements.toggleFollowed, "followed"],
   ] as const;
   for (const [input, overlay] of overlays) scene.setOverlay(overlay, input.checked);
 });
@@ -448,6 +519,10 @@ elements.togglePhoto.addEventListener("change", () => {
 });
 
 document.addEventListener("keydown", (event) => {
+  if (event.code === "Escape" && pathEditor.active) {
+    pathEditor.close();
+    return;
+  }
   if (["INPUT", "SELECT", "BUTTON"].includes(document.activeElement?.tagName ?? "")) return;
   if (event.code === "Space") { event.preventDefault(); player.playPause(); }
   if (event.code === "ArrowLeft") { event.preventDefault(); player.step(-1); }
@@ -460,4 +535,5 @@ window.addEventListener("beforeunload", () => {
   elevation.destroy();
 });
 
+void detectImports();
 void refreshRuns();

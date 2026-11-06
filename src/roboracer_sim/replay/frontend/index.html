@@ -17,6 +17,7 @@
         <label><span>Map</span><select id="track-filter" aria-label="Filter rollouts by map"><option value="">All maps</option></select></label>
         <label class="rollout-label"><span>Historical rollout</span><select id="rollout-select" aria-label="Select a historical rollout"><option>Loading completed rollouts…</option></select></label>
         <button id="download-run" class="quiet-button" type="button" disabled>Download run</button>
+        <button id="add-map" class="accent-button" type="button" hidden title="Turn an .obj mesh into a custom map">+ Add Custom Map</button>
       </div>
       <div class="connection-status" role="status" aria-live="polite">
         <span id="status-light" class="status-light"></span><span id="status-text">Connecting</span>
@@ -25,9 +26,26 @@
 
     <main class="workspace">
       <section class="stage" aria-label="3D race replay">
-        <canvas id="viewport" tabindex="0" title="Chase and orbit: drag to rotate, right-drag to pan, scroll to zoom" aria-label="Interactive 3D race view. In chase and orbit modes, drag to rotate, right-drag to pan, and scroll to zoom."></canvas>
+        <canvas id="viewport" tabindex="0" title="Chase and orbit: drag to rotate, right-drag to pan, scroll to zoom. Double-click the centre line to edit it." aria-label="Interactive 3D race view. In chase and orbit modes, drag to rotate, right-drag to pan, and scroll to zoom."></canvas>
         <div class="stage-gradient" aria-hidden="true"></div>
         <div class="stage-heading"><p id="track-kicker">NO RUN SELECTED</p><h1 id="run-title">Waiting for a completed rollout</h1></div>
+        <aside id="path-panel" class="path-panel" hidden aria-labelledby="path-panel-title">
+          <header><div><p>PATH EDITOR</p><h2 id="path-panel-title">Edit waypoints</h2></div><button id="path-close" type="button" class="icon-button" aria-label="Exit path editing" title="Exit (Esc)">✕</button></header>
+          <p class="path-stats"><strong id="path-count">0</strong> waypoints · <strong id="path-length">0</strong> m lap</p>
+          <div class="field"><span>Waypoints across the path</span>
+            <div class="path-count-row"><input id="path-count-range" type="range" min="4" max="400" step="1" aria-label="Number of waypoints" /><input id="path-count-input" type="number" min="3" max="2000" step="1" aria-label="Number of waypoints" /></div>
+          </div>
+          <ul class="path-help"><li><b>Drag</b> a waypoint to move it</li><li><b>Double-click</b> a waypoint to delete it</li><li><b>Double-click</b> the path to add a waypoint</li></ul>
+          <div class="path-save">
+            <label class="field"><span>Save as</span><input id="path-name" type="text" maxlength="64" placeholder="e.g. fast_line" autocomplete="off" /></label>
+            <label class="field"><span>Type</span><select id="path-kind"><option value="raceline">Raceline</option><option value="centerline">Centerline</option></select></label>
+            <label class="path-check"><input id="path-overwrite" type="checkbox" /> Replace a saved path with this name</label>
+            <button id="path-save" type="button" class="accent-button">Save path</button>
+            <p id="path-status" class="import-status" role="status" aria-live="polite"></p>
+          </div>
+          <details class="path-saved"><summary>Quick Load Recent Saved Paths <span id="path-saved-count"></span></summary><ul id="path-saved-list"></ul></details>
+          <footer><button id="path-reset" type="button" class="quiet-button" title="Start again from the run's centre line">Reset</button><button id="path-done" type="button" class="accent-button">Done</button></footer>
+        </aside>
         <div class="view-toolbar" aria-label="Scene controls">
           <label>Camera<select id="camera-mode"><option value="chase">Chase · interactive</option><option value="driver">Driver</option><option value="orbit">Orbit</option><option value="top">Top-down</option></select></label>
           <label title="How much of the car's driven path to draw behind it, as a share of the whole run (0 = off)">Trail<input id="trail-length" type="range" min="0" max="100" value="35" /></label>
@@ -35,6 +53,7 @@
             <summary>Overlays</summary>
             <div>
               <label><input id="toggle-reference" type="checkbox" checked /> Reference line</label>
+              <label title="The path the policy followed, such as a saved raceline"><input id="toggle-followed" type="checkbox" checked /> <span class="followed-swatch" aria-hidden="true"></span>Followed path</label>
               <label><input id="toggle-checkpoints" type="checkbox" checked /> Checkpoints</label>
               <label><input id="toggle-surface" type="checkbox" /> Surface</label>
               <label><input id="toggle-frustum" type="checkbox" /> Sensor frustum</label>
@@ -51,7 +70,7 @@
           <div class="transport" aria-label="Playback controls">
             <button id="restart" type="button" title="Restart" aria-label="Restart">↺</button>
             <button id="step-back" type="button" title="Step backward" aria-label="Step backward">−1</button>
-            <button id="play-toggle" class="play-button" type="button" title="Play or pause" aria-label="Pause">Ⅱ</button>
+            <button id="play-toggle" class="play-button" type="button" title="Play or pause" aria-label="Pause"><span class="pause-icon" aria-hidden="true"></span></button>
             <button id="step-forward" type="button" title="Step forward" aria-label="Step forward">+1</button>
             <output id="time-current">00:00.00</output>
             <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Replay timeline" />
@@ -110,6 +129,22 @@
         <details class="reward-breakdown"><summary>Reward components</summary><dl id="reward-components"><div><dt>Total</dt><dd>—</dd></div></dl></details>
       </aside>
     </main>
+    <dialog id="map-import" class="map-import" aria-labelledby="map-import-title">
+      <form id="map-import-form" method="dialog">
+        <header><h2 id="map-import-title">Add a custom map</h2><p>Turn one coloured <code>.obj</code> mesh into a drivable map with an elevation map and photorealistic terrain.</p></header>
+        <label class="field file-field"><span>Mesh file</span><input id="map-import-file" type="file" accept=".obj" required /></label>
+        <label class="field"><span>Map name</span><input id="map-import-name" type="text" maxlength="64" placeholder="e.g. pump_track" autocomplete="off" /></label>
+        <div class="field-row">
+          <label class="field"><span>Up axis</span><select id="map-import-up"><option value="y">Y-up (ZED, Blender)</option><option value="z">Z-up</option></select></label>
+          <label class="field"><span>Units</span><select id="map-import-units"><option value="m">Metres</option><option value="cm">Centimetres</option><option value="mm">Millimetres</option></select></label>
+        </div>
+        <label class="field"><span>Route</span><select id="map-import-route"><option value="auto">Automatic</option><option value="path-colour">Follow a distinct grey path</option><option value="drivable">Largest drivable loop</option></select></label>
+        <progress id="map-import-bar" max="1" value="0" hidden></progress>
+        <p id="map-import-status" class="import-status" role="status" aria-live="polite"></p>
+        <p id="map-import-result" class="import-result"></p>
+        <footer><button id="map-import-cancel" type="button" class="quiet-button">Close</button><button id="map-import-submit" type="submit" class="accent-button">Create map</button></footer>
+      </form>
+    </dialog>
     <div id="empty-state" class="empty-state" hidden><strong>No completed rollouts yet</strong><p>Record and finalize a simulation run, then refresh this page.</p><button id="refresh-runs" type="button">Refresh</button></div>
     <script type="module" src="/src/bootstrap.ts"></script>
   </body>

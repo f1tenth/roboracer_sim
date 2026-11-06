@@ -73,6 +73,7 @@ function createPlayer(chunkResponse: Promise<ReplayChunk> = Promise.resolve(chun
     configure: vi.fn(),
     ingestChunk: vi.fn(),
     update: vi.fn(),
+    showInterpolated: vi.fn(),
     render: vi.fn(),
   } as unknown as ReplayScene;
   const player = new ReplayPlayer(api, scene);
@@ -97,11 +98,31 @@ describe("ReplayPlayer browser runtime", () => {
     expect(player.playing).toBe(true);
     expect(player.speed).toBe(1);
     expect(player.loop).toBe(false);
-    expect(scene.update).toHaveBeenCalledWith(expect.objectContaining({ position: [0, 0, 0] }), 0);
+    expect(scene.update).toHaveBeenCalledWith(
+      expect.objectContaining({ position: [0, 0, 0] }),
+      0,
+      expect.any(Boolean),
+    );
 
     runAnimation(performance.now() + 1_000);
     await vi.waitFor(() => expect(player.currentFrame).toBe(2));
     expect(player.playing).toBe(false);
+    player.dispose();
+  });
+
+  it("poses the car once per rendered frame, blended between recorded frames", async () => {
+    const { player, scene, runAnimation } = createPlayer();
+    await player.load("runtime-run");
+    const start = performance.now() + 10;
+    runAnimation(start);
+    vi.mocked(scene.showInterpolated).mockClear();
+    runAnimation(start + 50);
+    expect(scene.showInterpolated).toHaveBeenCalledTimes(1);
+    const shown = vi.mocked(scene.showInterpolated).mock.calls[0]?.[0];
+    // Between frames 0 (x=0) and 1 (x=1): blended, not snapped to either.
+    const x = (shown?.position as number[])[0] ?? 0;
+    expect(x).toBeGreaterThan(0.4);
+    expect(x).toBeLessThan(1);
     player.dispose();
   });
 
@@ -121,6 +142,7 @@ describe("ReplayPlayer browser runtime", () => {
     expect(scene.update).toHaveBeenCalledWith(
       expect.objectContaining({ position: [0, 0, 0] }),
       0,
+      expect.any(Boolean),
     );
     expect(player.playing).toBe(true);
     player.dispose();

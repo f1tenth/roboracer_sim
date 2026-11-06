@@ -2,12 +2,15 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
+import { WheelSpinSmoother } from "./interpolate";
+import { PathEditLayer } from "./pathlayer";
 import {
   applyMujocoPose,
   mujocoDirectionToThree,
   mujocoPositionToThree,
 } from "./coordinates";
 import type {
+  CheckpointMarker,
   FrameValue,
   ReplayChunk,
   ReplayFrame,
@@ -18,7 +21,7 @@ import type {
 import type { ReplayAPI } from "./api";
 
 type CameraMode = "chase" | "driver" | "orbit" | "top";
-type OverlayName = "reference" | "checkpoints" | "surface" | "frustum";
+type OverlayName = "reference" | "checkpoints" | "surface" | "frustum" | "followed";
 
 const CAR_GREEN = new THREE.Color("#c6ff3d");
 const OFFROAD_AMBER = new THREE.Color("#ffb84a");
@@ -403,6 +406,55 @@ export function replayAssetURL(
   return api.assetURL(manifest.run_id, path, version);
 }
 
+/**
+ * A thin timing line painted across the road where a checkpoint gate stands.
+ *
+ * Gate metadata gives the gate's centre, which sits `half_height` above the
+ * road. The line drops to road level along the gate's up axis and spans
+ * `half_width` either side along its lateral axis, so it follows banking.
+ * Older metadata without axes falls back to world-up and the horizontal
+ * perpendicular of the gate normal.
+ */
+export function gateLineGeometry(
+  checkpoint: CheckpointMarker,
+  thickness = 0.08,
+  lift = 0.02,
+): THREE.BufferGeometry | null {
+  if (Array.isArray(checkpoint) || checkpoint.half_width === undefined) return null;
+  const vector = (value: number[] | undefined) =>
+    value && value.length >= 3 ? new THREE.Vector3(value[0], value[1], value[2]) : null;
+  const centre = vector(checkpoint.position);
+  if (!centre) return null;
+  const up = (vector(checkpoint.up_axis) ?? new THREE.Vector3(0, 0, 1)).normalize();
+  let lateral = vector(checkpoint.lateral_axis);
+  if (!lateral) {
+    const normal = vector(checkpoint.normal);
+    if (!normal) return null;
+    lateral = new THREE.Vector3().crossVectors(up, normal);
+  }
+  if (lateral.lengthSq() < 1e-12) return null;
+  lateral.normalize();
+  const along = new THREE.Vector3().crossVectors(lateral, up).normalize();
+  const base = centre.clone().addScaledVector(up, lift - (checkpoint.half_height ?? 0));
+  const halfWidth = checkpoint.half_width;
+  const corners = [
+    [-halfWidth, -thickness / 2],
+    [halfWidth, -thickness / 2],
+    [halfWidth, thickness / 2],
+    [-halfWidth, thickness / 2],
+  ].map(([across, ahead]) => {
+    const point = base.clone()
+      .addScaledVector(lateral as THREE.Vector3, across ?? 0)
+      .addScaledVector(along, ahead ?? 0);
+    return mujocoPositionToThree([point.x, point.y, point.z]);
+  });
+  const positions = new Float32Array(corners.flatMap((point) => [point.x, point.y, point.z]));
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geometry.setIndex([0, 1, 2, 0, 2, 3]);
+  return geometry;
+}
+
 function lineFromMujocoPoints(
   points: number[][] | undefined,
   color: THREE.ColorRepresentation,
@@ -530,10 +582,14 @@ export class ReplayScene {
   private readonly vehicle = makeDefaultCar();
   private readonly sensorFrustum = makeSensorFrustum();
   private readonly checkpointGroup = new THREE.Group();
+  // Magenta, so it never reads as the lime followed path; drawn over the
+  // terrain so photo or banked surfaces cannot hide it.
   private readonly trailMaterial = new THREE.LineBasicMaterial({
-    color: "#c6ff3d",
+    color: "#ff4fd8",
     transparent: true,
-    opacity: 0.62,
+    opacity: 0.9,
+    depthTest: false,
+    toneMapped: false,
   });
   private readonly trail: THREE.Line;
   private readonly resizeObserver: ResizeObserver;
@@ -547,6 +603,7 @@ export class ReplayScene {
   private trailPositions = new Float32Array(0);
   private trailLoaded = new Uint8Array(0);
   private trailLengthPercent = 35;
+  private currentFrameIndex = 0;
   private frameCount = 0;
   private manifest: RolloutManifest | null = null;
   private api: ReplayAPI | null = null;
@@ -555,13 +612,20 @@ export class ReplayScene {
   private chaseInitialized = false;
   private chaseControlActive = false;
   private photoTerrain = true;
+  private readonly wheelSpin = new WheelSpinSmoother();
   /** Called with the reference line's MuJoCo points whenever guides change. */
   onReferenceLine: ((points: number[][] | null) => void) | null = null;
+  /** Called when the reference line is double-clicked (outside edit mode). */
+  onReferenceDoubleClick: (() => void) | null = null;
+  private referencePoints: number[][] | null = null;
+  private pathEdit: PathEditLayer | null = null;
+  private followedPath: THREE.LineLoop | null = null;
   private readonly overlayVisibility: Record<OverlayName, boolean> = {
     reference: true,
     checkpoints: true,
     surface: false,
     frustum: false,
+    followed: true,
   };
 
   constructor(private readonly canvas: HTMLCanvasElement) {
@@ -588,6 +652,7 @@ export class ReplayScene {
     this.orbit.addEventListener("start", this.handleControlStart);
     this.orbit.addEventListener("change", this.handleControlChange);
     this.orbit.addEventListener("end", this.handleControlEnd);
+    canvas.addEventListener("dblclick", this.handleReferenceDoubleClick);
 
     this.scene.add(new THREE.HemisphereLight("#d9ecdf", "#1d281e", 1.6));
     const sun = new THREE.DirectionalLight("#fff4dd", 2.1);
@@ -620,6 +685,7 @@ export class ReplayScene {
     this.scene.add(this.vehicle);
     this.scene.add(this.checkpointGroup);
     this.trail = new THREE.Line(this.trailGeometry, this.trailMaterial);
+    this.trail.renderOrder = 5;
     this.scene.add(this.trail);
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(canvas);
@@ -644,6 +710,7 @@ export class ReplayScene {
   configure(manifest: RolloutManifest, api: ReplayAPI): void {
     this.manifest = manifest;
     this.api = api;
+    this.configureFollowedPath(manifest);
     this.currentFrame = null;
     this.chaseCameraOffset.copy(DEFAULT_CHASE_CAMERA_OFFSET);
     this.chaseTargetOffset.copy(DEFAULT_CHASE_TARGET_OFFSET);
@@ -657,6 +724,7 @@ export class ReplayScene {
     this.trailGeometry.setAttribute("position", new THREE.BufferAttribute(this.trailPositions, 3));
     this.trail.geometry = this.trailGeometry;
     this.trailGeometry.setDrawRange(0, 0);
+    this.currentFrameIndex = 0;
 
     const viewer = viewerConfig(manifest);
     const observation = manifest.config.observation
@@ -685,7 +753,7 @@ export class ReplayScene {
 
   private configureGuides(
     reference: number[][] | undefined,
-    checkpoints: Array<number[] | { position: number[] }> = [],
+    checkpoints: CheckpointMarker[] = [],
   ): void {
     if (this.referenceLine) {
       this.scene.remove(this.referenceLine);
@@ -701,6 +769,21 @@ export class ReplayScene {
       this.scene.add(this.referenceLine);
     }
     for (const checkpoint of checkpoints) {
+      const line = gateLineGeometry(checkpoint);
+      if (line) {
+        const material = new THREE.MeshBasicMaterial({
+          color: "#ffb84a",
+          transparent: true,
+          opacity: 0.9,
+          side: THREE.DoubleSide,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
+        });
+        this.checkpointGroup.add(new THREE.Mesh(line, material));
+        continue;
+      }
+      // Bare points (older metadata): a small ring just above the point.
       const point = Array.isArray(checkpoint) ? checkpoint : checkpoint.position;
       const marker = new THREE.Mesh(
         new THREE.TorusGeometry(0.34, 0.025, 8, 28),
@@ -712,7 +795,8 @@ export class ReplayScene {
       this.checkpointGroup.add(marker);
     }
     this.checkpointGroup.visible = this.overlayVisibility.checkpoints;
-    this.onReferenceLine?.(reference && reference.length ? reference : null);
+    this.referencePoints = reference && reference.length ? reference : null;
+    this.onReferenceLine?.(this.referencePoints);
   }
 
   private async loadAssets(viewer: ViewerConfig): Promise<void> {
@@ -751,7 +835,7 @@ export class ReplayScene {
       if (!response.ok) throw new Error(`Could not load track metadata (${response.status})`);
       const metadata = await response.json() as {
         reference_line?: number[][];
-        checkpoints?: Array<number[] | { position: number[] }>;
+        checkpoints?: CheckpointMarker[];
       };
       if (generation !== this.assetGeneration) return;
       this.configureGuides(metadata.reference_line, metadata.checkpoints);
@@ -851,26 +935,55 @@ export class ReplayScene {
     });
     const attribute = this.trailGeometry.getAttribute("position");
     if (attribute) attribute.needsUpdate = true;
+    this.updateTrailRange();
   }
 
-  update(frame: ReplayFrame, frameIndex: number): void {
-    this.currentFrame = frame;
+  /** Pose the car (and its joints) from a frame; wheel spin can be smoothed. */
+  private applyVehiclePose(frame: ReplayFrame, smoothWheels: boolean): void {
     const qpos = vector(frame.qpos);
     const position = vector(frame.position) ?? qpos?.slice(0, 3) ?? [0, 0, 0];
     const orientation = vector(frame.orientation ?? frame.quaternion)
       ?? qpos?.slice(3, 7)
       ?? [1, 0, 0, 0];
     applyMujocoPose(this.vehicle, position, orientation);
-    if (this.vehicleJoints) applyVehicleJoints(this.vehicleJoints, frame);
+    if (!this.vehicleJoints) return;
+    const wheels = vector(frame.wheel_angles);
+    const posed = wheels
+      ? { ...frame, wheel_angles: this.wheelSpin.next(wheels, smoothWheels) }
+      : frame;
+    applyVehicleJoints(this.vehicleJoints, posed);
+  }
+
+  /**
+   * Show a pose blended between recorded frames during playback. Telemetry,
+   * colour, and the trail still follow whole frames through `update`.
+   */
+  showInterpolated(frame: ReplayFrame): void {
+    this.applyVehiclePose(frame, true);
+    this.updateCamera();
+  }
+
+  update(frame: ReplayFrame, frameIndex: number, playing = false): void {
+    this.currentFrame = frame;
+    this.currentFrameIndex = frameIndex;
+    // While playing, `showInterpolated` poses the car and camera once per
+    // rendered frame. Posing here too would add an extra camera easing step
+    // only on ticks that cross a recorded frame, which judders at 1x.
+    if (!playing) this.applyVehiclePose(frame, false);
     const bodyMaterial = this.vehicle.userData.bodyMaterial as THREE.MeshStandardMaterial;
     bodyMaterial.color.copy(
       frameBoolean(frame.offroad ?? frame.off_track) ? OFFROAD_AMBER : CAR_GREEN,
     );
+    this.updateTrailRange();
+    if (!playing) this.updateCamera();
+  }
+
+  private updateTrailRange(): void {
+    const frameIndex = this.currentFrameIndex;
     const span = Math.floor(this.frameCount * this.trailLengthPercent / 100);
     const requestedStart = Math.max(0, frameIndex - span);
     const start = contiguousTrailStart(this.trailLoaded, frameIndex, requestedStart);
-    this.trailGeometry.setDrawRange(start, Math.max(0, frameIndex - start + 1));
-    this.updateCamera();
+    this.trailGeometry.setDrawRange(start, span > 0 ? Math.max(0, frameIndex - start + 1) : 0);
   }
 
   private updateCamera(): void {
@@ -976,7 +1089,92 @@ export class ReplayScene {
 
   setTrailLength(percent: number): void {
     this.trailLengthPercent = Math.max(0, Math.min(100, percent || 0));
+    // Redraw now so the slider also works while paused.
+    this.updateTrailRange();
   }
+
+  /**
+   * Draw the path the policy actually followed (for example a saved raceline)
+   * when the run records one that differs from the track's reference line.
+   */
+  private configureFollowedPath(manifest: RolloutManifest): void {
+    if (this.followedPath) {
+      this.scene.remove(this.followedPath);
+      this.followedPath.geometry.dispose();
+      (this.followedPath.material as THREE.Material).dispose();
+      this.followedPath = null;
+    }
+    const planned = manifest.policy?.planned_path as
+      | { formula?: string; points?: number[][] }
+      | undefined;
+    if (!planned?.points || planned.formula === "track_reference_line") return;
+    this.followedPath = lineFromMujocoPoints(planned.points, "#c6ff3d", 0.95);
+    if (!this.followedPath) return;
+    (this.followedPath.material as THREE.LineBasicMaterial).toneMapped = false;
+    this.followedPath.position.y += 0.02;
+    this.followedPath.visible = this.overlayVisibility.followed;
+    this.scene.add(this.followedPath);
+  }
+
+  /** Whether the loaded run recorded a followed path of its own. */
+  get hasFollowedPath(): boolean {
+    return this.followedPath !== null;
+  }
+
+  /** Reference line points (MuJoCo coordinates) of the loaded run, if any. */
+  get reference(): number[][] | null {
+    return this.referencePoints;
+  }
+
+  get editingPath(): boolean {
+    return this.pathEdit !== null;
+  }
+
+  /** Start editing a waypoint path, by default the reference line. */
+  startPathEdit(
+    points: number[][] | null,
+    onChange: (points: number[][]) => void,
+  ): PathEditLayer | null {
+    this.stopPathEdit();
+    const source = points ?? this.referencePoints;
+    if (!source || source.length < 3) return null;
+    if (this.referenceLine) this.referenceLine.visible = false;
+    this.pathEdit = new PathEditLayer(
+      {
+        scene: this.scene,
+        camera: this.camera,
+        canvas: this.renderer.domElement,
+        controls: this.orbit,
+        terrain: () => this.trackAsset,
+      },
+      source,
+      onChange,
+    );
+    return this.pathEdit;
+  }
+
+  stopPathEdit(): void {
+    this.pathEdit?.dispose();
+    this.pathEdit = null;
+    if (this.referenceLine) this.referenceLine.visible = this.overlayVisibility.reference;
+  }
+
+  private readonly handleReferenceDoubleClick = (event: MouseEvent): void => {
+    if (this.pathEdit || !this.referenceLine?.visible || !this.onReferenceDoubleClick) return;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const pointer = new THREE.Vector2(
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      -((event.clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(pointer, this.camera);
+    // A generous pick radius that grows with distance from the camera.
+    const distance = this.camera.position.distanceTo(this.vehicle.position);
+    raycaster.params.Line = { threshold: Math.max(0.15, distance * 0.02) };
+    if (raycaster.intersectObject(this.referenceLine, false).length) {
+      this.onReferenceDoubleClick();
+    }
+  };
 
   /** Switch terrain between the photo texture and per-cell colours. */
   setPhotoTerrain(enabled: boolean): void {
@@ -990,6 +1188,7 @@ export class ReplayScene {
     if (name === "checkpoints") this.checkpointGroup.visible = visible;
     if (name === "surface" && this.surfaceOverlay) this.surfaceOverlay.visible = visible;
     if (name === "frustum") this.sensorFrustum.visible = visible;
+    if (name === "followed" && this.followedPath) this.followedPath.visible = visible;
   }
 
   render(): void {
@@ -1004,6 +1203,8 @@ export class ReplayScene {
     this.orbit.removeEventListener("start", this.handleControlStart);
     this.orbit.removeEventListener("change", this.handleControlChange);
     this.orbit.removeEventListener("end", this.handleControlEnd);
+    this.renderer.domElement.removeEventListener("dblclick", this.handleReferenceDoubleClick);
+    this.stopPathEdit();
     this.orbit.dispose();
     disposeObjectResources(this.scene);
     this.renderer.dispose();

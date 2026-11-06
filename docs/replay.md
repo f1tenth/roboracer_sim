@@ -57,7 +57,7 @@ uv run roboracer-viewer --root artifacts/rollouts
 ```
 
 The local defaults are `127.0.0.1:8765`. The container explicitly binds
-`0.0.0.0:8000`, matching its exposed and published port. The REST surface is
+`0.0.0.0:8000`, matching its exposed and published port. Replay endpoints are
 read-only:
 
 | Endpoint | Purpose |
@@ -131,8 +131,58 @@ uv run roboracer-viewer prune --root artifacts/rollouts --keep 5        # list o
 uv run roboracer-viewer prune --root artifacts/rollouts --keep 5 --yes  # delete
 ```
 
+## Adding a custom map from the browser
+
+When the server listens on loopback (the default `127.0.0.1`), the top bar
+shows **+ Add Custom Map**. In the pop-up:
+
+1. Choose a coloured `.obj` mesh. The map name is filled in from the file
+   name and can be edited.
+2. Choose the up axis, units, and route mode.
+3. Press **Create map**. A progress bar follows the upload and each
+   `roboracer-add-map` stage.
+4. When it finishes, the new map opens in the viewer with the car at the start
+   line. The pop-up shows the `--track <name>` to use in examples.
+
+Uploads are at most 1 GiB and are converted one at a time in a separate
+process. Network-facing servers (for example the container's `0.0.0.0`)
+disable the panel unless started with `--allow-imports`; `--no-imports`
+disables it everywhere.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/maps/import?name=…&up=y\|z&units=m\|cm\|mm&route=auto\|path-colour\|drivable&unique=true` | upload the raw `.obj` body and start a job |
+| `GET /api/maps/import/{job_id}` | job stage and progress |
+| `GET /api/maps` | custom maps and their latest run |
+| `POST /api/maps/{track_id}/preview` | record a map-preview run |
+
+## Editing a raceline or centre line
+
+**Double-click the centre line** in the 3D view to start editing it. Playback
+pauses and a **Path editor** panel opens on the left:
+
+- **Waypoints across the path** respaces the loop to that many evenly spaced
+  waypoints along a smooth curve through the current shape. Editing starts at
+  about one waypoint per 2 m, between 12 and 150.
+- **Drag** a waypoint to move it. It follows the terrain surface.
+- **Double-click** a waypoint to delete it, or the path between waypoints to
+  insert one.
+- **Save as** stores the loop with a name, as a *Raceline* or *Centerline*,
+  for the run's track. Saved paths can be reopened from the panel.
+- **Done** or `Esc` leaves edit mode; **Reset to centre line** starts over.
+
+Paths are saved as `~/.local/share/roboracer_sim/paths/<track>/<name>.csv`
+(`x,y,z` rows; `ROBORACER_SIM_PATH_DIR` overrides the folder) with a JSON
+summary. That is the same format `roboracer-add-map --route` reads.
+Saving is available on local servers (the same rule as map uploads):
+`POST /api/tracks/{track}/paths`, `GET /api/tracks/{track}/paths`, and
+`GET /api/tracks/{track}/paths/{name}`.
+
 ## Scene and telemetry extras
 
+- **Smooth playback** blends the car's pose between recorded frames on every
+  rendered frame. Wheel spin shown on screen is limited to a steady rate per
+  rendered frame, so 2× and 4× playback stay smooth instead of strobing.
 - **Trail** (scene toolbar slider) draws the car's driven path behind it, as
   a share of the whole run; 0 hides it.
 - **Photorealistic terrain** (scene toolbar switch, on by default and remembered per

@@ -86,7 +86,11 @@ def test_discovery_metadata_chunk_and_asset_endpoints(tmp_path):
     make_run(tmp_path)
     client = ASGIClient(create_app(store=RolloutStore(tmp_path)))
 
-    assert client.get("/api/health").json() == {"status": "ok", "read_only": True}
+    assert client.get("/api/health").json() == {
+        "status": "ok",
+        "read_only": True,
+        "imports": False,
+    }
     listing = client.get("/api/runs").json()
     assert listing["total"] == 1
     assert listing["runs"][0]["run_id"] == "api-run"

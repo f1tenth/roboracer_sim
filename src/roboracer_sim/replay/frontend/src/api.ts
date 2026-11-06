@@ -1,10 +1,15 @@
 import type {
+  ImportJob,
+  ImportOptions,
+  CustomMap,
   ReplayChunk,
+  SavedPath,
   ReplayDepthChunk,
   ReplayFrame,
   RolloutManifest,
   RolloutSummary,
   RunDiscovery,
+  ServerHealth,
 } from "./types";
 
 interface RunListResponse {
@@ -37,6 +42,93 @@ export class ReplayAPI {
       throw new Error(detail);
     }
     return response.json() as Promise<T>;
+  }
+
+  health(): Promise<ServerHealth> {
+    return this.request("/health");
+  }
+
+  /** Upload one OBJ mesh as a raw body; resolves with the queued import job. */
+  importMap(
+    file: Blob,
+    options: ImportOptions,
+    onUpload?: (fraction: number) => void,
+  ): Promise<ImportJob> {
+    const query = new URLSearchParams({
+      name: options.name,
+      up: options.up,
+      units: options.units,
+      route: options.route,
+      overwrite: String(Boolean(options.overwrite)),
+      unique: String(Boolean(options.unique)),
+    });
+    return new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open("POST", `${this.baseURL}/maps/import?${query.toString()}`);
+      request.setRequestHeader("Content-Type", "application/octet-stream");
+      request.upload.onprogress = (event) => {
+        if (event.lengthComputable) onUpload?.(event.loaded / event.total);
+      };
+      request.onload = () => {
+        let body: unknown = null;
+        try {
+          body = JSON.parse(request.responseText);
+        } catch {
+          // Fall through to the status-based error below.
+        }
+        if (request.status >= 200 && request.status < 300) resolve(body as ImportJob);
+        else {
+          const detail = (body as { detail?: unknown } | null)?.detail;
+          reject(new Error(typeof detail === "string" ? detail : `Upload failed (${request.status})`));
+        }
+      };
+      request.onerror = () => reject(new Error("Upload failed: the server is unreachable"));
+      request.send(file);
+    });
+  }
+
+  async listPaths(trackID: string): Promise<SavedPath[]> {
+    return (await this.request<{ paths: SavedPath[] }>(
+      `/tracks/${encodeURIComponent(trackID)}/paths`,
+    )).paths;
+  }
+
+  async loadPath(trackID: string, name: string): Promise<number[][]> {
+    return (await this.request<{ points: number[][] }>(
+      `/tracks/${encodeURIComponent(trackID)}/paths/${encodeURIComponent(name)}`,
+    )).points;
+  }
+
+  async savePath(
+    trackID: string,
+    body: { name: string; kind: string; points: number[][]; overwrite: boolean },
+  ): Promise<SavedPath> {
+    const response = await fetch(`${this.baseURL}/tracks/${encodeURIComponent(trackID)}/paths`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(body),
+    });
+    const result = (await response.json().catch(() => ({}))) as SavedPath & { detail?: string };
+    if (!response.ok) throw new Error(result.detail ?? `Save failed (${response.status})`);
+    return result;
+  }
+
+  async listMaps(): Promise<CustomMap[]> {
+    return (await this.request<{ maps: CustomMap[] }>("/maps")).maps;
+  }
+
+  /** Record a map-preview run for a custom map and return its run ID. */
+  async previewMap(trackID: string): Promise<string> {
+    const response = await fetch(
+      `${this.baseURL}/maps/${encodeURIComponent(trackID)}/preview`,
+      { method: "POST", headers: { Accept: "application/json" } },
+    );
+    if (!response.ok) throw new Error(`Could not load ${trackID} (${response.status})`);
+    return ((await response.json()) as { run_id: string }).run_id;
+  }
+
+  importStatus(jobID: string): Promise<ImportJob> {
+    return this.request(`/maps/import/${encodeURIComponent(jobID)}`);
   }
 
   listRuns(trackID = ""): Promise<RunListResponse> {
@@ -206,6 +298,20 @@ export class ChunkCache {
       });
     this.inflight.set(index, { controller, promise });
     return promise;
+  }
+
+  /** The frame if its chunk is already loaded, without fetching. */
+  peek(frameIndex: number): ReplayFrame | null {
+    const descriptor = this.descriptorForFrame(frameIndex);
+    const chunk = descriptor ? this.cache.get(descriptor.index) : undefined;
+    if (!chunk) return null;
+    const localIndex = frameIndex - chunk.start;
+    const result: ReplayFrame = {};
+    for (const [name, values] of Object.entries(chunk.fields)) {
+      const value = values[localIndex];
+      if (value !== undefined) result[name] = value;
+    }
+    return result;
   }
 
   async frame(frameIndex: number): Promise<ReplayFrame> {

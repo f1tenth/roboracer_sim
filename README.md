@@ -206,11 +206,49 @@ high-resolution aerial-photo texture for the viewer. Load one by path, or set
 uv run python examples/run_pure_pursuit.py --track assets/tracks/red_bull_ring --duration-seconds 240
 ```
 
+### Your own map, step by step
+
+1. **Import a map** from a coloured `.obj` (for example a ZED scan) or a
+   Gaussian-splat capture (USD folder or 3DGS `.ply`; needs `uv sync --extra splat`):
+
+   ```bash
+   uv run roboracer-add-map ~/scans/mesh.obj --name my_map      # ZED/Blender meshes are Y-up
+   uv run roboracer-add-map ~/scans/hallway --name hallway      # USD Gaussian splats
+   ```
+
+   Or click **+ Add Custom Map** in the viewer. The map (elevation, surfaces, a
+   verified route, and a photo texture) is saved in
+   `~/.local/share/roboracer_sim/tracks`, which every `--track` option searches.
+   Use `--up z`, `--units cm`, or `--route drivable` when the defaults do not fit.
+
+2. **Drive it** with the pure-pursuit baseline and record a replay:
+
+   ```bash
+   uv run python examples/run_pure_pursuit.py --track my_map --duration-seconds 60
+   ```
+
+3. **Watch it**: `uv run roboracer-viewer --root artifacts/rollouts`, then open
+   http://127.0.0.1:8765 (see [web replay](#rollout-history-and-web-replay)).
+
+4. **Edit a raceline**: double-click the reference line in the viewer. Drag
+   waypoints, double-click one to delete it, double-click the line to add one,
+   set the waypoint count, and **Save path** with a name. Paths are stored as
+   `x,y,z` CSVs in `~/.local/share/roboracer_sim/paths/<track>/<name>.csv`
+   (`ROBORACER_SIM_PATH_DIR` overrides). **Quick Load Recent Saved Paths**
+   reopens one for editing.
+
+5. **Follow the saved path** (a saved name or any CSV); laps still count on the
+   track's own line, and the viewer draws the followed path in lime:
+
+   ```bash
+   uv run python examples/run_pure_pursuit.py --track my_map --path fast_line --replay-root artifacts/rollouts
+   ```
+
 These bundles are third-party-derived data under their own licences (see the
 folder README). `roboracer_sim.tracks.centerline_import` builds more circuits from
-TUMFTM or OpenStreetMap centre lines, and `roboracer_sim.tracks.mesh_import`
-stitches scanned meshes, such as ZED exports, into custom maps
-([docs](docs/tracks.md)).
+TUMFTM or OpenStreetMap centre lines, `roboracer_sim.tracks.mesh_import`
+stitches several scanned meshes into one map, and
+`roboracer_sim.tracks.splat_import` converts Gaussian splats ([docs](docs/tracks.md)).
 
 ## Rollout history and web replay
 
@@ -252,13 +290,19 @@ the detailed model instead of substituting a rigid box car. Those fields are
 ```bash
 uv run roboracer-viewer --root artifacts/rollouts
 # Open http://127.0.0.1:8765
+uv run roboracer-viewer prune --root artifacts/rollouts          # dry run: newest 5 runs per map kept
+uv run roboracer-viewer prune --root artifacts/rollouts --yes    # delete the rest
 ```
 
 The viewer selects the newest completed run, starts at frame zero, autoplays at
 1× simulated time, and stops at the end unless loop is enabled. The same player
-can select historical runs and offers seek, single-step, restart, 0.25–4× speed,
-chase/driver/orbit/top-down cameras, trail/overlay controls, downloads, and
-cursor-synchronized metrics. Vision-policy replays additionally show the current
+can select historical runs per map and offers seek, single-step, restart,
+0.25–4× speed with smooth interpolated motion, chase/driver/orbit/top-down
+cameras, a trail-length slider, overlays (reference line, followed path,
+checkpoints, surfaces, sensor frustum), a **Photorealistic terrain** toggle, an
+elevation profile, downloads, and cursor-synchronized metrics. Map import and
+path saving are allowed only when the viewer is bound to localhost (or started
+with `--allow-imports`). Vision-policy replays additionally show the current
 downward depth input in a playhead-synchronized viewport; older rollouts without
 recorded depth retain full playback with an explicit not-recorded state. The
 packaged TypeScript/Vite bundle contains pinned

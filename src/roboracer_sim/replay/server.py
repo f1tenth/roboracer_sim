@@ -28,7 +28,7 @@ class ViewerDependencyError(RuntimeError):
 
 def _require_fastapi() -> dict[str, Any]:
     try:
-        from fastapi import FastAPI, HTTPException, Query
+        from fastapi import FastAPI, HTTPException, Query, Request
         from fastapi.responses import JSONResponse, StreamingResponse
     except ImportError as exc:  # pragma: no cover - exercised without viewer extra
         raise ViewerDependencyError(
@@ -39,6 +39,7 @@ def _require_fastapi() -> dict[str, Any]:
         "FastAPI": FastAPI,
         "HTTPException": HTTPException,
         "Query": Query,
+        "Request": Request,
         "JSONResponse": JSONResponse,
         "StreamingResponse": StreamingResponse,
     }
@@ -99,8 +100,15 @@ def create_app(
     root: str | os.PathLike[str] | None = None,
     *,
     store: RolloutStore | None = None,
+    allow_imports: bool = False,
+    track_root: str | os.PathLike[str] | None = None,
+    path_root: str | os.PathLike[str] | None = None,
 ) -> Any:
-    """Create the read-only replay application.
+    """Create the replay application.
+
+    Replay endpoints are read-only. With ``allow_imports``, the app also accepts
+    OBJ uploads at ``/api/maps/import`` and converts them into custom maps in the
+    background (see :mod:`roboracer_sim.tracks.obj_import`).
 
     Importing the storage package does not import FastAPI; the optional dependency
     is required only when this factory is called.
@@ -112,6 +120,7 @@ def create_app(
     Query = dependencies["Query"]
     JSONResponse = dependencies["JSONResponse"]
     StreamingResponse = dependencies["StreamingResponse"]
+    Request = dependencies["Request"]
 
     replay_store = store or RolloutStore(root)
     app = FastAPI(
@@ -126,9 +135,161 @@ def create_app(
     def not_found(kind: str, identifier: Any) -> Any:
         return HTTPException(status_code=404, detail=f"{kind} {identifier!r} not found")
 
+    from .imports import MAX_UPLOAD_BYTES, ImportJobs
+
+    jobs = (
+        ImportJobs(
+            replay_store.root,
+            track_root=Path(track_root).expanduser() if track_root is not None else None,
+        )
+        if allow_imports
+        else None
+    )
+    app.state.import_jobs = jobs
+
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"status": "ok", "read_only": True}
+        return {"status": "ok", "read_only": jobs is None, "imports": jobs is not None}
+
+    async def import_map(
+        request: Any,
+        name: str = Query(min_length=1, max_length=64),
+        up: str = Query(default="y", pattern="^[yz]$"),
+        units: str = Query(default="m", pattern="^(m|cm|mm)$"),
+        route: str = Query(default="auto", pattern="^(auto|path-colour|drivable)$"),
+        overwrite: bool = False,
+        unique: bool = False,
+    ) -> dict[str, Any]:
+        if jobs is None:
+            raise HTTPException(
+                status_code=403,
+                detail="map import is disabled on this server (start it with --allow-imports)",
+            )
+        from ..tracks.obj_import import track_id_from
+
+        try:
+            track_id_from(name)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+        job_id, path = jobs.upload_path()
+        received = 0
+        head = b""
+        try:
+            with path.open("wb") as handle:
+                async for block in request.stream():  # type: ignore[attr-defined]
+                    received += len(block)
+                    if received > MAX_UPLOAD_BYTES:
+                        raise HTTPException(status_code=413, detail="mesh exceeds 1 GiB")
+                    if len(head) < 65536:
+                        head += block[: 65536 - len(head)]
+                    handle.write(block)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+        if received == 0 or b"\nv " not in b"\n" + head:
+            path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=422, detail="upload is not an OBJ mesh with vertices"
+            )
+        options = {
+            "up": up,
+            "units": units,
+            "route": route,
+            "overwrite": str(overwrite).lower(),
+            "unique": str(unique).lower(),
+        }
+        return jobs.submit(job_id, path, name, options).public()
+
+    # FastAPI injects the raw request by annotation; this module uses postponed
+    # annotations and imports FastAPI lazily, so attach the real class here.
+    import_map.__annotations__["request"] = Request
+    app.post("/api/maps/import", status_code=202)(import_map)
+
+    def require_imports() -> ImportJobs:
+        if jobs is None:
+            raise HTTPException(status_code=403, detail="map import is disabled on this server")
+        return jobs
+
+    @app.get("/api/maps")
+    async def list_custom_maps() -> dict[str, Any]:
+        from starlette.concurrency import run_in_threadpool
+
+        from .imports import custom_maps
+
+        active = require_imports()
+        return {"maps": await run_in_threadpool(custom_maps, active.track_root, replay_store)}
+
+    @app.post("/api/maps/{track_id}/preview")
+    async def preview_custom_map(track_id: str) -> dict[str, Any]:
+        """Record a map-preview run for a custom map that has none yet."""
+
+        from starlette.concurrency import run_in_threadpool
+
+        from ..tracks.loader import user_track_dir
+        from .preview import record_map_preview
+
+        active = require_imports()
+        root = active.track_root if active.track_root is not None else user_track_dir()
+        bundle = (root / track_id).resolve()
+        if bundle.parent != root.resolve() or not (bundle / "manifest.toml").is_file():
+            raise not_found("custom map", track_id)
+        run_id = await run_in_threadpool(record_map_preview, bundle, replay_store.root)
+        return {"run_id": run_id}
+
+    from .paths import default_path_root, list_paths, load_path, save_path
+
+    paths_root = Path(path_root).expanduser() if path_root is not None else default_path_root()
+
+    @app.get("/api/tracks/{track_id}/paths")
+    async def track_paths(track_id: str) -> dict[str, Any]:
+        try:
+            return {"paths": list_paths(paths_root, track_id)}
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+
+    @app.get("/api/tracks/{track_id}/paths/{name}")
+    async def track_path(track_id: str, name: str) -> dict[str, Any]:
+        try:
+            return {"name": name, "points": load_path(paths_root, track_id, name)}
+        except (ValueError, FileNotFoundError):
+            raise not_found("path", name) from None
+
+    async def save_track_path(track_id: str, request: Any) -> dict[str, Any]:
+        """Save an edited waypoint loop (local servers only)."""
+
+        if jobs is None:
+            raise HTTPException(
+                status_code=403, detail="saving paths is disabled on this server"
+            )
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(status_code=422, detail="expected a JSON body") from None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=422, detail="expected a JSON object")
+        try:
+            return save_path(
+                paths_root,
+                track_id,
+                str(body.get("name", "")),
+                body.get("points"),
+                kind=str(body.get("kind", "raceline")),
+                overwrite=bool(body.get("overwrite", False)),
+            )
+        except FileExistsError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+
+    save_track_path.__annotations__["request"] = Request
+    app.post("/api/tracks/{track_id}/paths")(save_track_path)
+
+    @app.get("/api/maps/import/{job_id}")
+    async def import_status(job_id: str) -> dict[str, Any]:
+        job = jobs.get(job_id) if jobs is not None else None
+        if job is None:
+            raise not_found("import job", job_id)
+        return job.public()
 
     @app.get("/api/tracks")
     async def tracks() -> dict[str, Any]:
@@ -401,8 +562,13 @@ def serve(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     reload: bool = False,
+    allow_imports: bool | None = None,
 ) -> None:
-    """Run the local viewer. The default host is loopback-only."""
+    """Run the local viewer. The default host is loopback-only.
+
+    Map import defaults to on for loopback hosts and off for network-facing
+    hosts, where it must be enabled explicitly.
+    """
 
     try:
         import uvicorn
@@ -410,7 +576,13 @@ def serve(
         raise ViewerDependencyError(
             "Serving replays requires Uvicorn; install the viewer extra."
         ) from exc
-    uvicorn.run(create_app(root), host=host, port=port, reload=reload)
+    from .imports import LOOPBACK_HOSTS
+
+    if allow_imports is None:
+        allow_imports = host in LOOPBACK_HOSTS
+    uvicorn.run(
+        create_app(root, allow_imports=allow_imports), host=host, port=port, reload=reload
+    )
 
 
 def prune_main(argv: list[str]) -> None:
@@ -449,8 +621,22 @@ def main(argv: list[str] | None = None) -> None:
         help=f"bind address (default: {DEFAULT_HOST}, local machine only)",
     )
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    imports = parser.add_mutually_exclusive_group()
+    imports.add_argument(
+        "--allow-imports",
+        dest="allow_imports",
+        action="store_true",
+        default=None,
+        help="accept OBJ map uploads (default: only when bound to loopback)",
+    )
+    imports.add_argument("--no-imports", dest="allow_imports", action="store_false")
     arguments = parser.parse_args(arguments_in)
-    serve(arguments.root, host=arguments.host, port=arguments.port)
+    serve(
+        arguments.root,
+        host=arguments.host,
+        port=arguments.port,
+        allow_imports=arguments.allow_imports,
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover

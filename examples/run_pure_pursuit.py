@@ -116,8 +116,49 @@ def _smooth_plateau(
     return height * np.minimum(ramp_in, ramp_out)
 
 
-def planned_reference(track: TrackSpec) -> tuple[ReferenceLine, np.ndarray, np.ndarray]:
+def saved_path_reference(track: TrackSpec, path: str) -> ReferenceLine:
+    """A path saved in the viewer's path editor, as the controller's route.
+
+    ``path`` is a saved name for this track (see ``roboracer_sim.replay.paths``)
+    or a CSV of closed-loop ``x,y[,z]`` waypoints. The waypoints are joined by
+    straight segments, as drawn in the editor, and densified to 0.15 m. Heights
+    come from the terrain; widths and target speeds from the nearest point of
+    the track's own reference line, which still defines laps and rewards.
+    """
+
+    from roboracer_sim.replay.paths import default_path_root, load_path
+
+    candidate = Path(path).expanduser()
+    if candidate.suffix.lower() == ".csv" and candidate.is_file():
+        waypoints = np.loadtxt(candidate, delimiter=",", comments="#", ndmin=2)[:, :2]
+    else:
+        waypoints = np.asarray(load_path(default_path_root(), track.track_id, path))[:, :2]
+    closed = np.vstack((waypoints, waypoints[:1]))
+    distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(closed, axis=0), axis=1))]
+    samples = np.arange(0.0, distance[-1], 0.15)
+    xy = np.column_stack([np.interp(samples, distance, closed[:, k]) for k in range(2)])
+    reference = track.reference_line
+    nearest = np.argmin(
+        np.linalg.norm(xy[:, None, :] - np.asarray(reference.points)[None, :, :2], axis=2),
+        axis=1,
+    )
+    points = np.column_stack((xy, track.sample_height(xy))).astype(np.float32)
+    return ReferenceLine(
+        points=points,
+        widths=np.asarray(reference.widths)[nearest],
+        target_speeds=np.asarray(reference.target_speeds)[nearest],
+    )
+
+
+def planned_reference(
+    track: TrackSpec, path: str | None = None
+) -> tuple[ReferenceLine, np.ndarray, np.ndarray]:
     """Return the controller path, including V2's authored obstacle offsets."""
+
+    if path is not None:
+        reference = saved_path_reference(track, path)
+        phase = np.asarray(reference.cumulative_s, dtype=np.float64) / reference.total_length
+        return reference, phase, np.zeros_like(phase)
 
     if track.track_id != "rock_garden_v2":
         reference = track.reference_line
@@ -244,6 +285,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--duration-seconds", type=float, default=120.0)
     parser.add_argument(
+        "--path",
+        help="follow a raceline/centre line saved in the viewer (its name, or a CSV file)",
+    )
+    parser.add_argument(
         "--replay-root",
         type=Path,
         default=Path("artifacts/tailnet_web_report_rollouts"),
@@ -292,7 +337,7 @@ def main(argv: list[str] | None = None) -> None:
             episode=EpisodeConfig(duration_seconds=args.duration_seconds),
         )
     )
-    route, route_phase, route_offset = planned_reference(environment.track_spec)
+    route, route_phase, route_offset = planned_reference(environment.track_spec, args.path)
 
     def policy(_: Any, _observation: jax.Array, state: Any) -> jax.Array:
         qpos = np.asarray(jax.device_get(state.data.qpos), dtype=np.float64)
@@ -353,12 +398,18 @@ def main(argv: list[str] | None = None) -> None:
             "controller": asdict(controller),
             "planned_path": {
                 "formula": (
-                    "rock_garden_v2_connected_compact_s_with_smooth_climb_line"
+                    f"saved_path:{args.path}"
+                    if args.path
+                    else "rock_garden_v2_connected_compact_s_with_smooth_climb_line"
                     if environment.track_spec.track_id == "rock_garden_v2"
                     else "track_reference_line"
                 ),
                 "length_m": route.total_length,
                 "maximum_absolute_lateral_offset_m": float(np.max(np.abs(route_offset))),
+                # The followed path, for the replay viewer (at most ~600 points).
+                "points": np.round(
+                    np.asarray(route.points)[:: max(1, len(route.points) // 600)], 4
+                ).tolist(),
             },
             "training_data": False,
         },

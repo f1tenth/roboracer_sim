@@ -521,3 +521,49 @@ describe("terrain photo switch and colour decoding", () => {
     expect(color.getZ(0)).toBeCloseTo(0, 5);
   });
 });
+
+describe("checkpoint gate lines", () => {
+  it("lies on the road across the gate width and follows banking", async () => {
+    const { gateLineGeometry } = await import("../src/scene");
+    // Gate centre 1 m above a road banked 30 degrees about the travel (+x) axis.
+    const angle = Math.PI / 6;
+    const up = [0, -Math.sin(angle), Math.cos(angle)];
+    const lateral = [0, Math.cos(angle), Math.sin(angle)];
+    const geometry = gateLineGeometry({
+      position: [5, up[1]!, up[2]!],
+      normal: [1, 0, 0],
+      lateral_axis: lateral,
+      up_axis: up,
+      half_width: 1.2,
+      half_height: 1,
+    }, 0.08, 0);
+    if (!geometry) throw new Error("no gate line");
+    const position = geometry.getAttribute("position");
+    // Three.js is Y-up: MuJoCo (x, y, z) -> (x, z, -y).
+    const corners = Array.from({ length: 4 }, (_, i) => [
+      position.getX(i), -position.getZ(i), position.getY(i),
+    ]);
+    const xs = corners.map((corner) => corner[0]!);
+    expect(Math.max(...xs) - Math.min(...xs)).toBeCloseTo(0.08, 5);
+    // Ends sit 1.2 m along the banked lateral axis from the road-level centre.
+    const widths = corners.map((corner) => Math.hypot(corner[1]!, corner[2]! - 0));
+    for (const width of widths) expect(width).toBeCloseTo(1.2, 5);
+    const heights = corners.map((corner) => corner[2]!);
+    expect(Math.max(...heights)).toBeCloseTo(1.2 * Math.sin(angle), 5);
+    expect(Math.min(...heights)).toBeCloseTo(-1.2 * Math.sin(angle), 5);
+  });
+
+  it("falls back for gates without axes and skips bare points", async () => {
+    const { gateLineGeometry } = await import("../src/scene");
+    const geometry = gateLineGeometry(
+      { position: [0, 0, 1.5], normal: [0, 1, 0], half_width: 1, half_height: 1 },
+      0.1,
+      0,
+    );
+    const position = geometry?.getAttribute("position");
+    // Dropped to road level (z = 0.5); spans x = +/-1 across a +y-facing gate.
+    expect(position?.getY(0)).toBeCloseTo(0.5, 5);
+    expect(Math.abs(position?.getX(0) ?? 0)).toBeCloseTo(1, 5);
+    expect(gateLineGeometry([1, 2, 3])).toBeNull();
+  });
+});

@@ -49,6 +49,12 @@ def _gate_metadata(gate: Any) -> dict[str, Any]:
         "half_width": float(gate.half_width),
         "half_height": float(gate.half_height),
         "reference_fraction": float(gate.reference_fraction),
+        # Road-aligned gate axes, so viewers can draw the gate on banked road.
+        **{
+            name: [float(value) for value in axis]
+            for name, axis in (("lateral_axis", gate.lateral_axis), ("up_axis", gate.up_axis))
+            if axis is not None
+        },
     }
 
 

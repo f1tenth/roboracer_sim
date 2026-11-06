@@ -49,9 +49,13 @@ dev = [
     "pytest-cov>=7.0",
     "ruff>=0.12",
 ]
+splat = [
+    "usd-core>=25.5",
+]
 
 [project.scripts]
 roboracer-viewer = "roboracer_sim.replay.server:main"
+roboracer-add-map = "roboracer_sim.tracks.obj_import:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/roboracer_sim"]
