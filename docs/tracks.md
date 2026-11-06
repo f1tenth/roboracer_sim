@@ -257,24 +257,32 @@ ROBORACER_SIM_TRACK_DIR=external_tracks uv run python -c \
     "from roboracer_sim import load_track; print(load_track('red_bull_ring'))"
 ```
 
-## Adding your own map from one OBJ file
+## Adding your own map from OBJ files
 
 The simplest route from a coloured mesh, such as a ZED spatial-mapping export,
 to a map every example can drive:
 
 ```bash
 uv run roboracer-add-map ~/scans/mesh.obj --name pump_track
+uv run roboracer-add-map floor.obj walls.obj --name office --up z
 uv run python examples/run_pure_pursuit.py --track pump_track
 ```
 
 `roboracer-add-map` (also `examples/add_custom_map.py`) runs the scanned-mesh
-pipeline below on a single file:
+pipeline below on one file, or on several files that share one coordinate
+frame (for example a floor and its walls exported separately), which are fused
+as they are, without alignment:
 
-1. Read the mesh (`--up y|z`, `--units m|cm|mm`).
-2. Build the elevation map.
-3. Choose a route (`--route auto` follows a distinct grey path when there is one,
-   otherwise the largest verified drivable loop, narrowing the track until one
-   fits).
+1. Read the meshes (`--up y|z`, `--units m|cm|mm`).
+2. Build the elevation map. Large triangles are sampled densely enough for the
+   8 cm grid, and anything standing 0.1-0.4 m above the floor (walls,
+   furniture) becomes a solid, blocked obstacle; overhangs such as table tops
+   stay open.
+3. Choose a route. `--route auto` follows a distinct grey path when there is
+   one, and otherwise keeps the longer of the largest verified drivable loop
+   (narrowing the track until one fits) and the `corridor` route. The corridor
+   route follows the middle of hallways around rooms, keeps the car body clear
+   of walls, and marks all floor connected to it as track.
 4. Render the 2 cm photorealistic viewer texture.
 5. Save the bundle to `~/.local/share/roboracer_sim/tracks/<name>`
    (`ROBORACER_SIM_USER_TRACK_DIR` overrides the folder).

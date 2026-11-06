@@ -1,4 +1,10 @@
-"""Background jobs that turn uploaded OBJ meshes into custom maps for the viewer."""
+"""Background jobs that turn uploaded OBJ meshes into custom maps for the viewer.
+
+Several meshes that share one coordinate frame arrive as one upload, optionally
+with a Gaussian-splat file that colours them: each file is preceded by a
+``# roboracer-part <file name>`` line (an OBJ comment), and the worker splits
+them back into separate files, keeping each file type, before converting.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +12,7 @@ import json
 import os
 import queue
 import secrets
+import shutil
 import subprocess
 import sys
 import threading
@@ -16,6 +23,57 @@ from typing import Any
 
 MAX_UPLOAD_BYTES = 1 << 30
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+PART_MARKER = b"# roboracer-part "
+MAX_PARTS = 32
+# Meshes, plus one Gaussian splat (3DGS .ply or packaged USD) to colour them.
+PART_SUFFIXES = (".obj", ".ply", ".usdz", ".usdc", ".usd")
+
+
+def split_parts(upload: Path) -> list[Path]:
+    """Split a multi-mesh upload into one OBJ per part, next to the upload.
+
+    An upload without part markers is a single mesh and is returned as is.
+    """
+
+    with upload.open("rb") as handle:
+        if not handle.read(len(PART_MARKER)) == PART_MARKER:
+            return [upload]
+    folder = upload.with_suffix("")
+    folder.mkdir(exist_ok=True)
+    parts: list[Path] = []
+    output = None
+    pending = b""  # held back so the separator newline can be dropped
+
+    def finish() -> None:
+        # The client adds one newline after each file; binary splats must not
+        # keep it.
+        if output is not None:
+            output.write(pending[:-1] if pending.endswith(b"\n") else pending)
+            output.close()
+
+    try:
+        with upload.open("rb") as handle:
+            for line in handle:
+                if line.startswith(PART_MARKER):
+                    finish()
+                    output, pending = None, b""
+                    if len(parts) >= MAX_PARTS:
+                        raise ValueError(f"at most {MAX_PARTS} files can be stitched")
+                    label = Path(line[len(PART_MARKER) :].decode("utf-8", "replace").strip())
+                    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in label.stem)
+                    suffix = label.suffix.lower()
+                    suffix = suffix if suffix in PART_SUFFIXES else ".obj"
+                    parts.append(folder / f"{len(parts):02d}_{safe[:48] or 'mesh'}{suffix}")
+                    output = parts[-1].open("wb")
+                elif output is not None:
+                    output.write(pending)
+                    pending = line
+        finish()
+        output = None
+    finally:
+        if output is not None:
+            output.close()
+    return parts
 
 
 @dataclass
@@ -38,6 +96,9 @@ class ImportJob:
 
 class ImportJobs:
     """A single worker that runs `roboracer-add-map` for one upload at a time.
+
+    An upload may hold several meshes in one coordinate frame (see the module
+    docs); they are stitched into one map.
 
     Each conversion runs in a child process, so a malformed or very large mesh
     cannot stall or crash the replay server. Uploads are staged under a hidden
@@ -85,18 +146,28 @@ class ImportJobs:
                 job, mesh, options = self._queue.get(timeout=60.0)
             except queue.Empty:
                 return
+            parts: list[Path] = []
             try:
-                self._convert(job, mesh, options)
+                parts = split_parts(mesh)
+                self._convert(job, parts, options)
+            except (OSError, ValueError) as error:
+                job.state, job.message = "failed", str(error)
             finally:
                 mesh.unlink(missing_ok=True)
+                for part in parts:
+                    if part != mesh:
+                        part.unlink(missing_ok=True)
+                folder = mesh.with_suffix("")
+                if folder.is_dir():
+                    shutil.rmtree(folder, ignore_errors=True)
                 self._queue.task_done()
 
-    def _convert(self, job: ImportJob, mesh: Path, options: dict[str, str]) -> None:
+    def _convert(self, job: ImportJob, meshes: list[Path], options: dict[str, str]) -> None:
         command = [
             sys.executable,
             "-m",
             "roboracer_sim.tracks.obj_import",
-            str(mesh),
+            *(str(mesh) for mesh in meshes),
             "--name",
             job.name,
             "--preview-root",

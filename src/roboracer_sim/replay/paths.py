@@ -2,7 +2,8 @@
 
 Each path is stored per track as ``<root>/<track_id>/<name>.csv`` (``x,y,z``
 rows in metres, the same columns ``roboracer-add-map --route`` reads) plus a
-``<name>.json`` summary. The default root is
+``<name>.json`` summary, which also keeps any checkpoints edited with the path
+(lap fractions along the track's reference line). The default root is
 ``~/.local/share/roboracer_sim/paths`` (``ROBORACER_SIM_PATH_DIR`` overrides).
 """
 
@@ -60,8 +61,13 @@ def save_path(
     *,
     kind: str = "raceline",
     overwrite: bool = False,
+    checkpoints: Any = None,
 ) -> dict[str, Any]:
-    """Validate and store a closed waypoint loop; return its summary."""
+    """Validate and store a closed waypoint loop; return its summary.
+
+    ``checkpoints`` optionally lists lap fractions in ``(0, 1)`` along the
+    track's reference line, as edited beside the path.
+    """
 
     if kind not in PATH_KINDS:
         raise ValueError(f"kind must be one of {PATH_KINDS}")
@@ -75,6 +81,13 @@ def save_path(
         if not all(math.isfinite(value) for value in values):
             raise ValueError("waypoints must be finite numbers")
         cleaned.append(values if len(values) == 3 else [*values, 0.0])
+    fractions: list[float] | None = None
+    if checkpoints is not None:
+        if not isinstance(checkpoints, list) or not 1 <= len(checkpoints) <= 100:
+            raise ValueError("checkpoints must be a list of 1 to 100 lap fractions")
+        fractions = sorted({round(float(value), 6) for value in checkpoints})
+        if any(not 0.0 < value < 1.0 for value in fractions):
+            raise ValueError("checkpoint fractions must lie strictly between 0 and 1")
     slug = path_name(name)
     folder = _track_folder(root, track_id)
     csv_path = folder / f"{slug}.csv"
@@ -94,6 +107,8 @@ def save_path(
         "saved": time.time(),
         "file": str(csv_path),
     }
+    if fractions is not None:
+        summary["checkpoints"] = fractions
     (folder / f"{slug}.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -124,3 +139,14 @@ def load_path(root: Path, track_id: str, name: str) -> list[list[float]]:
         if line.strip() and not line.startswith("#"):
             points.append([float(value) for value in line.split(",")[:3]])
     return points
+
+
+def load_checkpoints(root: Path, track_id: str, name: str) -> list[float] | None:
+    """Checkpoint lap fractions saved with a path, or None if it has none."""
+
+    meta = _track_folder(root, track_id) / f"{path_name(name)}.json"
+    try:
+        values = json.loads(meta.read_text(encoding="utf-8")).get("checkpoints")
+    except (OSError, ValueError):
+        return None
+    return [float(value) for value in values] if values else None

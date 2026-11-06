@@ -97,6 +97,9 @@ vi.mock("../src/scene", () => ({
     setPhotoTerrain = mocks.setPhotoTerrain;
     startPathEdit = vi.fn().mockReturnValue(null);
     stopPathEdit = vi.fn();
+    startErase = vi.fn().mockReturnValue(null);
+    stopErase = vi.fn();
+    isPreview = false;
     reference: number[][] | null = null;
     onReferenceDoubleClick: (() => void) | null = null;
     onReferenceLine: ((points: number[][] | null) => void) | null = null;

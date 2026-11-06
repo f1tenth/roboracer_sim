@@ -6,6 +6,8 @@ export interface MapImportElements {
   dialog: HTMLDialogElement;
   form: HTMLFormElement;
   file: HTMLInputElement;
+  /** Optional Gaussian splat (.ply / .usdz) that colours the meshes. */
+  splat?: HTMLInputElement;
   name: HTMLInputElement;
   up: HTMLSelectElement;
   units: HTMLSelectElement;
@@ -25,8 +27,9 @@ export function suggestedName(fileName: string): string {
 }
 
 /**
- * "Add Custom Map" dialog: upload one OBJ mesh, follow its conversion into a
- * custom map, then hand the finished preview run back to the replay list.
+ * "Add Custom Map" dialog: upload one OBJ mesh, or several sharing one
+ * coordinate frame to stitch, follow the conversion into a custom map, then
+ * hand the finished preview run back to the replay list.
  */
 export class MapImportDialog {
   private busy = false;
@@ -61,7 +64,11 @@ export class MapImportDialog {
     }
     this.elements.form.reset();
     this.elements.name.value = "";
-    this.setStatus("Choose a coloured .obj mesh (vertex colours, e.g. a ZED export).", 0, false);
+    this.setStatus(
+      "Choose one or more .obj meshes in the same coordinate frame (e.g. a ZED export, or a floor plus its walls).",
+      0,
+      false,
+    );
     this.elements.result.textContent = "";
     this.elements.submit.disabled = false;
     this.showDialog();
@@ -87,10 +94,14 @@ export class MapImportDialog {
   }
 
   async submit(): Promise<void> {
-    const file = this.elements.file.files?.[0];
+    const meshes = Array.from(this.elements.file.files ?? []);
+    const splat = this.elements.splat?.files?.[0];
+    // Meshes first: the server checks the upload starts with OBJ vertices.
+    const files = splat ? [...meshes, splat] : meshes;
+    const file = meshes[0];
     const name = this.elements.name.value.trim() || (file ? suggestedName(file.name) : "");
     if (!file || !name) {
-      this.setStatus("Choose an .obj file and a map name.", 0, false);
+      this.setStatus("Choose .obj files and a map name.", 0, false);
       return;
     }
     const options: ImportOptions = {
@@ -102,9 +113,10 @@ export class MapImportDialog {
     this.busy = true;
     this.elements.submit.disabled = true;
     try {
-      this.setStatus("Uploading mesh…", 0, true);
-      let job = await this.api.importMap(file, options, (fraction) => {
-        this.setStatus(`Uploading mesh… ${Math.round(fraction * 100)}%`, 0.3 * fraction, true);
+      const what = files.length === 1 ? "mesh" : `${files.length} files`;
+      this.setStatus(`Uploading ${what}…`, 0, true);
+      let job = await this.api.importMap(files.length === 1 ? file : files, options, (fraction) => {
+        this.setStatus(`Uploading ${what}… ${Math.round(fraction * 100)}%`, 0.3 * fraction, true);
       });
       while (job.state === "queued" || job.state === "running") {
         this.setStatus(`${job.stage}…`, 0.3 + 0.7 * job.progress, true);

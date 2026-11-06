@@ -144,3 +144,152 @@ def test_custom_map_library_endpoints(tmp_path: Path) -> None:
 
     closed = TestClient(create_app(tmp_path / "rollouts"))
     assert closed.get("/api/maps").status_code == 403
+
+
+def write_hallway_objs(folder: Path) -> tuple[Path, Path]:
+    """Z-up floor and walls exported separately, in one frame: a 1.4 m wide
+    corridor ring around a closed 8 x 4 m room. The floor uses coarse 0.5 m
+    triangles, like CAD or floor-plan exports."""
+
+    xs, ys = np.arange(0.0, 11.01, 0.5), np.arange(0.0, 7.01, 0.5)
+    xx, yy = np.meshgrid(xs, ys)
+    rows, columns = xx.shape
+    index = np.arange(rows * columns).reshape(rows, columns) + 1
+    a, b = index[:-1, :-1].ravel(), index[:-1, 1:].ravel()
+    c, d = index[1:, :-1].ravel(), index[1:, 1:].ravel()
+    floor = [f"v {x:.3f} {y:.3f} 0.0" for x, y in zip(xx.ravel(), yy.ravel(), strict=True)]
+    floor += [f"f {p} {q} {s}" for p, q, s in zip(a, d, b, strict=True)]
+    floor += [f"f {p} {q} {s}" for p, q, s in zip(a, c, d, strict=True)]
+    walls: list[str] = []
+
+    def rectangle(x0: float, y0: float, x1: float, y1: float) -> None:
+        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        for (ax, ay), (bx, by) in zip(corners, corners[1:] + corners[:1], strict=True):
+            base = sum(1 for line in walls if line.startswith("v ")) + 1
+            walls.extend(
+                [f"v {ax} {ay} 0.0", f"v {bx} {by} 0.0", f"v {bx} {by} 1.0", f"v {ax} {ay} 1.0"]
+            )
+            walls.extend([f"f {base} {base + 1} {base + 2}", f"f {base} {base + 2} {base + 3}"])
+
+    rectangle(0.2, 0.2, 10.8, 6.8)  # outer walls
+    rectangle(1.6, 1.6, 9.4, 5.4)  # the room in the middle
+    floor_path, walls_path = folder / "floor.obj", folder / "walls.obj"
+    floor_path.write_text("\n".join(floor) + "\n", encoding="utf-8")
+    walls_path.write_text("\n".join(walls) + "\n", encoding="utf-8")
+    return floor_path, walls_path
+
+
+def test_floor_and_walls_files_stitch_into_a_hallway_map(tmp_path: Path) -> None:
+    floor, walls = write_hallway_objs(tmp_path)
+    result = import_obj_map([floor, walls], name="hall", up="z")
+    assert result.route_mode == "corridor"
+    # The corridor's centre line runs about 0.9 m inside the outer walls.
+    assert result.lap_length == pytest.approx(2 * (9.2 + 5.2), rel=0.12)
+
+    track = load_track("hall")
+    points = np.asarray(track.reference_line.points)
+    # Walls are solid: raised in the physics heightfield and never on-track.
+    for x, y in ((0.2, 3.5), (5.5, 1.6), (9.4, 3.0)):
+        assert track.sample_height(np.array([[x, y]]))[0] > 0.3
+    distance_to_walls = np.minimum.reduce(
+        [
+            np.abs(points[:, 0] - 0.2),
+            np.abs(points[:, 0] - 10.8),
+            np.abs(points[:, 1] - 0.2),
+            np.abs(points[:, 1] - 6.8),
+            np.where(
+                (points[:, 1] > 1.6) & (points[:, 1] < 5.4),
+                np.minimum(np.abs(points[:, 0] - 1.6), np.abs(points[:, 0] - 9.4)),
+                np.inf,
+            ),
+            np.where(
+                (points[:, 0] > 1.6) & (points[:, 0] < 9.4),
+                np.minimum(np.abs(points[:, 1] - 1.6), np.abs(points[:, 1] - 5.4)),
+                np.inf,
+            ),
+        ]
+    )
+    assert distance_to_walls.min() > 0.3
+
+
+def test_floor_alone_with_coarse_triangles_is_fully_scanned(tmp_path: Path) -> None:
+    floor, _ = write_hallway_objs(tmp_path)
+    result = import_obj_map(floor, name="open_floor", up="z")
+    assert result.route_mode == "drivable"
+    assert result.lap_length > 20.0
+
+
+def test_viewer_upload_of_several_meshes_is_split_into_parts(tmp_path: Path) -> None:
+    from roboracer_sim.replay.imports import split_parts
+
+    floor, walls = write_hallway_objs(tmp_path)
+    upload = tmp_path / "upload.obj"
+    upload.write_bytes(
+        b"# roboracer-part floor.obj\n"
+        + floor.read_bytes()
+        + b"\n# roboracer-part ../walls.obj\n"
+        + walls.read_bytes()
+    )
+    parts = split_parts(upload)
+    assert [part.name for part in parts] == ["00_floor.obj", "01_walls.obj"]
+    assert all(part.parent == tmp_path / "upload" for part in parts)
+    assert parts[1].read_text().strip() == walls.read_text().strip()
+    assert split_parts(floor) == [floor]
+
+
+def write_red_floor_splat(path: Path, *, z: float = 0.12) -> Path:
+    """A 3DGS PLY of red splats on the floor, 12 cm above the mesh floor."""
+
+    xs, ys = np.meshgrid(np.arange(0.3, 10.7, 0.08), np.arange(0.3, 6.7, 0.08))
+    count = xs.size
+    names = ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity"]
+    names += [f"scale_{k}" for k in range(3)] + [f"rot_{k}" for k in range(4)]
+    data = np.zeros((count, len(names)), dtype="<f4")
+    data[:, 0], data[:, 1], data[:, 2] = xs.ravel(), ys.ravel(), z
+    data[:, 3:6] = (1.5, -1.7, -1.7)  # spherical-harmonic DC of a strong red
+    data[:, 6] = 6.0  # opacity logit: fully opaque
+    data[:, 7:10] = np.log(0.04)
+    data[:, 10] = 1.0  # identity rotation
+    header = "ply\nformat binary_little_endian 1.0\n"
+    header += f"element vertex {count}\n" + "".join(f"property float {n}\n" for n in names)
+    path.write_bytes((header + "end_header\n").encode() + data.tobytes())
+    return path
+
+
+def test_splat_colours_stitched_meshes(tmp_path: Path) -> None:
+    from PIL import Image
+
+    floor, walls = write_hallway_objs(tmp_path)
+    splat = write_red_floor_splat(tmp_path / "capture.ply")
+    import_obj_map([floor, walls], name="red_hall", up="z", colour_from=splat)
+    with Image.open(user_track_dir() / "red_hall" / "albedo.png") as texture:
+        pixels = np.asarray(texture.convert("RGB"), dtype=float)
+    centre = pixels[pixels.shape[0] // 2 - 40 : pixels.shape[0] // 2 + 40, 40:200]
+    red, green = centre[..., 0].mean(), centre[..., 1].mean()
+    assert red > 1.5 * green
+
+
+def test_erasing_flattens_a_custom_map_and_records_a_preview(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from roboracer_sim.replay.server import create_app
+
+    floor, walls = write_hallway_objs(tmp_path)
+    import_obj_map([floor, walls], name="hall", up="z", output_root=tmp_path / "maps")
+    bundle = tmp_path / "maps" / "hall"
+    assert load_track(bundle).sample_height(np.array([[5.5, 1.6]]))[0] > 0.3
+
+    client = TestClient(
+        create_app(tmp_path / "rollouts", allow_imports=True, track_root=tmp_path / "maps")
+    )
+    response = client.post("/api/maps/hall/erase", json={"circles": [[5.5, 1.6, 0.4]]})
+    assert response.status_code == 200, response.text
+    assert response.json()["cells"] > 0
+    edited = load_track(bundle)  # hashes were rewritten, so it still verifies
+    assert abs(edited.sample_height(np.array([[5.5, 1.6]]))[0]) < 0.05
+    runs = client.get("/api/runs").json()["runs"]
+    assert response.json()["run_id"] in [run["run_id"] for run in runs]
+
+    assert client.post("/api/maps/nope/erase", json={"circles": [[0, 0, 1]]}).status_code == 404
+    bad = client.post("/api/maps/hall/erase", json={"circles": [[0, 0, -1]]})
+    assert bad.status_code == 422

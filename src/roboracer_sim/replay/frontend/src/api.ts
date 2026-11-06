@@ -49,8 +49,13 @@ export class ReplayAPI {
   }
 
   /** Upload one OBJ mesh as a raw body; resolves with the queued import job. */
+  /**
+   * Upload one mesh, or several in one coordinate frame. Several files travel
+   * as one body, each preceded by a `# roboracer-part <name>` OBJ comment line
+   * that the server splits on; Blob concatenation avoids copying the files.
+   */
   importMap(
-    file: Blob,
+    files: File | File[],
     options: ImportOptions,
     onUpload?: (fraction: number) => void,
   ): Promise<ImportJob> {
@@ -83,7 +88,11 @@ export class ReplayAPI {
         }
       };
       request.onerror = () => reject(new Error("Upload failed: the server is unreachable"));
-      request.send(file);
+      const list = Array.isArray(files) ? files : [files];
+      const body = list.length === 1
+        ? list[0] as File
+        : new Blob(list.flatMap((file) => [`# roboracer-part ${file.name.replace(/[\r\n]/g, " ")}\n`, file, "\n"]));
+      request.send(body);
     });
   }
 
@@ -91,6 +100,17 @@ export class ReplayAPI {
     return (await this.request<{ paths: SavedPath[] }>(
       `/tracks/${encodeURIComponent(trackID)}/paths`,
     )).paths;
+  }
+
+  /** A saved path's waypoints and any checkpoints saved with it. */
+  async loadSavedPath(
+    trackID: string,
+    name: string,
+  ): Promise<{ points: number[][]; checkpoints: number[] | null }> {
+    const result = await this.request<{ points: number[][]; checkpoints?: number[] | null }>(
+      `/tracks/${encodeURIComponent(trackID)}/paths/${encodeURIComponent(name)}`,
+    );
+    return { points: result.points, checkpoints: result.checkpoints ?? null };
   }
 
   async loadPath(trackID: string, name: string): Promise<number[][]> {
@@ -101,7 +121,14 @@ export class ReplayAPI {
 
   async savePath(
     trackID: string,
-    body: { name: string; kind: string; points: number[][]; overwrite: boolean },
+    body: {
+      name: string;
+      kind: string;
+      points: number[][];
+      overwrite: boolean;
+      /** Lap fractions of edited checkpoints, saved with the path. */
+      checkpoints?: number[];
+    },
   ): Promise<SavedPath> {
     const response = await fetch(`${this.baseURL}/tracks/${encodeURIComponent(trackID)}/paths`, {
       method: "POST",
@@ -125,6 +152,20 @@ export class ReplayAPI {
     );
     if (!response.ok) throw new Error(`Could not load ${trackID} (${response.status})`);
     return ((await response.json()) as { run_id: string }).run_id;
+  }
+
+  /** Flatten `[x, y, radius]` circles on a custom map; returns its new preview run. */
+  async eraseMap(trackID: string, circles: number[][]): Promise<string> {
+    const response = await fetch(`${this.baseURL}/maps/${encodeURIComponent(trackID)}/erase`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ circles }),
+    });
+    const result = (await response.json().catch(() => ({}))) as { run_id?: string; detail?: string };
+    if (!response.ok || !result.run_id) {
+      throw new Error(result.detail ?? `Erase failed (${response.status})`);
+    }
+    return result.run_id;
   }
 
   importStatus(jobID: string): Promise<ImportJob> {

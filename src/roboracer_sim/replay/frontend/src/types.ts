@@ -212,9 +212,9 @@ export interface ImportJob {
 
 export interface ImportOptions {
   name: string;
-  up: "y" | "z";
+  up: "auto" | "y" | "z";
   units: "m" | "cm" | "mm";
-  route: "auto" | "path-colour" | "drivable";
+  route: "auto" | "path-colour" | "drivable" | "corridor";
   overwrite?: boolean;
   /** Add a numeric suffix instead of failing when the name is taken. */
   unique?: boolean;
@@ -237,4 +237,6 @@ export interface SavedPath {
   length_m: number;
   saved: number;
   file: string;
+  /** Checkpoint lap fractions saved with the path, if edited. */
+  checkpoints?: number[];
 }

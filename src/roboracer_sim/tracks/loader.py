@@ -674,6 +674,35 @@ def _load_builtin(track_id: str) -> TrackSpec:
     return result
 
 
+def with_checkpoints(track: TrackSpec, fractions: Iterable[float]) -> TrackSpec:
+    """A copy of ``track`` whose checkpoints sit at new lap ``fractions``.
+
+    Fractions are positions along the reference line in ``(0, 1)``, such as
+    checkpoints edited in the viewer. Gates keep the track's gate size.
+    """
+
+    values = sorted({round(float(value), 6) for value in fractions})
+    if not values or any(not 0.0 < value < 1.0 for value in values):
+        raise ValueError("checkpoint fractions must lie strictly between 0 and 1")
+    template = track.checkpoints[0] if track.checkpoints else track.start_gate
+    gates = tuple(
+        _parse_gate(
+            {
+                "name": f"sector_{index}",
+                "reference_fraction": value,
+                "half_width": template.half_width,
+                "half_height": template.half_height,
+            },
+            track.reference_line,
+            np.asarray(track.heightfield_m),
+            track.bounds,
+            default_name=f"sector_{index}",
+        )
+        for index, value in enumerate(values, start=1)
+    )
+    return replace(track, checkpoints=gates)
+
+
 def load_track(
     source: str | os.PathLike[str] | TrackSpec,
     *,

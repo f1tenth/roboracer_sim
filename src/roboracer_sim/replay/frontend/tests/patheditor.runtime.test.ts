@@ -2,7 +2,13 @@ import * as THREE from "three";
 import { describe, expect, it, vi } from "vitest";
 
 import { PathEditor, defaultWaypointCount } from "../src/patheditor";
-import { PathEditLayer, loopLength, respaceLoop, threeToMujoco } from "../src/pathlayer";
+import {
+  CheckpointEditLayer,
+  PathEditLayer,
+  loopLength,
+  respaceLoop,
+  threeToMujoco,
+} from "../src/pathlayer";
 import { mujocoPositionToThree } from "../src/coordinates";
 import type { ReplayAPI } from "../src/api";
 
@@ -140,6 +146,62 @@ describe("waypoint hit testing", () => {
     const clientY = ((1 - projected.y) / 2) * 400;
     canvas.dispatchEvent(new MouseEvent("dblclick", { clientX, clientY, bubbles: true }));
     expect(layer.count).toBe(19);
+    // Ctrl+Z brings the deleted waypoint back; nothing further to undo.
+    expect(layer.undo()).toBe(true);
+    expect(layer.count).toBe(20);
+    expect(layer.mujocoPoints()[0]).toEqual(target);
+    expect(layer.undo()).toBe(false);
+    layer.dispose();
+  });
+});
+
+
+describe("checkpoint editing", () => {
+  function setup() {
+    const scene3 = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-20, 20, 20, -20, 0.1, 100);
+    camera.position.set(5, 50, -2);
+    camera.lookAt(5, 0, -2);
+    camera.updateMatrixWorld(true);
+    const canvas = document.createElement("canvas");
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400, right: 400, bottom: 400, x: 0, y: 0, toJSON: () => ({}) });
+    const changes: number[][] = [];
+    const triple = vi.fn();
+    const layer = new CheckpointEditLayer(
+      { scene: scene3, camera, canvas, controls: { enabled: true }, terrain: () => null },
+      rectangle(),
+      [0.25, 0.5, 0.75],
+      (fractions) => changes.push(fractions),
+      triple,
+    );
+    // MuJoCo (x, y) to canvas pixels for this top-down camera.
+    const pixel = (x: number, y: number) => {
+      const projected = mujocoPositionToThree([x, y, 0]).project(camera);
+      return { clientX: ((projected.x + 1) / 2) * 400, clientY: ((1 - projected.y) / 2) * 400 };
+    };
+    return { layer, canvas, changes, triple, pixel };
+  }
+
+  it("deletes on double-click and adds on triple-click", () => {
+    const { layer, canvas, triple, pixel } = setup();
+    // 0.25 of the 28 m rectangle is 7 m along the first side: (7, 0).
+    canvas.dispatchEvent(new MouseEvent("dblclick", { ...pixel(7, 0), bubbles: true }));
+    expect(layer.fractions).toEqual([0.5, 0.75]);
+    // Triple-click beside the far side, near (5, 4): 10 + 4 + 5 = 19 m, 0.679.
+    canvas.dispatchEvent(new MouseEvent("click", { ...pixel(5, 4.3), detail: 3, bubbles: true }));
+    expect(triple).toHaveBeenCalledOnce();
+    expect(layer.fractions[1]).toBeCloseTo(19 / 28, 2);
+    expect(layer.fractions).toHaveLength(3);
+    layer.dispose();
+  });
+
+  it("drags a checkpoint along the line", () => {
+    const { layer, canvas, changes, pixel } = setup();
+    canvas.dispatchEvent(new PointerEvent("pointerdown", { ...pixel(7, 0), button: 0, bubbles: true }));
+    canvas.dispatchEvent(new PointerEvent("pointermove", { ...pixel(3, 0.2), bubbles: true }));
+    canvas.dispatchEvent(new PointerEvent("pointerup", { ...pixel(3, 0.2), bubbles: true }));
+    expect(layer.fractions[0]).toBeCloseTo(3 / 28, 2);
+    expect(changes.at(-1)).toEqual(layer.fractions);
     layer.dispose();
   });
 });

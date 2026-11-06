@@ -40,7 +40,7 @@ function build(api: Partial<ReplayAPI>, onReady = vi.fn()) {
   };
   const dialog = new MapImportDialog(api as ReplayAPI, elements, onReady, 1);
   const file = new File(["v 0 0 0\n"], "My Pump-Track.obj");
-  Object.defineProperty(elements.file, "files", { value: [file] });
+  Object.defineProperty(elements.file, "files", { value: [file], configurable: true });
   return { dialog, elements, onReady, file };
 }
 
@@ -78,6 +78,38 @@ describe("add custom map dialog", () => {
     expect(onReady).toHaveBeenCalledWith(expect.objectContaining({ run_id: "run-preview" }));
     expect(elements.result.textContent).toContain("--track my_pump_track");
     expect(elements.result.textContent).toContain("50.9 m lap");
+  });
+
+  it("uploads several meshes together to stitch them", async () => {
+    const importMap = vi.fn().mockResolvedValue(job("done", {
+      stage: "Ready", progress: 1, track_id: "office", run_id: "run-office",
+      lap_length_m: 62.2, route: "corridor",
+    }));
+    const { dialog, elements } = build({ importMap, importStatus: vi.fn() });
+    const floor = new File(["v 0 0 0\n"], "floor.obj");
+    const walls = new File(["v 0 0 1\n"], "walls.obj");
+    Object.defineProperty(elements.file, "files", { value: [floor, walls] });
+    elements.name.value = "office";
+    await dialog.submit();
+    expect(importMap).toHaveBeenCalledWith(
+      [floor, walls],
+      expect.objectContaining({ name: "office" }),
+      expect.any(Function),
+    );
+    expect(elements.result.textContent).toContain("Route: corridor");
+  });
+
+  it("sends a colouring splat after the meshes", async () => {
+    const importMap = vi.fn().mockResolvedValue(job("done", { track_id: "office", run_id: "r" }));
+    const { dialog, elements, file } = build({ importMap, importStatus: vi.fn() });
+    const splat = document.createElement("input");
+    splat.type = "file";
+    const capture = new File(["ply\n"], "hall.ply");
+    Object.defineProperty(splat, "files", { value: [capture] });
+    (dialog as unknown as { elements: { splat: HTMLInputElement } }).elements.splat = splat;
+    elements.name.value = "office";
+    await dialog.submit();
+    expect(importMap.mock.calls[0]?.[0]).toEqual([file, capture]);
   });
 
   it("reports conversion failures and allows a retry", async () => {

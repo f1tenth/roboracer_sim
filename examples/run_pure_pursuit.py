@@ -29,7 +29,7 @@ from roboracer_sim import (
     VehicleConfig,
     make,
 )
-from roboracer_sim.tracks import ReferenceLine, TrackSpec, project_to_reference
+from roboracer_sim.tracks import ReferenceLine, TrackSpec, load_track, project_to_reference
 from roboracer_sim.training import evaluate_policy
 
 
@@ -325,11 +325,22 @@ def main(argv: list[str] | None = None) -> None:
         spawn_xy_noise=0.0,
         spawn_yaw_noise=0.0,
     )
+    # A path saved with edited checkpoints also moves the lap checkpoints.
+    track: Any = args.track
+    if args.path is not None and not args.path.lower().endswith(".csv"):
+        from roboracer_sim.replay.paths import default_path_root, load_checkpoints
+        from roboracer_sim.tracks.loader import with_checkpoints
+
+        spec = load_track(args.track)
+        fractions = load_checkpoints(default_path_root(), spec.track_id, args.path)
+        if fractions:
+            track = with_checkpoints(spec, fractions)
+            print(f"using {len(fractions)} checkpoints saved with {args.path}")
     environment = make(
         EnvConfig(
             backend="mjx",
             vehicle=vehicle,
-            track=TrackConfig(track=args.track),
+            track=TrackConfig(track=track),
             reset=ResetConfig(mode="authored", authored_spawn_index=0),
             observation=ObservationConfig(mode="state"),
             action=ActionConfig(mode="physical"),

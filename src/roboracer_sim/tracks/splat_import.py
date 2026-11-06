@@ -412,9 +412,20 @@ def drop_upper_only_cells(
 
 
 def splat_texture_renderer(
-    gaussians: Gaussians, *, band: float = 0.15, samples: int = 5, spread: float = 2.0
+    gaussians: Gaussians,
+    *,
+    band: float = 0.15,
+    samples: int = 5,
+    spread: float = 2.0,
+    background: Callable[[object, np.ndarray, float], np.ndarray] | None = None,
 ) -> Callable[[object, np.ndarray, float], np.ndarray]:
-    """Render the visible top surface by splatting each Gaussian's footprint."""
+    """Render the visible top surface by splatting each Gaussian's footprint.
+
+    On blocked cells (walls, furniture) every splat up to the obstacle's top
+    counts, so walls take the colour of their faces. Areas no splat covers come
+    from ``background`` when given (for example the mesh's own colours), and
+    are neutral grey otherwise.
+    """
 
     def render(terrain: object, bounds: np.ndarray, resolution: float) -> np.ndarray:
         from scipy import ndimage
@@ -424,7 +435,18 @@ def splat_texture_renderer(
         height = int(round((y1 - y0) / resolution)) + 1
         step_x, step_y = (x1 - x0) / (width - 1), (y1 - y0) / (height - 1)
         surface = terrain.sample(gaussians.positions[:, :2])  # type: ignore[attr-defined]
-        visible = np.abs(gaussians.positions[:, 2] - surface) <= band
+        rise = gaussians.positions[:, 2] - surface
+        visible = np.abs(rise) <= band
+        blocked = getattr(terrain, "blocked", None)
+        if blocked is not None:
+            origin, cell = terrain.origin, terrain.cell  # type: ignore[attr-defined]
+            column = np.rint((gaussians.positions[:, 0] - origin[0]) / cell).astype(np.int64)
+            row = np.rint((gaussians.positions[:, 1] - origin[1]) / cell).astype(np.int64)
+            ok = (row >= 0) & (row < blocked.shape[0]) & (column >= 0)
+            ok &= column < blocked.shape[1]
+            on_obstacle = np.zeros(len(rise), dtype=bool)
+            on_obstacle[ok] = blocked[row[ok], column[ok]]
+            visible |= on_obstacle & (rise <= band) & (rise >= -2.0)
         visible &= gaussians.opacities > 0.05
         g = gaussians.subset(visible)
         # Tiny splats still cover about a pixel and a half, so sparse floors
@@ -467,7 +489,10 @@ def splat_texture_renderer(
                     reach, blurred / np.maximum(density, 1e-9), image[..., k]
                 )
             known |= reach
-        image[~known] = 0.2
+        if background is not None:
+            image[~known] = background(terrain, bounds, resolution)[~known]
+        else:
+            image[~known] = 0.2
         return image
 
     return render

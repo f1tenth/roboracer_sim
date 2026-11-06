@@ -73,3 +73,22 @@ def test_path_endpoints(tmp_path: Path) -> None:
         == 403
     )
     assert read_only.get("/api/tracks/oval/paths").status_code == 200
+
+
+def test_checkpoints_saved_with_a_path_move_the_lap_checkpoints(tmp_path):
+    from roboracer_sim.replay.paths import load_checkpoints
+    from roboracer_sim.tracks import load_track
+    from roboracer_sim.tracks.loader import with_checkpoints
+
+    square = [[0, 0, 0], [4, 0, 0], [4, 4, 0], [0, 4, 0]]
+    summary = save_path(tmp_path, "flat_debug", "cp", square, checkpoints=[0.6, 0.2, 0.6])
+    assert summary["checkpoints"] == [0.2, 0.6]
+    assert load_checkpoints(tmp_path, "flat_debug", "cp") == [0.2, 0.6]
+    save_path(tmp_path, "flat_debug", "plain", square)
+    assert load_checkpoints(tmp_path, "flat_debug", "plain") is None
+    with pytest.raises(ValueError):
+        save_path(tmp_path, "flat_debug", "bad", square, checkpoints=[0.0])
+
+    track = with_checkpoints(load_track("flat_debug"), [0.2, 0.6])
+    assert [gate.reference_fraction for gate in track.checkpoints] == [0.2, 0.6]
+    assert track.content_hash != load_track("flat_debug").content_hash

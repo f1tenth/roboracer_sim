@@ -213,13 +213,24 @@ uv run python examples/run_pure_pursuit.py --track assets/tracks/red_bull_ring -
 
    ```bash
    uv run roboracer-add-map ~/scans/mesh.obj --name my_map      # ZED/Blender meshes are Y-up
+   uv run roboracer-add-map floor.obj walls.obj --name office   # stitch files in one frame
+   uv run roboracer-add-map floor.obj walls.obj hallway.ply --name office   # + splat colours
    uv run roboracer-add-map ~/scans/hallway --name hallway      # USD Gaussian splats
    ```
 
    Or click **+ Add Custom Map** in the viewer. The map (elevation, surfaces, a
    verified route, and a photo texture) is saved in
    `~/.local/share/roboracer_sim/tracks`, which every `--track` option searches.
-   Use `--up z`, `--units cm`, or `--route drivable` when the defaults do not fit.
+   Several `.obj` files that share one coordinate frame are stitched into one
+   map (select them together in the pop-up); walls become solid obstacles, a
+   walls-only export gets a flat floor, and hallways get a `corridor` route
+   along their middle. A Gaussian splat (`.ply`/USD) of the same place, given
+   with the meshes, colours the map. The up axis is detected automatically;
+   use `--up`, `--units cm`, or `--route drivable|corridor` to override.
+
+   The new map opens as a car-free preview to explore. On custom maps,
+   **Erase bumps** in the viewer flattens marked debris or poles (also
+   `python -m roboracer_sim.tracks.terrain_edit MAP x,y,radius`).
 
 2. **Drive it** with the pure-pursuit baseline and record a replay:
 

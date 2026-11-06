@@ -1,5 +1,5 @@
 import type { ReplayAPI } from "./api";
-import type { PathEditLayer } from "./pathlayer";
+import type { CheckpointEditLayer, PathEditLayer } from "./pathlayer";
 import type { SavedPath } from "./types";
 
 export interface PathEditorElements {
@@ -7,6 +7,8 @@ export interface PathEditorElements {
   close: HTMLButtonElement;
   count: HTMLElement;
   length: HTMLElement;
+  /** Number of checkpoints being edited (optional). */
+  checkpoints?: HTMLElement;
   countRange: HTMLInputElement;
   countInput: HTMLInputElement;
   name: HTMLInputElement;
@@ -28,6 +30,10 @@ export interface PathEditorScene {
     onChange: (points: number[][]) => void,
   ): PathEditLayer | null;
   stopPathEdit(): void;
+  readonly checkpointLayer?: CheckpointEditLayer | null;
+  readonly checkpointFractions?: number[];
+  onCheckpointsChange?: ((fractions: number[]) => void) | null;
+  onCheckpointTripleClick?: (() => void) | null;
 }
 
 /** About one waypoint every two metres, within a hand-editable range. */
@@ -58,6 +64,18 @@ export class PathEditor {
     elements.countRange.addEventListener("input", () => this.respace(Number(elements.countRange.value)));
     elements.countInput.addEventListener("change", () => this.respace(Number(elements.countInput.value)));
     elements.save.addEventListener("click", () => void this.save());
+    scene.onCheckpointsChange = (fractions) => this.syncCheckpoints(fractions.length);
+    // A triple-click adds a checkpoint; its first double-click may have added
+    // or removed a waypoint, which is undone.
+    scene.onCheckpointTripleClick = () => {
+      if (this.layer && performance.now() - this.layer.lastDoubleClickChange < 800) {
+        this.layer.undo();
+      }
+    };
+  }
+
+  private syncCheckpoints(count: number): void {
+    if (this.elements.checkpoints) this.elements.checkpoints.textContent = String(count);
   }
 
   get active(): boolean {
@@ -74,6 +92,7 @@ export class PathEditor {
     this.base = this.layer.mujocoPoints();
     this.respace(defaultWaypointCount(this.layer.length));
     this.setStatus("");
+    this.syncCheckpoints(this.scene.checkpointLayer?.fractions.length ?? 0);
     void this.refreshSaved();
     return true;
   }
@@ -82,6 +101,13 @@ export class PathEditor {
     this.scene.stopPathEdit();
     this.layer = null;
     this.elements.panel.hidden = true;
+  }
+
+  /** Undo the last waypoint drag, delete, or insert (Ctrl+Z). */
+  undo(): boolean {
+    const undone = this.layer?.undo() ?? false;
+    if (undone) this.setStatus("Undid the last change.");
+    return undone;
   }
 
   /** Points of the path being edited (MuJoCo coordinates). */
@@ -120,6 +146,7 @@ export class PathEditor {
     if (!this.layer || !reference) return;
     this.base = reference;
     this.respace(defaultWaypointCount(this.layer.length));
+    this.scene.checkpointLayer?.setFractions(this.scene.checkpointFractions ?? []);
     this.setStatus("Reset to the run's centre line.");
   }
 
@@ -142,6 +169,7 @@ export class PathEditor {
         kind: this.elements.kind.value,
         points: this.points(),
         overwrite: this.elements.overwrite.checked,
+        checkpoints: this.scene.checkpointLayer?.fractions,
       });
       this.setStatus(
         `Saved “${saved.name}” · ${saved.kind} · ${saved.waypoints} waypoints · ${saved.length_m.toFixed(1)} m`,
@@ -187,7 +215,8 @@ export class PathEditor {
   private async loadSaved(path: SavedPath): Promise<void> {
     if (!this.layer) return;
     try {
-      const points = await this.api.loadPath(this.trackID, path.name);
+      const { points, checkpoints } = await this.api.loadSavedPath(this.trackID, path.name);
+      if (checkpoints?.length) this.scene.checkpointLayer?.setFractions(checkpoints);
       this.base = points;
       this.respacing = true;
       this.layer.setPoints(points);

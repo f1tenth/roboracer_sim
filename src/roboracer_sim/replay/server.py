@@ -154,9 +154,9 @@ def create_app(
     async def import_map(
         request: Any,
         name: str = Query(min_length=1, max_length=64),
-        up: str = Query(default="y", pattern="^[yz]$"),
+        up: str = Query(default="auto", pattern="^(auto|y|z)$"),
         units: str = Query(default="m", pattern="^(m|cm|mm)$"),
-        route: str = Query(default="auto", pattern="^(auto|path-colour|drivable)$"),
+        route: str = Query(default="auto", pattern="^(auto|path-colour|drivable|corridor)$"),
         overwrite: bool = False,
         unique: bool = False,
     ) -> dict[str, Any]:
@@ -236,7 +236,45 @@ def create_app(
         run_id = await run_in_threadpool(record_map_preview, bundle, replay_store.root)
         return {"run_id": run_id}
 
-    from .paths import default_path_root, list_paths, load_path, save_path
+    async def erase_custom_map(track_id: str, request: Any) -> dict[str, Any]:
+        """Flatten circles (``{"circles": [[x, y, r], ...]}``) on a custom map.
+
+        The edited map gets a fresh map-preview run, returned as ``run_id``.
+        """
+
+        from starlette.concurrency import run_in_threadpool
+
+        from ..tracks.loader import user_track_dir
+        from ..tracks.terrain_edit import erase_terrain
+        from .preview import record_map_preview
+
+        active = require_imports()
+        root = active.track_root if active.track_root is not None else user_track_dir()
+        bundle = (root / track_id).resolve()
+        if bundle.parent != root.resolve() or not (bundle / "manifest.toml").is_file():
+            raise not_found("custom map", track_id)
+        try:
+            body = await request.json()  # type: ignore[attr-defined]
+            circles = body["circles"]
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(
+                status_code=422, detail='expected {"circles": [[x, y, r], ...]}'
+            ) from None
+
+        def edit() -> tuple[int, str]:
+            changed = erase_terrain(bundle, circles)
+            return changed, record_map_preview(bundle, replay_store.root)
+
+        try:
+            changed, run_id = await run_in_threadpool(edit)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+        return {"track_id": track_id, "cells": changed, "run_id": run_id}
+
+    erase_custom_map.__annotations__["request"] = Request
+    app.post("/api/maps/{track_id}/erase")(erase_custom_map)
+
+    from .paths import default_path_root, list_paths, load_checkpoints, load_path, save_path
 
     paths_root = Path(path_root).expanduser() if path_root is not None else default_path_root()
 
@@ -250,7 +288,11 @@ def create_app(
     @app.get("/api/tracks/{track_id}/paths/{name}")
     async def track_path(track_id: str, name: str) -> dict[str, Any]:
         try:
-            return {"name": name, "points": load_path(paths_root, track_id, name)}
+            return {
+                "name": name,
+                "points": load_path(paths_root, track_id, name),
+                "checkpoints": load_checkpoints(paths_root, track_id, name),
+            }
         except (ValueError, FileNotFoundError):
             raise not_found("path", name) from None
 
@@ -275,6 +317,7 @@ def create_app(
                 body.get("points"),
                 kind=str(body.get("kind", "raceline")),
                 overwrite=bool(body.get("overwrite", False)),
+                checkpoints=body.get("checkpoints"),
             )
         except FileExistsError as error:
             raise HTTPException(status_code=409, detail=str(error)) from None

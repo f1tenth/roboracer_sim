@@ -65,6 +65,10 @@ export class PathEditLayer {
   private hovered = -1;
   private controlsWereEnabled = true;
   private radius = 0.12;
+  /** When a double-click last deleted or inserted a waypoint (ms). */
+  lastDoubleClickChange = -Infinity;
+  /** Waypoints before each drag, delete, or insert, for undo. */
+  private readonly history: THREE.Vector3[][] = [];
 
   constructor(
     private readonly host: PathLayerHost,
@@ -103,6 +107,26 @@ export class PathEditLayer {
 
   mujocoPoints(): number[][] {
     return this.points.map(threeToMujoco);
+  }
+
+  get canUndo(): boolean {
+    return this.history.length > 0;
+  }
+
+  /** Undo the last drag, delete, or insert. */
+  undo(): boolean {
+    const previous = this.history.pop();
+    if (!previous) return false;
+    this.points = previous;
+    this.dragging = -1;
+    this.hovered = -1;
+    this.rebuild();
+    return true;
+  }
+
+  private remember(): void {
+    this.history.push(this.points.map((point) => point.clone()));
+    if (this.history.length > 100) this.history.shift();
   }
 
   /** Respace the loop to `count` evenly distributed waypoints. */
@@ -197,6 +221,7 @@ export class PathEditLayer {
     if (index < 0) return;
     event.preventDefault();
     event.stopImmediatePropagation();
+    this.remember();
     this.dragging = index;
     this.controlsWereEnabled = this.host.controls.enabled;
     this.host.controls.enabled = false;
@@ -238,6 +263,8 @@ export class PathEditLayer {
     const index = this.handleAt(event);
     if (index >= 0) {
       if (this.points.length > 3) {
+        this.remember();
+        this.lastDoubleClickChange = performance.now();
         this.points.splice(index, 1);
         this.hovered = -1;
         this.rebuild();
@@ -249,7 +276,229 @@ export class PathEditLayer {
     const hit = this.raycaster.intersectObject(this.line, false)[0];
     if (!hit || hit.index === undefined) return;
     const after = hit.index % this.points.length;
+    this.remember();
+    this.lastDoubleClickChange = performance.now();
     this.points.splice(after + 1, 0, hit.point.clone().setY(hit.point.y - 0.03));
     this.rebuild();
+  };
+}
+
+
+/**
+ * Editable lap checkpoints along the track's reference line, drawn as bars
+ * across it. Drag a bar to slide it along the line, double-click a bar to
+ * delete it, and triple-click the map to add one at the nearest point of the
+ * line. Checkpoints are lap fractions in (0, 1); 0 is the start gate.
+ */
+export class CheckpointEditLayer {
+  private fractionsValue: number[];
+  private readonly line: THREE.Vector3[];
+  private readonly distance: number[];
+  private readonly group = new THREE.Group();
+  private readonly bar = new THREE.BoxGeometry(1, 0.05, 0.12);
+  private readonly material = new THREE.MeshBasicMaterial({
+    color: "#ffd23d",
+    depthTest: false,
+    toneMapped: false,
+  });
+  private readonly activeMaterial = new THREE.MeshBasicMaterial({
+    color: "#c6ff3d",
+    depthTest: false,
+    toneMapped: false,
+  });
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly pointer = new THREE.Vector2();
+  private dragging = -1;
+  private controlsWereEnabled = true;
+
+  constructor(
+    private readonly host: PathLayerHost,
+    reference: number[][],
+    fractions: number[],
+    private readonly onChange: (fractions: number[]) => void,
+    private readonly onTripleClick: () => void = () => undefined,
+  ) {
+    this.line = reference.map((point) => mujocoPositionToThree(point));
+    this.distance = [0];
+    this.line.forEach((point, index) => {
+      const next = this.line[(index + 1) % this.line.length] as THREE.Vector3;
+      this.distance.push((this.distance[index] ?? 0) + point.distanceTo(next));
+    });
+    this.fractionsValue = CheckpointEditLayer.clean(fractions);
+    this.group.renderOrder = 11;
+    host.scene.add(this.group);
+    // Registered before the waypoint layer, so checkpoints win their clicks.
+    host.canvas.addEventListener("pointerdown", this.handleDown, { capture: true });
+    host.canvas.addEventListener("pointermove", this.handleMove);
+    host.canvas.addEventListener("pointerup", this.handleUp);
+    host.canvas.addEventListener("dblclick", this.handleDoubleClick, { capture: true });
+    host.canvas.addEventListener("click", this.handleClick, { capture: true });
+    this.rebuild(false);
+  }
+
+  get fractions(): number[] {
+    return [...this.fractionsValue];
+  }
+
+  setFractions(fractions: number[]): void {
+    this.fractionsValue = CheckpointEditLayer.clean(fractions);
+    this.rebuild();
+  }
+
+  dispose(): void {
+    const { canvas } = this.host;
+    canvas.removeEventListener("pointerdown", this.handleDown, { capture: true });
+    canvas.removeEventListener("pointermove", this.handleMove);
+    canvas.removeEventListener("pointerup", this.handleUp);
+    canvas.removeEventListener("dblclick", this.handleDoubleClick, { capture: true });
+    canvas.removeEventListener("click", this.handleClick, { capture: true });
+    if (this.dragging >= 0) this.host.controls.enabled = this.controlsWereEnabled;
+    this.host.scene.remove(this.group);
+    this.bar.dispose();
+    this.material.dispose();
+    this.activeMaterial.dispose();
+  }
+
+  private static clean(fractions: number[]): number[] {
+    const kept = fractions
+      .filter((value) => Number.isFinite(value))
+      .map((value) => Math.min(0.995, Math.max(0.005, value)));
+    return [...new Set(kept.map((value) => Math.round(value * 1e6) / 1e6))].sort((a, b) => a - b);
+  }
+
+  private get total(): number {
+    return this.distance[this.distance.length - 1] ?? 0;
+  }
+
+  /** Position and direction of the line at a lap fraction. */
+  private at(fraction: number): { point: THREE.Vector3; tangent: THREE.Vector3 } {
+    const target = fraction * this.total;
+    let index = 0;
+    while (index < this.line.length - 1 && (this.distance[index + 1] ?? 0) < target) index += 1;
+    const start = this.line[index] as THREE.Vector3;
+    const end = this.line[(index + 1) % this.line.length] as THREE.Vector3;
+    const span = Math.max((this.distance[index + 1] ?? 0) - (this.distance[index] ?? 0), 1e-9);
+    const t = (target - (this.distance[index] ?? 0)) / span;
+    return {
+      point: start.clone().lerp(end, t),
+      tangent: end.clone().sub(start).normalize(),
+    };
+  }
+
+  /** Lap fraction of the line point nearest a position (horizontal distance). */
+  private fractionNear(position: THREE.Vector3): number {
+    let best = Infinity;
+    let bestS = 0;
+    this.line.forEach((start, index) => {
+      const end = this.line[(index + 1) % this.line.length] as THREE.Vector3;
+      const dx = end.x - start.x;
+      const dz = end.z - start.z;
+      const length2 = dx * dx + dz * dz;
+      const t = length2 > 0
+        ? Math.min(1, Math.max(0, ((position.x - start.x) * dx + (position.z - start.z) * dz) / length2))
+        : 0;
+      const d = Math.hypot(start.x + t * dx - position.x, start.z + t * dz - position.z);
+      if (d < best) {
+        best = d;
+        bestS = (this.distance[index] ?? 0) + t * Math.sqrt(length2);
+      }
+    });
+    return this.total > 0 ? bestS / this.total : 0;
+  }
+
+  private rebuild(notify = true): void {
+    this.group.clear();
+    this.fractionsValue.forEach((fraction, index) => {
+      const { point, tangent } = this.at(fraction);
+      const bar = new THREE.Mesh(this.bar, index === this.dragging ? this.activeMaterial : this.material);
+      bar.position.set(point.x, point.y + 0.04, point.z);
+      // Lie across the line: the bar's long (x) axis is perpendicular to it.
+      bar.rotation.y = Math.atan2(tangent.x, tangent.z);
+      bar.renderOrder = 11;
+      bar.userData.index = index;
+      this.group.add(bar);
+    });
+    this.group.updateMatrixWorld(true);
+    if (notify) this.onChange(this.fractions);
+  }
+
+  private setPointer(event: MouseEvent): void {
+    const rect = this.host.canvas.getBoundingClientRect();
+    this.pointer.set(
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      -((event.clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    this.raycaster.setFromCamera(this.pointer, this.host.camera);
+  }
+
+  private barAt(event: MouseEvent): number {
+    this.setPointer(event);
+    this.group.updateMatrixWorld(true);
+    const hit = this.raycaster.intersectObjects(this.group.children, false)[0];
+    return hit ? (hit.object.userData.index as number) : -1;
+  }
+
+  private ground(event: MouseEvent): THREE.Vector3 | null {
+    this.setPointer(event);
+    const terrain = this.host.terrain();
+    const hit = terrain ? this.raycaster.intersectObject(terrain, true)[0] : undefined;
+    if (hit) return hit.point.clone();
+    const height = this.line[0]?.y ?? 0;
+    return this.raycaster.ray.intersectPlane(
+      new THREE.Plane(new THREE.Vector3(0, 1, 0), -height),
+      new THREE.Vector3(),
+    );
+  }
+
+  private readonly handleDown = (event: PointerEvent): void => {
+    if (event.button !== 0) return;
+    const index = this.barAt(event);
+    if (index < 0) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    this.dragging = index;
+    this.controlsWereEnabled = this.host.controls.enabled;
+    this.host.controls.enabled = false;
+    this.host.canvas.setPointerCapture?.(event.pointerId);
+    this.rebuild(false);
+  };
+
+  private readonly handleMove = (event: PointerEvent): void => {
+    if (this.dragging < 0) return;
+    const point = this.ground(event);
+    if (!point) return;
+    const values = this.fractionsValue;
+    values[this.dragging] = Math.min(0.995, Math.max(0.005, this.fractionNear(point)));
+    this.host.canvas.style.cursor = "grabbing";
+    this.rebuild(false);
+  };
+
+  private readonly handleUp = (event: PointerEvent): void => {
+    if (this.dragging < 0) return;
+    this.dragging = -1;
+    this.host.controls.enabled = this.controlsWereEnabled;
+    this.host.canvas.releasePointerCapture?.(event.pointerId);
+    this.host.canvas.style.cursor = "";
+    this.fractionsValue = CheckpointEditLayer.clean(this.fractionsValue);
+    this.rebuild();
+  };
+
+  private readonly handleDoubleClick = (event: MouseEvent): void => {
+    const index = this.barAt(event);
+    if (index < 0) return;
+    event.stopImmediatePropagation();
+    if (this.fractionsValue.length > 1) {
+      this.fractionsValue.splice(index, 1);
+      this.rebuild();
+    }
+  };
+
+  private readonly handleClick = (event: MouseEvent): void => {
+    if (event.detail !== 3) return;
+    const point = this.ground(event);
+    if (!point) return;
+    event.stopImmediatePropagation();
+    this.onTripleClick();
+    this.setFractions([...this.fractionsValue, this.fractionNear(point)]);
   };
 }

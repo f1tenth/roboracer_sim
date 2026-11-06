@@ -111,18 +111,40 @@ def read_obj(
     return MeshSection(name or path.stem, xyz, face_array, np.clip(colors, 0.0, 1.0))
 
 
-def _surface_samples(section: MeshSection, subdivisions: int) -> tuple[np.ndarray, np.ndarray]:
-    """Barycentric samples on every triangle, with interpolated colour."""
+def _surface_samples(
+    section: MeshSection, subdivisions: int, spacing: float | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Barycentric samples on every triangle, with interpolated colour.
+
+    With ``spacing`` (metres), large triangles are subdivided further so no
+    two neighbouring samples are farther apart than that; ``subdivisions`` is
+    then the minimum. Coarse CAD-style meshes need this to cover a fine grid.
+    """
 
     a, b, c = (section.vertices[section.faces[:, k]] for k in range(3))
     ca, cb, cc = (section.colors[section.faces[:, k]] for k in range(3))
+    if spacing is None:
+        levels = np.full(a.shape[0], subdivisions)
+    else:
+        longest = np.maximum.reduce(
+            [
+                np.linalg.norm(b - a, axis=1),
+                np.linalg.norm(c - b, axis=1),
+                np.linalg.norm(a - c, axis=1),
+            ]
+        )
+        levels = np.clip(np.ceil(longest / spacing), subdivisions, 128).astype(int)
     points, colors = [], []
-    for i in range(subdivisions + 1):
-        for j in range(subdivisions + 1 - i):
-            u, v = i / subdivisions, j / subdivisions
-            w = 1.0 - u - v
-            points.append((w * a + u * b + v * c).astype(np.float32))
-            colors.append((w * ca + u * cb + v * cc).astype(np.float32))
+    for level in np.unique(levels):
+        chosen = levels == level
+        ta, tb, tc = a[chosen], b[chosen], c[chosen]
+        qa, qb, qc = ca[chosen], cb[chosen], cc[chosen]
+        for i in range(level + 1):
+            for j in range(level + 1 - i):
+                u, v = i / level, j / level
+                w = 1.0 - u - v
+                points.append((w * ta + u * tb + v * tc).astype(np.float32))
+                colors.append((w * qa + u * qb + v * qc).astype(np.float32))
     return np.vstack(points), np.vstack(colors)
 
 
@@ -648,16 +670,80 @@ def fuse_heightfield(
     layer_gap: float = 0.5,
     agreement: float = 0.15,
     fringe_trim: float = 0.32,
+    obstacles: bool = False,
 ) -> FusedTerrain:
-    """Merge placed sections into one ground-surface heightfield."""
+    """Merge placed sections into one ground-surface heightfield.
+
+    With ``obstacles``, walls and other geometry standing on the ground become
+    solid, blocked cells (see :func:`mark_obstacles`).
+    """
 
     placed = [(s, poses[s.name]) for s in sections if s.name in poses]
     clouds = []
     for section, pose in placed:
-        points, colors = _surface_samples(section, 3)
+        points, colors = _surface_samples(section, 3, spacing=0.5 * cell)
         clouds.append((pose.apply(points.astype(np.float64)), colors))
-    return fuse_point_clouds(
+    terrain = fuse_point_clouds(
         clouds, cell=cell, layer_gap=layer_gap, agreement=agreement, fringe_trim=fringe_trim
+    )
+    return mark_obstacles(terrain, clouds) if obstacles else terrain
+
+
+def mark_obstacles(
+    terrain: FusedTerrain,
+    clouds: Sequence[tuple[np.ndarray, np.ndarray]],
+    *,
+    low: float = 0.1,
+    high: float = 0.4,
+    ceiling: float = 2.0,
+    min_samples: int = 3,
+    min_area: float = 0.02,
+) -> FusedTerrain:
+    """Turn geometry standing on the ground (walls, furniture) into solid terrain.
+
+    The ground fusion keeps only the lowest surface, so a vertical wall whose
+    base meets the floor would vanish. Cells with at least ``min_samples``
+    samples between ``low`` and ``high`` metres above the ground (the height a
+    car would hit) become obstacles: raised to the geometry's top below
+    ``ceiling`` and marked ``blocked`` so routes avoid them. Overhangs above
+    ``high`` with nothing beneath, such as table tops or canopy, stay open.
+    """
+
+    from scipy import ndimage
+
+    rows, columns = terrain.heights.shape
+    size = rows * columns
+    hits = np.zeros(size)
+    tops = np.full(size, -np.inf)
+    for points, _ in clouds:
+        ix = np.rint((points[:, 0] - terrain.origin[0]) / terrain.cell).astype(np.int64)
+        iy = np.rint((points[:, 1] - terrain.origin[1]) / terrain.cell).astype(np.int64)
+        inside = (ix >= 0) & (ix < columns) & (iy >= 0) & (iy < rows)
+        flat = iy[inside] * columns + ix[inside]
+        rise = points[inside, 2] - terrain.heights.ravel()[flat]
+        body = (rise >= low) & (rise <= high)
+        hits += np.bincount(flat[body], minlength=size)
+        below = rise <= ceiling
+        np.maximum.at(tops, flat[below], points[inside, 2][below])
+    obstacle = (hits >= min_samples).reshape(rows, columns) & terrain.scanned
+    labels, count = ndimage.label(obstacle, structure=np.ones((3, 3)))
+    if count:
+        areas = ndimage.sum(obstacle, labels, range(1, count + 1)) * terrain.cell**2
+        obstacle = np.isin(labels, 1 + np.nonzero(areas >= min_area)[0])
+    if not obstacle.any():
+        return terrain
+    tops = tops.reshape(rows, columns)
+    heights = np.where(obstacle, np.maximum(tops, terrain.heights + low), terrain.heights)
+    blocked = obstacle if terrain.blocked is None else (obstacle | terrain.blocked)
+    stats = {**terrain.stats, "obstacle_area_m2": float(obstacle.sum() * terrain.cell**2)}
+    return FusedTerrain(
+        heights.astype(np.float32),
+        terrain.colors,
+        terrain.scanned,
+        terrain.origin,
+        terrain.cell,
+        stats,
+        blocked=blocked,
     )
 
 
@@ -765,9 +851,16 @@ def _slope_degrees(terrain: FusedTerrain) -> np.ndarray:
 
 
 def drivable_mask(
-    terrain: FusedTerrain, *, max_slope_deg: float = 12.0, clearance: float = 0.35
+    terrain: FusedTerrain,
+    *,
+    max_slope_deg: float = 12.0,
+    clearance: float = 0.35,
+    largest: bool = True,
 ) -> np.ndarray:
-    """Scanned, gentle cells at least ``clearance`` metres from anything steep."""
+    """Scanned, gentle cells at least ``clearance`` metres from anything steep.
+
+    Only the largest connected area is kept unless ``largest`` is False.
+    """
 
     from scipy import ndimage
 
@@ -780,6 +873,8 @@ def drivable_mask(
     labels, count = ndimage.label(drive)
     if not count:
         raise ValueError("the scan has no drivable area at this slope limit")
+    if not largest:
+        return drive
     sizes = ndimage.sum(drive, labels, range(1, count + 1))
     return labels == 1 + int(np.argmax(sizes))
 
@@ -952,6 +1047,136 @@ def auto_loop(
     return loop if signed_area > 0 else loop[::-1]
 
 
+def _thin(mask: np.ndarray) -> np.ndarray:
+    """Zhang-Suen thinning: a one-pixel-wide skeleton of a binary mask."""
+
+    image = np.pad(mask.astype(np.uint8), 1)
+    while True:
+        changed = False
+        for step in (0, 1):
+            p = image
+            offsets = ((1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1))
+            n = [np.roll(np.roll(p, dy, 0), dx, 1) for dy, dx in offsets]
+            # Neighbours clockwise from north: P2..P9.
+            p2, p3, p4, p5, p6, p7, p8, p9 = n
+            count = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
+            ring = (p2, p3, p4, p5, p6, p7, p8, p9, p2)
+            pairs = zip(ring, ring[1:], strict=False)
+            transitions = sum(((a == 0) & (b == 1)).astype(np.uint8) for a, b in pairs)
+            if step == 0:
+                gate = (p2 * p4 * p6 == 0) & (p4 * p6 * p8 == 0)
+            else:
+                gate = (p2 * p4 * p8 == 0) & (p2 * p6 * p8 == 0)
+            remove = (p == 1) & (count >= 2) & (count <= 6) & (transitions == 1) & gate
+            if remove.any():
+                image = np.where(remove, 0, image).astype(np.uint8)
+                changed = True
+        if not changed:
+            return image[1:-1, 1:-1].astype(bool)
+
+
+def corridor_loop(
+    terrain: FusedTerrain,
+    *,
+    max_slope_deg: float = 12.0,
+    clearance: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray]:
+    """A verified loop through the middle of hallways, with its half widths.
+
+    Free space narrower than the car is dropped, the rest is thinned to its
+    centre lines, dead ends are pruned until only loops remain, and the outer
+    boundary of everything those loops enclose is traced. In a corridor ring
+    around rooms this is the corridor's centre line. Bends are then rounded as far as
+    the walls allow, and the whole route is checked to keep the car body clear
+    of walls.
+    """
+
+    from scipy import ndimage
+
+    from ..config import VehicleConfig
+
+    # Every free area counts: a closed room can be larger than the hallway.
+    drive = drivable_mask(
+        terrain, max_slope_deg=max_slope_deg, clearance=clearance, largest=False
+    )
+    edge = ndimage.distance_transform_edt(drive) * terrain.cell
+    # Half the car's width over the tyres, plus a small margin to each wall.
+    body = 0.5 * VehicleConfig().track_width + 0.05 + 0.05
+    core = edge >= body
+    labels, count = ndimage.label(core)
+    if not count:
+        raise ValueError("no free space is wide enough for the car")
+    skeleton = _thin(core)
+    kernel = np.ones((3, 3))
+    kernel[1, 1] = 0
+    while True:
+        neighbours = ndimage.convolve(skeleton.astype(np.int32), kernel, mode="constant")
+        tips = skeleton & (neighbours <= 1)
+        if not tips.any():
+            break
+        skeleton &= ~tips
+    if not skeleton.any():
+        raise ValueError("the free space has no loop to drive around")
+    labels, count = ndimage.label(skeleton, structure=np.ones((3, 3)))
+    sizes = ndimage.sum(skeleton, labels, range(1, count + 1))
+    skeleton = labels == 1 + int(np.argmax(sizes))
+    enclosed = ndimage.binary_fill_holes(skeleton)
+    if (enclosed & ~skeleton).sum() * terrain.cell**2 < 1.0:
+        raise ValueError("the free space has no loop to drive around")
+    outline = _trace_boundary(enclosed)[:, ::-1] * terrain.cell + terrain.origin
+
+    def clearance_at(points: np.ndarray) -> np.ndarray:
+        coords = (
+            (points[..., 1] - terrain.origin[1]) / terrain.cell,
+            (points[..., 0] - terrain.origin[0]) / terrain.cell,
+        )
+        return ndimage.map_coordinates(edge, coords, order=1, mode="nearest")
+
+    raw = _closed_resample(outline, 0.25)
+    loop = _closed_resample(_periodic_smooth(_closed_resample(outline, 0.1), 3.0), 0.25)
+    # Smoothing must never pull the route into a wall; keep the raw centre
+    # line wherever the smoothed one loses clearance.
+    nearest = cKDTree_query(raw, loop)
+    loop = np.where((clearance_at(loop) >= body)[:, None], loop, raw[nearest])
+    # Round the corners while staying near the middle: repeated smoothing cuts
+    # each bend toward its inside, and any point that would come within
+    # ``body`` plus a margin of a wall keeps its previous place. The margin
+    # leaves room for controllers that cut corners further.
+    for _ in range(300):
+        candidate = _periodic_smooth(loop, 2.0)
+        keep = clearance_at(candidate) >= body + 0.1
+        loop = _closed_resample(np.where(keep[:, None], candidate, loop), 0.25)
+    dense = _closed_resample(loop, 0.05)
+    if dense.shape[0] < 64 or float(clearance_at(dense).min()) < body - 0.05:
+        raise ValueError("no hallway loop keeps the car clear of the walls")
+    # Start (and so put the start/finish gate) in the middle of the straightest
+    # stretch: cars cut hallway corners, which would miss a gate placed there.
+    forward = np.roll(loop, -1, axis=0) - loop
+    backward = loop - np.roll(loop, 1, axis=0)
+    turn = np.abs(
+        np.arctan2(
+            backward[:, 0] * forward[:, 1] - backward[:, 1] * forward[:, 0],
+            np.sum(backward * forward, axis=1),
+        )
+    )
+    window = 12  # samples either side, about 3 m
+    bend = sum(np.roll(turn, shift) for shift in range(-window, window + 1))
+    loop = np.roll(loop, -int(np.argmin(bend)), axis=0)
+    widths = np.clip(_periodic_smooth(clearance_at(loop), 4.0) - 0.03, 0.2, 1.0)
+    signed_area = 0.5 * np.sum(
+        loop[:, 0] * np.roll(loop[:, 1], -1) - np.roll(loop[:, 0], -1) * loop[:, 1]
+    )
+    if signed_area < 0:
+        loop, widths = loop[::-1], widths[::-1]
+    return loop, widths
+
+
+def cKDTree_query(reference: np.ndarray, points: np.ndarray) -> np.ndarray:
+    from scipy.spatial import cKDTree
+
+    return cKDTree(reference).query(points)[1]
+
+
 def render_orthophoto(
     sections: Sequence[MeshSection],
     poses: dict[str, Pose],
@@ -1042,8 +1267,8 @@ def build_scan_circuit(
     ``texture_renderer(terrain, bounds, resolution)`` replaces that renderer,
     for sources other than meshes (for example Gaussian splats); it returns
     an RGB image in [0, 1] whose row zero is ``bounds`` y_min. With
-    ``drivable_track`` all connected drivable ground is on-track (indoor
-    corridors), not just the band around the route.
+    ``drivable_track`` all drivable ground connected to the route is on-track
+    (indoor corridors), not just the band around the route.
     """
 
     rows_any = np.nonzero(terrain.scanned.any(axis=1))[0]
@@ -1079,7 +1304,21 @@ def build_scan_circuit(
     if drivable_track:
         # All connected drivable ground is track, and nothing else: obstacles
         # inside the route band stay off-track.
-        drive = drivable_mask(shifted, max_slope_deg=max_slope_deg, clearance=0.05)
+        from scipy import ndimage
+
+        # Floor counts right up to the walls: the car-footprint slope average
+        # used elsewhere would bleed each wall's slope onto nearby floor, which
+        # leaves too little track in a narrow hallway.
+        gy, gx = np.gradient(heights.astype(np.float64), terrain.cell)
+        cell_slope = np.degrees(np.arctan(np.hypot(gx, gy)))
+        drive = shifted.scanned & (cell_slope < max_slope_deg)
+        if shifted.blocked is not None:
+            drive &= ~shifted.blocked
+
+        # Keep the drivable areas the route runs through, not closed rooms.
+        pieces, _ = ndimage.label(drive)
+        drive = np.isin(pieces, np.unique(pieces[band & drive]))
+        drive &= pieces > 0
         blocked = shifted.blocked if shifted.blocked is not None else np.zeros_like(band)
         labels[drive | (band & (labels != STEEP) & ~blocked)] = TRACK
     else:

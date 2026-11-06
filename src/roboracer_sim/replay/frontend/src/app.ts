@@ -3,6 +3,8 @@ import "./styles.css";
 import { ReplayAPI } from "./api";
 import { DepthViewport } from "./depth";
 import { ElevationProfile } from "./elevation";
+import { RaceEngineer } from "./engineer";
+import { EraseTool } from "./erase";
 import { MapImportDialog } from "./mapimport";
 import { PathEditor } from "./patheditor";
 import { latestPerTrack } from "./runs";
@@ -356,6 +358,7 @@ const mapImport = new MapImportDialog(
     dialog: required<HTMLDialogElement>("map-import"),
     form: required<HTMLFormElement>("map-import-form"),
     file: required<HTMLInputElement>("map-import-file"),
+    splat: required<HTMLInputElement>("map-import-splat"),
     name: required<HTMLInputElement>("map-import-name"),
     up: required<HTMLSelectElement>("map-import-up"),
     units: required<HTMLSelectElement>("map-import-units"),
@@ -370,6 +373,7 @@ const mapImport = new MapImportDialog(
     // Open the new map's preview run in the replay list.
     if (job.run_id) history.replaceState(null, "", `?run=${encodeURIComponent(job.run_id)}`);
     elements.trackFilter.value = job.track_id ?? "";
+    void detectImports();
     void refreshRuns();
   },
 );
@@ -382,6 +386,7 @@ const pathEditor = new PathEditor(
     close: required<HTMLButtonElement>("path-close"),
     count: required<HTMLElement>("path-count"),
     length: required<HTMLElement>("path-length"),
+    checkpoints: required<HTMLElement>("path-checkpoints"),
     countRange: required<HTMLInputElement>("path-count-range"),
     countInput: required<HTMLInputElement>("path-count-input"),
     name: required<HTMLInputElement>("path-name"),
@@ -403,12 +408,53 @@ scene.onReferenceDoubleClick = () => {
 };
 player.addEventListener("loaded", () => pathEditor.close());
 
+// Custom maps (editable on a local server) by track ID.
+let customMapIDs = new Set<string>();
+const eraseTool = new EraseTool(
+  api,
+  scene,
+  {
+    open: required<HTMLButtonElement>("erase-open"),
+    panel: required<HTMLElement>("erase-panel"),
+    radius: required<HTMLInputElement>("erase-radius"),
+    radiusValue: required<HTMLElement>("erase-radius-value"),
+    count: required<HTMLElement>("erase-count"),
+    undo: required<HTMLButtonElement>("erase-undo"),
+    clear: required<HTMLButtonElement>("erase-clear"),
+    apply: required<HTMLButtonElement>("erase-apply"),
+    close: required<HTMLButtonElement>("erase-close"),
+    status: required<HTMLElement>("erase-status"),
+  },
+  (runID) => {
+    history.replaceState(null, "", `?run=${encodeURIComponent(runID)}`);
+    void refreshRuns();
+  },
+  () => {
+    player.pause();
+    pathEditor.close();
+  },
+);
+player.addEventListener("loaded", () => {
+  const trackID = player.manifest?.track.id ?? "";
+  eraseTool.setTrack(trackID, customMapIDs.has(trackID));
+  // A map preview is for exploring: free orbit over the whole map, no car.
+  if (scene.isPreview) {
+    elements.cameraMode.value = "orbit";
+    scene.setCameraMode("orbit");
+  }
+});
+
 async function detectImports(): Promise<void> {
   try {
-    mapImport.setAvailable(Boolean((await api.health()).imports));
+    const imports = Boolean((await api.health()).imports);
+    mapImport.setAvailable(imports);
+    customMapIDs = new Set(imports ? (await api.listMaps()).map((map) => map.track_id) : []);
   } catch {
     mapImport.setAvailable(false);
+    customMapIDs = new Set();
   }
+  const trackID = player.manifest?.track.id ?? "";
+  eraseTool.setTrack(trackID, customMapIDs.has(trackID));
 }
 
 async function refreshRuns(): Promise<void> {
@@ -457,10 +503,16 @@ player.addEventListener("loaded", (event) => {
   ] as const;
   for (const [input, overlay] of overlays) scene.setOverlay(overlay, input.checked);
 });
+const engineer = new RaceEngineer(required<HTMLElement>("engineer-bubble"));
+player.addEventListener("loaded", () => {
+  engineer.reset();
+  engineer.welcome();
+});
 player.addEventListener("frame", (event) => {
   const detail = (event as CustomEvent<PlayerFrameDetail>).detail;
   updateTelemetry(detail);
   void depthViewport.update(detail.frameIndex);
+  if (!scene.isPreview) engineer.observe(detail.frame, detail.frameIndex, player.playing);
 });
 player.addEventListener("state", (event) => {
   updatePlayerState((event as CustomEvent<PlayerStateDetail>).detail);
@@ -519,8 +571,21 @@ elements.togglePhoto.addEventListener("change", () => {
 });
 
 document.addEventListener("keydown", (event) => {
+  const typing = document.activeElement instanceof HTMLInputElement
+    && ["text", "search", "number"].includes(document.activeElement.type);
+  if ((pathEditor.active || eraseTool.active) && !typing && (event.ctrlKey || event.metaKey)
+    && event.key.toLowerCase() === "z" && !event.shiftKey) {
+    event.preventDefault();
+    if (pathEditor.active) pathEditor.undo();
+    else eraseTool.undo();
+    return;
+  }
   if (event.code === "Escape" && pathEditor.active) {
     pathEditor.close();
+    return;
+  }
+  if (event.code === "Escape" && eraseTool.active) {
+    eraseTool.close();
     return;
   }
   if (["INPUT", "SELECT", "BUTTON"].includes(document.activeElement?.tagName ?? "")) return;

@@ -17,6 +17,7 @@
         <label><span>Map</span><select id="track-filter" aria-label="Filter rollouts by map"><option value="">All maps</option></select></label>
         <label class="rollout-label"><span>Historical rollout</span><select id="rollout-select" aria-label="Select a historical rollout"><option>Loading completed rollouts…</option></select></label>
         <button id="download-run" class="quiet-button" type="button" disabled>Download run</button>
+        <button id="erase-open" class="quiet-button" type="button" hidden title="Erase unwanted bumps or debris from this custom map">Edit Map</button>
         <button id="add-map" class="accent-button" type="button" hidden title="Turn an .obj mesh into a custom map">+ Add Custom Map</button>
       </div>
       <div class="connection-status" role="status" aria-live="polite">
@@ -31,11 +32,11 @@
         <div class="stage-heading"><p id="track-kicker">NO RUN SELECTED</p><h1 id="run-title">Waiting for a completed rollout</h1></div>
         <aside id="path-panel" class="path-panel" hidden aria-labelledby="path-panel-title">
           <header><div><p>PATH EDITOR</p><h2 id="path-panel-title">Edit waypoints</h2></div><button id="path-close" type="button" class="icon-button" aria-label="Exit path editing" title="Exit (Esc)">✕</button></header>
-          <p class="path-stats"><strong id="path-count">0</strong> waypoints · <strong id="path-length">0</strong> m lap</p>
+          <p class="path-stats"><strong id="path-count">0</strong> waypoints · <strong id="path-length">0</strong> m lap · <strong id="path-checkpoints">0</strong> checkpoints</p>
           <div class="field"><span>Waypoints across the path</span>
             <div class="path-count-row"><input id="path-count-range" type="range" min="4" max="400" step="1" aria-label="Number of waypoints" /><input id="path-count-input" type="number" min="3" max="2000" step="1" aria-label="Number of waypoints" /></div>
           </div>
-          <ul class="path-help"><li><b>Drag</b> a waypoint to move it</li><li><b>Double-click</b> a waypoint to delete it</li><li><b>Double-click</b> the path to add a waypoint</li></ul>
+          <ul class="path-help"><li><b>Drag</b> a waypoint to move it</li><li><b>Double-click</b> a waypoint to delete it</li><li><b>Double-click</b> the path to add a waypoint</li><li><b>Ctrl+Z</b> undoes the last change</li><li>Checkpoints (yellow bars): <b>drag</b> to move, <b>double-click</b> to delete, <b>triple-click</b> the map to add</li></ul>
           <div class="path-save">
             <label class="field"><span>Save as</span><input id="path-name" type="text" maxlength="64" placeholder="e.g. fast_line" autocomplete="off" /></label>
             <label class="field"><span>Type</span><select id="path-kind"><option value="raceline">Raceline</option><option value="centerline">Centerline</option></select></label>
@@ -46,6 +47,19 @@
           <details class="path-saved"><summary>Quick Load Recent Saved Paths <span id="path-saved-count"></span></summary><ul id="path-saved-list"></ul></details>
           <footer><button id="path-reset" type="button" class="quiet-button" title="Start again from the run's centre line">Reset</button><button id="path-done" type="button" class="accent-button">Done</button></footer>
         </aside>
+        <aside id="erase-panel" class="path-panel erase-panel" hidden aria-label="Edit map">
+          <header><div><p>MAP EDITOR</p><h2>Erase bumps</h2></div><button id="erase-close" type="button" class="quiet-button small" aria-label="Close">✕</button></header>
+          <p class="path-help">Click or drag on the map to mark scan debris, poles, or bumps. <strong>Apply</strong> flattens them to the floor around them and repaints them.</p>
+          <label class="field"><span>Brush radius <output id="erase-radius-value"></output></span><input id="erase-radius" type="range" min="0.1" max="2" step="0.05" value="0.4" /></label>
+          <p class="path-stats"><strong id="erase-count">0</strong> marks</p>
+          <div class="erase-actions"><button id="erase-undo" type="button" class="quiet-button" title="Ctrl+Z">Undo</button><button id="erase-clear" type="button" class="quiet-button">Clear</button></div>
+          <p id="erase-status" class="import-status" role="status" aria-live="polite"></p>
+          <footer><button id="erase-apply" type="button" class="accent-button" disabled>Apply</button></footer>
+        </aside>
+        <div class="engineer" aria-label="Race engineer">
+          <span class="engineer-icon" title="Your race engineer" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="2.5" y="13" width="4" height="6" rx="1.6" fill="currentColor" stroke="none"/><rect x="17.5" y="13" width="4" height="6" rx="1.6" fill="currentColor" stroke="none"/><path d="M4.5 19c0 2 1.6 3 4 3h2.5"/><rect x="11" y="20.6" width="3.6" height="2.4" rx="1.2" fill="currentColor" stroke="none"/></svg></span>
+          <p id="engineer-bubble" class="engineer-bubble" role="status" aria-live="polite" hidden></p>
+        </div>
         <div class="view-toolbar" aria-label="Scene controls">
           <label>Camera<select id="camera-mode"><option value="chase">Chase · interactive</option><option value="driver">Driver</option><option value="orbit">Orbit</option><option value="top">Top-down</option></select></label>
           <label title="How much of the car's driven path to draw behind it, as a share of the whole run (0 = off)">Trail<input id="trail-length" type="range" min="0" max="100" value="35" /></label>
@@ -131,14 +145,15 @@
     </main>
     <dialog id="map-import" class="map-import" aria-labelledby="map-import-title">
       <form id="map-import-form" method="dialog">
-        <header><h2 id="map-import-title">Add a custom map</h2><p>Turn one coloured <code>.obj</code> mesh into a drivable map with an elevation map and photorealistic terrain.</p></header>
-        <label class="field file-field"><span>Mesh file</span><input id="map-import-file" type="file" accept=".obj" required /></label>
+        <header><h2 id="map-import-title">Add a custom map</h2><p>Turn coloured <code>.obj</code> meshes into a drivable map with an elevation map and photorealistic terrain. Select several files (for example a floor and its walls) to stitch them; they must share one coordinate frame.</p></header>
+        <label class="field file-field"><span>Mesh files</span><input id="map-import-file" type="file" accept=".obj" multiple required /></label>
+        <details class="extra-files"><summary>Extra files</summary><label class="field file-field"><span>Colours from a Gaussian splat (.ply, .usdz) in the same frame</span><input id="map-import-splat" type="file" accept=".ply,.usdz" /></label></details>
         <label class="field"><span>Map name</span><input id="map-import-name" type="text" maxlength="64" placeholder="e.g. pump_track" autocomplete="off" /></label>
         <div class="field-row">
-          <label class="field"><span>Up axis</span><select id="map-import-up"><option value="y">Y-up (ZED, Blender)</option><option value="z">Z-up</option></select></label>
+          <label class="field"><span>Up axis</span><select id="map-import-up"><option value="auto">Automatic</option><option value="y">Y-up (ZED, Blender)</option><option value="z">Z-up</option></select></label>
           <label class="field"><span>Units</span><select id="map-import-units"><option value="m">Metres</option><option value="cm">Centimetres</option><option value="mm">Millimetres</option></select></label>
         </div>
-        <label class="field"><span>Route</span><select id="map-import-route"><option value="auto">Automatic</option><option value="path-colour">Follow a distinct grey path</option><option value="drivable">Largest drivable loop</option></select></label>
+        <label class="field"><span>Route</span><select id="map-import-route"><option value="auto">Automatic</option><option value="path-colour">Follow a distinct grey path</option><option value="drivable">Largest drivable loop</option><option value="corridor">Hallway centre line</option></select></label>
         <progress id="map-import-bar" max="1" value="0" hidden></progress>
         <p id="map-import-status" class="import-status" role="status" aria-live="polite"></p>
         <p id="map-import-result" class="import-result"></p>

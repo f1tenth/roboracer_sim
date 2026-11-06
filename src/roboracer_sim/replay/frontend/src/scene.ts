@@ -3,7 +3,8 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
 import { WheelSpinSmoother } from "./interpolate";
-import { PathEditLayer } from "./pathlayer";
+import { EraseLayer } from "./erase";
+import { CheckpointEditLayer, PathEditLayer } from "./pathlayer";
 import {
   applyMujocoPose,
   mujocoDirectionToThree,
@@ -406,6 +407,31 @@ export function replayAssetURL(
   return api.assetURL(manifest.run_id, path, version);
 }
 
+/** Lap fraction (0-1) of the closed polyline point nearest `position` (x, y). */
+export function lapFraction(reference: number[][], position: number[] | undefined): number {
+  if (!position || reference.length < 2) return 0;
+  const [px = 0, py = 0] = position;
+  let travelled = 0;
+  let best = Infinity;
+  let bestS = 0;
+  reference.forEach((start, index) => {
+    const end = reference[(index + 1) % reference.length] as number[];
+    const [x0 = 0, y0 = 0] = start;
+    const [x1 = 0, y1 = 0] = end;
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const length2 = dx * dx + dy * dy;
+    const t = length2 > 0 ? Math.min(1, Math.max(0, ((px - x0) * dx + (py - y0) * dy) / length2)) : 0;
+    const d = Math.hypot(x0 + t * dx - px, y0 + t * dy - py);
+    if (d < best) {
+      best = d;
+      bestS = travelled + t * Math.sqrt(length2);
+    }
+    travelled += Math.sqrt(length2);
+  });
+  return travelled > 0 ? bestS / travelled : 0;
+}
+
 /**
  * A thin timing line painted across the road where a checkpoint gate stands.
  *
@@ -619,6 +645,14 @@ export class ReplayScene {
   onReferenceDoubleClick: (() => void) | null = null;
   private referencePoints: number[][] | null = null;
   private pathEdit: PathEditLayer | null = null;
+  private eraseLayer: EraseLayer | null = null;
+  private checkpointEdit: CheckpointEditLayer | null = null;
+  /** The run's checkpoints as lap fractions along the reference line. */
+  private checkpointFractionsValue: number[] = [];
+  /** Car position the top-down view last followed; null re-centres it. */
+  private topAnchor: THREE.Vector3 | null = null;
+  /** Map-preview runs show the map alone: no car, trail, or car-following camera. */
+  private previewMode = false;
   private followedPath: THREE.LineLoop | null = null;
   private readonly overlayVisibility: Record<OverlayName, boolean> = {
     reference: true,
@@ -711,10 +745,14 @@ export class ReplayScene {
     this.manifest = manifest;
     this.api = api;
     this.configureFollowedPath(manifest);
+    this.previewMode = manifest.policy?.name === "map-preview";
+    this.vehicle.visible = !this.previewMode;
+    this.trail.visible = !this.previewMode;
     this.currentFrame = null;
     this.chaseCameraOffset.copy(DEFAULT_CHASE_CAMERA_OFFSET);
     this.chaseTargetOffset.copy(DEFAULT_CHASE_TARGET_OFFSET);
     this.chaseInitialized = false;
+    this.topAnchor = null;
     this.assetGeneration += 1;
     this.frameCount = manifest.frame_count;
     this.trailPositions = new Float32Array(this.frameCount * 3);
@@ -796,6 +834,12 @@ export class ReplayScene {
     }
     this.checkpointGroup.visible = this.overlayVisibility.checkpoints;
     this.referencePoints = reference && reference.length ? reference : null;
+    this.checkpointFractionsValue = this.referencePoints
+      ? checkpoints.map((checkpoint) => lapFraction(
+        this.referencePoints as number[][],
+        Array.isArray(checkpoint) ? checkpoint : checkpoint.position,
+      ))
+      : [];
     this.onReferenceLine?.(this.referencePoints);
   }
 
@@ -987,17 +1031,33 @@ export class ReplayScene {
   }
 
   private updateCamera(): void {
+    if (this.previewMode && this.cameraMode === "orbit") {
+      // Exploring a map: the camera stays wherever the user takes it.
+      this.orbit.update();
+      return;
+    }
     if (this.cameraMode === "orbit") {
       this.orbit.target.lerp(this.vehicle.position, 0.16);
       this.orbit.update();
       return;
     }
     if (this.cameraMode === "top") {
-      this.orbit.enabled = false;
-      cameraOffset.copy(this.vehicle.position).add(new THREE.Vector3(0, 30, 0));
-      this.camera.position.copy(cameraOffset);
+      // Zoom and pan like the other views (rotation stays locked); the view
+      // follows the car by moving camera and target together, so the user's
+      // zoom and pan offsets are kept.
+      this.orbit.enabled = true;
       this.camera.up.set(0, 0, -1);
-      this.camera.lookAt(this.vehicle.position);
+      if (!this.topAnchor) {
+        this.topAnchor = this.vehicle.position.clone();
+        this.orbit.target.copy(this.vehicle.position);
+        this.camera.position.copy(this.vehicle.position).add(new THREE.Vector3(0, 30, 0));
+      } else {
+        cameraOffset.copy(this.vehicle.position).sub(this.topAnchor);
+        this.camera.position.add(cameraOffset);
+        this.orbit.target.add(cameraOffset);
+        this.topAnchor.copy(this.vehicle.position);
+      }
+      this.camera.lookAt(this.orbit.target);
       return;
     }
     this.camera.up.set(0, 1, 0);
@@ -1068,12 +1128,19 @@ export class ReplayScene {
       ? mode as CameraMode
       : "chase";
     this.chaseControlActive = false;
-    this.orbit.enabled = this.cameraMode === "orbit" || this.cameraMode === "chase";
+    this.orbit.enabled = this.cameraMode !== "driver";
+    this.orbit.enableRotate = this.cameraMode !== "top";
+    this.orbit.maxDistance = this.cameraMode === "top" ? 300 : 30;
+    this.topAnchor = null;
     // Damping is pleasant for a free orbit, while disabling it in chase makes
     // the stored car-local offsets exactly match the end of each gesture.
     this.orbit.enableDamping = this.cameraMode === "orbit";
     if (this.cameraMode === "orbit") {
       this.camera.up.set(0, 1, 0);
+      if (this.previewMode) {
+        this.frameOverview();
+        return;
+      }
       this.camera.position.copy(this.vehicle.position).add(new THREE.Vector3(-4, 3, 4));
       this.orbit.target.copy(this.vehicle.position);
       this.orbit.update();
@@ -1126,6 +1193,49 @@ export class ReplayScene {
     return this.referencePoints;
   }
 
+  get isPreview(): boolean {
+    return this.previewMode;
+  }
+
+  /** Look at the whole map from above at an angle (the route's extent). */
+  frameOverview(): void {
+    const points = this.referencePoints;
+    if (!points?.length) return;
+    const box = new THREE.Box3();
+    for (const point of points) box.expandByPoint(mujocoPositionToThree(point));
+    const centre = box.getCenter(new THREE.Vector3());
+    const size = Math.max(4, box.getSize(new THREE.Vector3()).length());
+    this.camera.up.set(0, 1, 0);
+    this.orbit.target.copy(centre);
+    this.camera.position.copy(centre).add(new THREE.Vector3(0, 0.75 * size, 0.55 * size));
+    this.camera.far = Math.max(this.camera.far, 6 * size);
+    this.camera.updateProjectionMatrix();
+    this.orbit.update();
+  }
+
+  /** Start marking circles to erase on the loaded map's terrain. */
+  startErase(radius: () => number, onChange: (count: number) => void): EraseLayer | null {
+    this.stopErase();
+    if (!this.trackAsset) return null;
+    this.eraseLayer = new EraseLayer(
+      {
+        scene: this.scene,
+        camera: this.camera,
+        canvas: this.renderer.domElement,
+        controls: this.orbit,
+        terrain: () => this.trackAsset,
+      },
+      radius,
+      onChange,
+    );
+    return this.eraseLayer;
+  }
+
+  stopErase(): void {
+    this.eraseLayer?.dispose();
+    this.eraseLayer = null;
+  }
+
   get editingPath(): boolean {
     return this.pathEdit !== null;
   }
@@ -1139,21 +1249,44 @@ export class ReplayScene {
     const source = points ?? this.referencePoints;
     if (!source || source.length < 3) return null;
     if (this.referenceLine) this.referenceLine.visible = false;
-    this.pathEdit = new PathEditLayer(
-      {
-        scene: this.scene,
-        camera: this.camera,
-        canvas: this.renderer.domElement,
-        controls: this.orbit,
-        terrain: () => this.trackAsset,
-      },
-      source,
-      onChange,
-    );
+    const host = {
+      scene: this.scene,
+      camera: this.camera,
+      canvas: this.renderer.domElement,
+      controls: this.orbit,
+      terrain: () => this.trackAsset,
+    };
+    // Created first so its click handlers run before the waypoint layer's.
+    if (this.referencePoints && this.referencePoints.length >= 3) {
+      this.checkpointGroup.visible = false;
+      this.checkpointEdit = new CheckpointEditLayer(
+        host,
+        this.referencePoints,
+        this.checkpointFractionsValue,
+        (fractions) => this.onCheckpointsChange?.(fractions),
+        () => this.onCheckpointTripleClick?.(),
+      );
+    }
+    this.pathEdit = new PathEditLayer(host, source, onChange);
     return this.pathEdit;
   }
 
+  /** Checkpoint editing alongside the waypoint path, while it is open. */
+  get checkpointLayer(): CheckpointEditLayer | null {
+    return this.checkpointEdit;
+  }
+
+  get checkpointFractions(): number[] {
+    return [...this.checkpointFractionsValue];
+  }
+
+  onCheckpointsChange: ((fractions: number[]) => void) | null = null;
+  onCheckpointTripleClick: (() => void) | null = null;
+
   stopPathEdit(): void {
+    this.checkpointEdit?.dispose();
+    this.checkpointEdit = null;
+    this.checkpointGroup.visible = this.overlayVisibility.checkpoints;
     this.pathEdit?.dispose();
     this.pathEdit = null;
     if (this.referenceLine) this.referenceLine.visible = this.overlayVisibility.reference;
@@ -1193,7 +1326,7 @@ export class ReplayScene {
 
   render(): void {
     this.resize();
-    if (this.cameraMode === "orbit" || this.cameraMode === "chase") this.orbit.update();
+    if (this.cameraMode !== "driver") this.orbit.update();
     this.renderer.render(this.scene, this.camera);
   }
 
@@ -1205,6 +1338,7 @@ export class ReplayScene {
     this.orbit.removeEventListener("end", this.handleControlEnd);
     this.renderer.domElement.removeEventListener("dblclick", this.handleReferenceDoubleClick);
     this.stopPathEdit();
+    this.stopErase();
     this.orbit.dispose();
     disposeObjectResources(this.scene);
     this.renderer.dispose();

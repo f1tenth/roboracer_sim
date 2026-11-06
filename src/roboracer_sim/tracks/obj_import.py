@@ -1,10 +1,14 @@
-"""Turn one coloured OBJ mesh or a Gaussian-splat capture into a custom track.
+"""Turn coloured OBJ meshes or a Gaussian-splat capture into a custom track.
 
 This is the single entry point for custom maps. It converts the mesh into a
 schema-v1 bundle (physics heightfield, surfaces, a verified route, and a
 photorealistic viewer texture), saves it under the user track folder, which
 ``load_track`` searches by default, and can record a map-preview replay for
 the web viewer.
+
+Several OBJ files that share one coordinate frame (for example a floor and
+its walls exported separately) are fused into one map; walls and other
+geometry standing on the floor become solid obstacles.
 
 Gaussian splats (OpenUSD scenes or folders, and 3DGS ``.ply`` files) go through
 ``splat_import``; USD needs ``uv sync --extra splat``.
@@ -13,6 +17,8 @@ Examples:
     roboracer-add-map ~/scans/mesh.obj --name pump_track
     roboracer-add-map ~/scans/hallway --name hallway        # USD Gaussian splats
     roboracer-add-map model.obj --name yard --up z --units cm --route drivable
+    roboracer-add-map floor.obj walls.obj --name office        # stitched, same frame
+    roboracer-add-map floor.obj walls.obj hallway.ply --name office   # coloured by splats
     uv run python examples/run_pure_pursuit.py --track pump_track
 """
 
@@ -23,7 +29,7 @@ import json
 import re
 import shutil
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -33,7 +39,7 @@ from .loader import USER_TRACK_ENV, user_track_dir
 __all__ = ["USER_TRACK_ENV", "ImportedMap", "import_obj_map", "track_id_from", "user_track_dir"]
 
 UNIT_SCALES = {"m": 1.0, "cm": 0.01, "mm": 0.001}
-ROUTE_MODES = ("auto", "path-colour", "drivable")
+ROUTE_MODES = ("auto", "path-colour", "drivable", "corridor")
 _HALF_WIDTHS = (0.6, 0.45, 0.35)
 
 Progress = Callable[[str, float], None]
@@ -90,11 +96,156 @@ def looks_like_path(
     return bool((band & drive).sum() / band.sum() >= min_drivable)
 
 
+_UP_HINT = re.compile(rb"\b([yz])[\s_-]*up\b|\bup[\s_-]*(?:axis)?[\s:=_-]*\+?([yz])\b", re.I)
+
+
+def detect_up_axis(paths: Sequence[Path], sections: Sequence[object]) -> str:
+    """``"y"`` or ``"z"``: which file axis points up.
+
+    A header comment such as ``# ... Z up, meters`` decides first. Otherwise
+    the axis that most of the surface area faces wins, since floors and
+    terrain dominate a drivable scan. ``sections`` are read as stored (Z-up).
+    """
+
+    for path in paths:
+        with Path(path).open("rb") as handle:
+            for _, line in zip(range(40), handle, strict=False):
+                if not line.startswith(b"#"):
+                    continue
+                match = _UP_HINT.search(line)
+                if match:
+                    return (match.group(1) or match.group(2)).decode().lower()
+    facing = np.zeros(3)
+    for section in sections:
+        vertices = section.vertices  # type: ignore[attr-defined]
+        faces = section.faces  # type: ignore[attr-defined]
+        a, b, c = (vertices[faces[:, k]] for k in range(3))
+        # Each triangle's area-weighted normal, summed by absolute axis.
+        facing += np.abs(np.cross(b - a, c - a)).sum(axis=0)
+    return "y" if facing[1] > facing[2] else "z"
+
+
+def flat_floor_under(sections: Sequence[object], *, spacing: float = 0.5) -> object | None:
+    """A flat grey floor at the walls' base when the meshes contain no floor.
+
+    Wall-only exports (floor plans) have almost no upward-facing surface;
+    without a floor there is nothing to drive on. Returns None when the meshes
+    already have one.
+    """
+
+    from .mesh_import import MeshSection
+
+    up_area = total_area = 0.0
+    lowest: list[np.ndarray] = []
+    for section in sections:
+        vertices, faces = section.vertices, section.faces  # type: ignore[attr-defined]
+        a, b, c = (vertices[faces[:, k]] for k in range(3))
+        normals = np.cross(b - a, c - a)
+        total_area += float(np.linalg.norm(normals, axis=1).sum())
+        up_area += float(np.abs(normals[:, 2]).sum())
+        lowest.append(vertices)
+    if total_area <= 0 or up_area > 0.05 * total_area:
+        return None
+    vertices = np.vstack(lowest)
+    (x0, y0), (x1, y1) = vertices[:, :2].min(axis=0), vertices[:, :2].max(axis=0)
+    xs = np.linspace(x0, x1, max(2, int(np.ceil((x1 - x0) / spacing)) + 1))
+    ys = np.linspace(y0, y1, max(2, int(np.ceil((y1 - y0) / spacing)) + 1))
+    xx, yy = np.meshgrid(xs, ys)
+    grid = np.column_stack(
+        (xx.ravel(), yy.ravel(), np.full(xx.size, float(np.percentile(vertices[:, 2], 2))))
+    )
+    rows, columns = xx.shape
+    index = np.arange(rows * columns).reshape(rows, columns)
+    a, b = index[:-1, :-1].ravel(), index[:-1, 1:].ravel()
+    c, d = index[1:, :-1].ravel(), index[1:, 1:].ravel()
+    faces = np.concatenate((np.column_stack((a, b, d)), np.column_stack((a, d, c))))
+    # Only floor the area the walls enclose (doorways up to about 1.5 m wide
+    # are bridged), so routes stay indoors.
+    inside = _enclosed_by_walls(sections, x0, y0, x1, y1)
+    if inside is not None:
+        centres = grid[faces].mean(axis=1)[:, :2]
+        faces = faces[inside(centres)]
+    return MeshSection("added_floor", grid, faces, np.full((grid.shape[0], 3), 0.6))
+
+
+def _enclosed_by_walls(
+    sections: Sequence[object], x0: float, y0: float, x1: float, y1: float, cell: float = 0.1
+) -> Callable[[np.ndarray], np.ndarray] | None:
+    from scipy import ndimage
+
+    from .mesh_import import _surface_samples
+
+    columns = int(np.ceil((x1 - x0) / cell)) + 1
+    rows = int(np.ceil((y1 - y0) / cell)) + 1
+    walls = np.zeros((rows, columns), dtype=bool)
+    for section in sections:
+        points, _ = _surface_samples(section, 1, spacing=0.5 * cell)  # type: ignore[arg-type]
+        ix = np.clip(np.rint((points[:, 0] - x0) / cell).astype(int), 0, columns - 1)
+        iy = np.clip(np.rint((points[:, 1] - y0) / cell).astype(int), 0, rows - 1)
+        walls[iy, ix] = True
+    closed = ndimage.binary_closing(np.pad(walls, 10), iterations=8)[10:-10, 10:-10]
+    inside = ndimage.binary_fill_holes(closed)
+    if inside.sum() <= walls.sum() * 1.5:
+        return None  # the walls enclose nothing; floor everything
+
+    def test(xy: np.ndarray) -> np.ndarray:
+        ix = np.clip(np.rint((xy[:, 0] - x0) / cell).astype(int), 0, columns - 1)
+        iy = np.clip(np.rint((xy[:, 1] - y0) / cell).astype(int), 0, rows - 1)
+        return inside[iy, ix]
+
+    return test
+
+
+def splat_colours(
+    source: Path, terrain: object, up: str, sections: Sequence[object], poses: dict
+) -> Callable[[object, np.ndarray, float], np.ndarray]:
+    """A texture renderer that colours the map from Gaussian splats.
+
+    The splats must share the meshes' horizontal frame. Their floor often sits
+    a few centimetres above or below the mesh floor, so the most common height
+    gap over open floor is measured and removed. Areas the capture never saw
+    keep the mesh's own colours.
+    """
+
+    from .mesh_import import render_orthophoto
+    from .splat_import import read_gaussians, splat_texture_renderer
+
+    gaussians = read_gaussians(source, ply_up=up)
+    xy = gaussians.positions[:, :2]
+    gap = gaussians.positions[:, 2] - terrain.sample(xy)  # type: ignore[attr-defined]
+    solid = gaussians.opacities > 0.2
+    blocked = getattr(terrain, "blocked", None)
+    if blocked is not None:
+        cell, origin = terrain.cell, terrain.origin  # type: ignore[attr-defined]
+        rows, columns = blocked.shape
+        column = np.clip(np.rint((xy[:, 0] - origin[0]) / cell).astype(int), 0, columns - 1)
+        row = np.clip(np.rint((xy[:, 1] - origin[1]) / cell).astype(int), 0, rows - 1)
+        solid &= ~blocked[row, column]
+    near = solid & (np.abs(gap) < 0.6)
+    if near.sum() < 100:
+        raise ValueError(
+            f"{source.name} does not overlap the meshes; it must share their coordinate frame"
+        )
+    counts, edges = np.histogram(gap[near], bins=np.arange(-0.6, 0.62, 0.02))
+    peak = int(counts.argmax())
+    gaussians.positions[:, 2] -= 0.5 * (edges[peak] + edges[peak + 1])
+
+    def mesh_colours(ground: object, bounds: np.ndarray, resolution: float) -> np.ndarray:
+        return render_orthophoto(sections, poses, ground, bounds, resolution=resolution)  # type: ignore[arg-type]
+
+    return splat_texture_renderer(gaussians, background=mesh_colours)
+
+
+def _length(loop: np.ndarray) -> float:
+    closed = np.vstack((loop, loop[:1]))
+    return float(np.linalg.norm(np.diff(closed, axis=0), axis=1).sum())
+
+
 def import_obj_map(
-    obj_path: str | Path,
+    obj_path: str | Path | Sequence[str | Path],
     *,
     name: str | None = None,
-    up: str = "y",
+    up: str = "auto",
     units: str = "m",
     route: str = "auto",
     output_root: str | Path | None = None,
@@ -103,15 +254,25 @@ def import_obj_map(
     cell_size: float = 0.08,
     texture_resolution: float = 0.02,
     maximum_speed: float = 3.0,
+    colour_from: str | Path | None = None,
     progress: Progress | None = None,
 ) -> ImportedMap:
-    """Convert one OBJ mesh into a track bundle under ``output_root``.
+    """Convert one OBJ mesh, or several in one shared frame, into a track bundle.
+
+    Several files are stitched as they are, with no alignment, so they must
+    share one coordinate frame (for example a floor and its walls). Geometry
+    standing on the ground, such as walls, becomes solid obstacles.
 
     ``route`` chooses the reference loop: ``path-colour`` follows a visibly
     distinct grey path (dirt or asphalt through grass), ``drivable`` traces the
-    largest verified loop on gentle ground, and ``auto`` tries the first and
-    falls back to the second, narrowing the track until a loop fits. With
-    ``unique``, an existing name gets a numeric suffix instead of an error.
+    largest verified loop on gentle ground, ``corridor`` follows the middle of
+    hallways around rooms, and ``auto`` tries a path colour first, then keeps
+    the longer of the other two. With ``unique``, an existing name gets a
+    numeric suffix instead of an error.
+
+    ``colour_from`` paints the viewer texture from a Gaussian-splat capture
+    (3DGS ``.ply`` or USD) of the same place, in the meshes' frame; a small
+    height offset between the two is found and removed automatically.
     """
 
     from .centerline_import import CenterlineImportConfig, write_bundle
@@ -120,6 +281,7 @@ def import_obj_map(
         Pose,
         auto_loop,
         build_scan_circuit,
+        corridor_loop,
         fuse_heightfield,
         path_loop,
         read_obj,
@@ -133,7 +295,14 @@ def import_obj_map(
         raise ValueError(f"units must be one of {sorted(UNIT_SCALES)}")
     if route not in ROUTE_MODES:
         raise ValueError(f"route must be one of {ROUTE_MODES}")
-    obj_path = Path(obj_path).expanduser()
+    paths = (
+        [Path(obj_path).expanduser()]
+        if isinstance(obj_path, str | Path)
+        else [Path(path).expanduser() for path in obj_path]
+    )
+    if not paths:
+        raise ValueError("give at least one .obj file")
+    obj_path = paths[0]
     track_id = track_id_from(name or obj_path.stem)
     if track_id in _BUILTIN_ORDER:
         raise ValueError(f"{track_id!r} is a built-in map; choose another name")
@@ -151,11 +320,32 @@ def import_obj_map(
             raise FileExistsError(f"{destination} exists and is not a track bundle")
         shutil.rmtree(destination)
 
-    step("Reading mesh", 0.05)
-    section = read_obj(obj_path, up=up, name=track_id, unit_scale=UNIT_SCALES[units])
-    poses = {track_id: Pose()}
+    step("Reading mesh" if len(paths) == 1 else f"Reading {len(paths)} meshes", 0.05)
+    if up not in ("auto", "y", "z"):
+        raise ValueError("up must be 'auto', 'y', or 'z'")
+    # Read as stored (Z-up), then turn Y-up files upright once the axis is known.
+    sections = [
+        read_obj(path, up="z", name=f"{index}_{path.stem}", unit_scale=UNIT_SCALES[units])
+        for index, path in enumerate(paths)
+    ]
+    if up == "auto":
+        up = detect_up_axis(paths, sections)
+    if up == "y":
+        sections = [
+            replace(
+                section,
+                vertices=np.column_stack(
+                    (section.vertices[:, 0], -section.vertices[:, 2], section.vertices[:, 1])
+                ),
+            )
+            for section in sections
+        ]
+    floor = flat_floor_under(sections)
+    if floor is not None:
+        sections.append(floor)
+    poses = {section.name: Pose() for section in sections}
     step("Building elevation map", 0.25)
-    terrain = fuse_heightfield([section], poses, cell=cell_size)
+    terrain = fuse_heightfield(sections, poses, cell=cell_size, obstacles=True)
 
     step("Finding a route", 0.5)
     loop: np.ndarray | None = None
@@ -172,7 +362,7 @@ def import_obj_map(
         except ValueError:
             if route == "path-colour":
                 raise
-    if loop is None:
+    if loop is None and route in ("auto", "drivable"):
         for width in _HALF_WIDTHS:
             try:
                 loop = auto_loop(terrain, half_width=width)
@@ -180,17 +370,36 @@ def import_obj_map(
                 break
             except ValueError:
                 continue
+    if route in ("auto", "corridor") and used != "path-colour":
+        # Hallways are too narrow for the open-area loop; keep the longer route.
+        try:
+            hall, hall_widths = corridor_loop(terrain)
+        except ValueError:
+            if route == "corridor":
+                raise
+        else:
+            if loop is None or _length(hall) > _length(loop):
+                loop, half_width, used = hall, hall_widths, "corridor"
     if loop is None:
         raise ValueError(
-            "no drivable closed loop fits this mesh; check --up and --units, or scan a "
-            "larger flat area"
+            f"no drivable closed loop fits this mesh (read as {up.upper()}-up); check "
+            "--up and --units, include the floor, or scan a larger flat area"
+        )
+
+    texture_renderer = None
+    if colour_from is not None:
+        step("Reading Gaussian splats for colour", 0.6)
+        texture_renderer = splat_colours(
+            Path(colour_from).expanduser(), terrain, up, sections, poses
         )
 
     step("Rendering photorealistic texture", 0.65)
     config = CenterlineImportConfig(
         track_id=track_id,
         display_name=(name or obj_path.stem).strip() or track_id,
-        description=f"Custom map imported from {obj_path.name} ({used} route).",
+        description=(
+            f"Custom map imported from {', '.join(path.name for path in paths)} ({used} route)."
+        ),
         scale=1.0,
         cell_size=cell_size,
         maximum_speed=maximum_speed,
@@ -203,17 +412,22 @@ def import_obj_map(
         loop,
         config,
         half_width=half_width,
-        sections=[section],
+        sections=sections,
         poses=poses,
         texture_resolution=texture_resolution,
+        # Indoors, all floor clear of walls is on-track: hallway corners are
+        # tighter than a fixed band around the route.
+        drivable_track=used == "corridor",
+        texture_renderer=texture_renderer,
     )
     step("Writing track bundle", 0.85)
     provenance = {
-        "source_mesh": obj_path.name,
+        "source_mesh": ", ".join(path.name for path in paths),
         "up_axis": up,
         "units": units,
         "route": used,
         "fusion": terrain.stats,
+        "colour_source": Path(colour_from).name if colour_from is not None else "mesh",
     }
     root.mkdir(parents=True, exist_ok=True)
     write_bundle(circuit, config, destination, provenance=provenance, browser_mesh=False)
@@ -237,18 +451,33 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "mesh",
         type=Path,
-        help="coloured .obj mesh, or Gaussian splats (USD file or folder, 3DGS .ply)",
+        nargs="+",
+        help=(
+            "coloured .obj mesh(es) sharing one coordinate frame, or Gaussian splats "
+            "(USD file or folder, 3DGS .ply)"
+        ),
     )
     parser.add_argument("--name", help="map name / track ID (default: file name)")
     parser.add_argument(
-        "--up", choices=("y", "z"), default="y", help="mesh up axis (ZED, Blender: y)"
+        "--up",
+        choices=("auto", "y", "z"),
+        default="auto",
+        help="mesh up axis; auto reads the file header or the floor (ZED, Blender: y)",
     )
     parser.add_argument("--units", choices=sorted(UNIT_SCALES), default="m")
     parser.add_argument(
         "--route",
         choices=(*ROUTE_MODES, "camera"),
         default="auto",
-        help="auto picks the best; camera follows a splat capture path",
+        help=(
+            "auto picks the best; corridor follows hallways; camera follows a splat "
+            "capture path"
+        ),
+    )
+    parser.add_argument(
+        "--colour-from",
+        type=Path,
+        help="colour the map from a Gaussian splat (.ply or USD) in the meshes' frame",
     )
     parser.add_argument("--output-root", type=Path, help=f"default: {user_track_dir()}")
     parser.add_argument("--overwrite", action="store_true", help="replace a map with this name")
@@ -272,12 +501,23 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         from .splat_import import import_splat_map, is_splat_source
 
-        if is_splat_source(args.mesh):
+        # One standard entry for every file mix: OBJ files are the geometry,
+        # and a splat given with them colours it; a splat alone is the map.
+        splats = [path for path in args.mesh if is_splat_source(path)]
+        meshes = [path for path in args.mesh if path not in splats]
+        colour_from = args.colour_from
+        if meshes and splats:
+            if len(splats) > 1 or colour_from is not None:
+                parser.error("give one Gaussian splat to colour the meshes")
+            colour_from = splats[0]
+        elif len(splats) > 1:
+            parser.error("Gaussian splats are imported one capture at a time")
+        if not meshes:
             result = import_splat_map(
-                args.mesh,
+                splats[0],
                 name=args.name,
                 route=args.route,
-                ply_up=args.up,
+                ply_up="y" if args.up == "auto" else args.up,  # as before: 3DGS PLY is Y-up
                 output_root=args.output_root,
                 overwrite=args.overwrite,
                 unique=args.unique,
@@ -287,7 +527,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             if args.route == "camera":
                 parser.error("--route camera applies to Gaussian-splat captures")
             result = import_obj_map(
-                args.mesh,
+                meshes,
                 name=args.name,
                 up=args.up,
                 units=args.units,
@@ -295,6 +535,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 output_root=args.output_root,
                 overwrite=args.overwrite,
                 unique=args.unique,
+                colour_from=colour_from,
                 progress=report,
             )
         preview_run = None

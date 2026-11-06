@@ -216,3 +216,19 @@ button:disabled { cursor: not-allowed; opacity: .45; }
   .chart-panel { margin-top: 13px; }
 }
 @media (prefers-reduced-motion: reduce) { *,*::before,*::after { scroll-behavior: auto !important; transition: none !important; } }
+.erase-actions { display: flex; gap: 8px; }
+.erase-actions button { flex: 1; }
+.erase-panel footer { display: flex; justify-content: flex-end; }
+/* Race engineer: a small round badge under the scene toolbar; its messages
+   slide in beside it on race events and fade out. */
+.engineer { position: absolute; top: 78px; right: 22px; z-index: 4; display: flex; flex-direction: row-reverse; align-items: center; gap: 10px; pointer-events: none; }
+.engineer-icon { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 50%; color: var(--acid); background: rgba(10,14,11,.9); border: 1px solid rgba(198,255,61,.45); box-shadow: 0 6px 20px #0008, 0 0 0 3px rgba(198,255,61,.06); backdrop-filter: blur(12px); pointer-events: auto; }
+.engineer-bubble { margin: 0; max-width: 300px; padding: 9px 12px; color: var(--ink); font-size: 12px; line-height: 1.4; background: rgba(10,14,11,.94); border: 1px solid #39433c; border-left: 2px solid var(--acid); border-radius: 8px; box-shadow: 0 10px 30px #0009; opacity: 0; transform: translateX(12px) scale(.97); }
+.engineer-bubble.visible { animation: engineer-say 5s ease forwards; }
+@keyframes engineer-say {
+  0% { opacity: 0; transform: translateX(12px) scale(.97); }
+  6%, 88% { opacity: 1; transform: none; }
+  100% { opacity: 0; transform: translateX(6px); }
+}
+@media (prefers-reduced-motion: reduce) { .engineer-bubble.visible { animation: none; opacity: 1; transform: none; } }
+.extra-files summary { cursor: pointer; color: var(--muted); font-size: 12px; margin: 2px 0 6px; }

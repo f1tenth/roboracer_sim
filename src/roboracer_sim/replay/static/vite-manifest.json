@@ -1,6 +1,6 @@
 {
-  "_three-C3YgK5lm.js": {
-    "file": "assets/three-C3YgK5lm.js",
+  "_three-BpIOPa3i.js": {
+    "file": "assets/three-BpIOPa3i.js",
     "name": "three"
   },
   "_uplot-CfTC3R5v.js": {
@@ -8,7 +8,7 @@
     "name": "uplot"
   },
   "index.html": {
-    "file": "assets/index-CMQ9TLlT.js",
+    "file": "assets/index-Clni7GIn.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -17,16 +17,16 @@
     ]
   },
   "src/app.ts": {
-    "file": "assets/app-D91HOkrp.js",
+    "file": "assets/app-CZfphws_.js",
     "name": "app",
     "src": "src/app.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_uplot-CfTC3R5v.js",
-      "_three-C3YgK5lm.js"
+      "_three-BpIOPa3i.js",
+      "_uplot-CfTC3R5v.js"
     ],
     "css": [
-      "assets/app-Det76Lfb.css"
+      "assets/app-Dp0OSlvO.css"
     ]
   }
 }
