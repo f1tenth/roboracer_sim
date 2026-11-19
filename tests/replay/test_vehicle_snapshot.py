@@ -192,7 +192,8 @@ def test_vehicle_glb_uses_authored_scaled_wheel_mesh_and_mujoco_pose() -> None:
     compiled_positions = np.asarray(model.mesh_vert[start : start + count])
     np.testing.assert_allclose(positions.min(axis=0), compiled_positions.min(axis=0))
     np.testing.assert_allclose(positions.max(axis=0), compiled_positions.max(axis=0))
-    np.testing.assert_allclose(model.mesh_scale[mesh_id], (1.25, 1.0, 1.25))
+    body_scale = VehicleConfig().body_scale
+    np.testing.assert_allclose(model.mesh_scale[mesh_id], (1.25, body_scale, 1.25))
     w, x, y, z = np.asarray(model.geom_quat[wheel_id])
     np.testing.assert_allclose(
         wheel_geom["rotation"],
@@ -306,7 +307,8 @@ def test_snapshot_vehicle_asset_records_selected_camera_geometry(tmp_path: Path)
     camera = snapshot.viewer_config["viewer"]["sensor_camera"]
 
     assert camera["name"] == "terrain_depth"
-    assert camera["position"] == pytest.approx((0.26, 0.0, 0.36))
+    body_scale = VehicleConfig().body_scale
+    assert camera["position"] == pytest.approx((0.26 * body_scale, 0.0, 0.36 * body_scale))
     assert camera["fovy"] == pytest.approx(60.0)
     assert camera["near"] == pytest.approx(0.1)
     assert camera["far"] == pytest.approx(4.0)

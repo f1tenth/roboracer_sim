@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#0a0d0c" />
     <meta name="description" content="Local 3D playback and metrics for RoboRacer simulation rollouts" />
     <title>RoboRacer Replay</title>
-    <script type="module" crossorigin src="/static/assets/index-Clni7GIn.js"></script>
+    <script type="module" crossorigin src="/static/assets/index-CUFvbnJp.js"></script>
   </head>
   <body>
     <header class="topbar">
@@ -19,6 +19,7 @@
         <label class="rollout-label"><span>Historical rollout</span><select id="rollout-select" aria-label="Select a historical rollout"><option>Loading completed rollouts…</option></select></label>
         <button id="download-run" class="quiet-button" type="button" disabled>Download run</button>
         <button id="erase-open" class="quiet-button" type="button" hidden title="Erase unwanted bumps or debris from this custom map">Edit Map</button>
+        <button id="export-map" class="quiet-button" type="button" hidden title="Download this custom map, with your edits, as a .zip you can load again with + Add Custom Map">Export Map</button>
         <button id="add-map" class="accent-button" type="button" hidden title="Turn an .obj mesh into a custom map">+ Add Custom Map</button>
       </div>
       <div class="connection-status" role="status" aria-live="polite">
@@ -62,7 +63,7 @@
           <p id="engineer-bubble" class="engineer-bubble" role="status" aria-live="polite" hidden></p>
         </div>
         <div class="view-toolbar" aria-label="Scene controls">
-          <label>Camera<select id="camera-mode"><option value="chase">Chase · interactive</option><option value="driver">Driver</option><option value="orbit">Orbit</option><option value="top">Top-down</option></select></label>
+          <label>Camera<select id="camera-mode"><option value="chase">Chase · interactive</option><option value="driver">Driver</option><option value="zed">ZED camera · 16 cm</option><option value="orbit">Orbit</option><option value="top">Top-down</option></select></label>
           <label title="How much of the car's driven path to draw behind it, as a share of the whole run (0 = off)">Trail<input id="trail-length" type="range" min="0" max="100" value="35" /></label>
           <details class="overlay-menu">
             <summary>Overlays</summary>
@@ -147,7 +148,7 @@
     <dialog id="map-import" class="map-import" aria-labelledby="map-import-title">
       <form id="map-import-form" method="dialog">
         <header><h2 id="map-import-title">Add a custom map</h2><p>Turn coloured <code>.obj</code> meshes into a drivable map with an elevation map and photorealistic terrain. Select several files (for example a floor and its walls) to stitch them; they must share one coordinate frame.</p></header>
-        <label class="field file-field"><span>Mesh files</span><input id="map-import-file" type="file" accept=".obj" multiple required /></label>
+        <label class="field file-field"><span>Mesh files (.obj), or an exported map (.zip)</span><input id="map-import-file" type="file" accept=".obj,.zip" multiple required /></label>
         <details class="extra-files"><summary>Extra files</summary><label class="field file-field"><span>Colours from a Gaussian splat (.ply, .usdz) in the same frame</span><input id="map-import-splat" type="file" accept=".ply,.usdz" /></label></details>
         <label class="field"><span>Map name</span><input id="map-import-name" type="text" maxlength="64" placeholder="e.g. pump_track" autocomplete="off" /></label>
         <div class="field-row">

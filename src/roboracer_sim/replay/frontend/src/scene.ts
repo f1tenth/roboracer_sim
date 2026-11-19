@@ -21,7 +21,18 @@ import type {
 } from "./types";
 import type { ReplayAPI } from "./api";
 
-type CameraMode = "chase" | "driver" | "orbit" | "top";
+type CameraMode = "chase" | "driver" | "zed" | "orbit" | "top";
+const CAMERA_MODES: CameraMode[] = ["chase", "driver", "zed", "orbit", "top"];
+/** ZED camera on the car: lens height above the ground and field of view. */
+const ZED_HEIGHT = 0.16;
+const ZED_FORWARD = 0.2;
+const ZED_FOV = 70;
+/**
+ * Chassis origin above the floor for the default 1/10 car at rest, measured
+ * in replays (the mount-height formula plus about 3 mm of suspension sag).
+ */
+const CAR_ORIGIN_HEIGHT = 0.032;
+const DEFAULT_FOV = 52;
 type OverlayName = "reference" | "checkpoints" | "surface" | "frustum" | "followed";
 
 const CAR_GREEN = new THREE.Color("#c6ff3d");
@@ -241,6 +252,14 @@ export function disposeObjectResources(root: THREE.Object3D): void {
   for (const geometry of geometries) geometry.dispose();
 }
 
+/** The `comment roboracer_up <axis>` note in a PLY header, if present. */
+export function plyUpAxis(bytes: ArrayBuffer): string | null {
+  const head = new TextDecoder("ascii").decode(bytes.slice(0, 4096));
+  const end = head.indexOf("end_header");
+  const header = end >= 0 ? head.slice(0, end) : "";
+  return /^comment roboracer_up (\w+)/m.exec(header)?.[1] ?? null;
+}
+
 /** Make a surface-label GLB readable above the base terrain without z-fighting. */
 export function prepareSurfaceOverlay(root: THREE.Object3D, visible: boolean): void {
   root.rotation.x = -Math.PI / 2;
@@ -391,6 +410,9 @@ function viewerConfig(manifest: RolloutManifest): ViewerConfig {
     surface_asset: configured.surface_asset ?? assetEnding("surface_labels.glb"),
     vehicle_asset: configured.vehicle_asset ?? assetEnding("vehicle.glb"),
     albedo_asset: configured.albedo_asset ?? assetEnding("albedo.png"),
+    splat_asset: configured.splat_asset ?? assetEnding("scene.ply") ?? assetEnding("scene.splat"),
+    splat_ceiling_asset: configured.splat_ceiling_asset
+      ?? assetEnding("ceiling.ply") ?? assetEnding("ceiling.splat"),
     track_metadata: configured.track_metadata ?? assetEnding("metadata.json"),
   };
 }
@@ -597,7 +619,7 @@ function makeSensorFrustum(): THREE.LineSegments {
 export class ReplayScene {
   private readonly scene = new THREE.Scene();
   private readonly renderer: THREE.WebGLRenderer;
-  private readonly camera = new THREE.PerspectiveCamera(52, 1, 0.03, 1200);
+  private readonly camera = new THREE.PerspectiveCamera(DEFAULT_FOV, 1, 0.03, 1200);
   private readonly orbit: OrbitControls;
   private readonly chaseCameraOffset = DEFAULT_CHASE_CAMERA_OFFSET.clone();
   private readonly chaseTargetOffset = DEFAULT_CHASE_TARGET_OFFSET.clone();
@@ -647,6 +669,11 @@ export class ReplayScene {
   private pathEdit: PathEditLayer | null = null;
   private eraseLayer: EraseLayer | null = null;
   private checkpointEdit: CheckpointEditLayer | null = null;
+  /** Photorealistic Gaussian-splat view of the map, when the run has one. */
+  private splatView: THREE.Object3D | null = null;
+  private sparkRenderer: THREE.Object3D | null = null;
+  /** Ceiling splats, shown only from the ground-level ZED camera. */
+  private splatCeiling: THREE.Object3D | null = null;
   /** The run's checkpoints as lap fractions along the reference line. */
   private checkpointFractionsValue: number[] = [];
   /** Car position the top-down view last followed; null re-centres it. */
@@ -863,6 +890,7 @@ export class ReplayScene {
       this.vehicle.remove(this.vehicleAsset);
       disposeObjectResources(this.vehicleAsset);
     }
+    this.removeSplatView();
     this.trackAsset = null;
     this.surfaceOverlay = null;
     this.vehicleAsset = null;
@@ -923,6 +951,18 @@ export class ReplayScene {
           console.warn("Could not apply terrain albedo texture", error);
         }
       }
+    }
+    if (viewer.splat_asset) {
+      const splatAsset = viewer.splat_asset;
+      const ceilingAsset = viewer.splat_ceiling_asset;
+      void (async () => {
+        await this.loadSplatView(assetURL(splatAsset), splatAsset, generation, false);
+        if (ceilingAsset) {
+          await this.loadSplatView(assetURL(ceilingAsset), ceilingAsset, generation, true);
+        }
+      })().catch((error: unknown) => {
+        console.warn("Could not load the Gaussian-splat view", error);
+      });
     }
     if (viewer.surface_asset) {
       const gltf = await load(viewer.surface_asset);
@@ -1061,6 +1101,18 @@ export class ReplayScene {
       return;
     }
     this.camera.up.set(0, 1, 0);
+    if (this.cameraMode === "zed") {
+      // The recording rig: a ZED camera on the car, its lens ZED_HEIGHT above
+      // the ground (the car origin sits CAR_ORIGIN_HEIGHT up), looking level.
+      this.orbit.enabled = false;
+      const lift = ZED_HEIGHT - CAR_ORIGIN_HEIGHT;
+      cameraOffset.set(ZED_FORWARD, lift, 0).applyQuaternion(this.vehicle.quaternion);
+      this.camera.position.copy(cameraOffset.add(this.vehicle.position));
+      scratch.set(ZED_FORWARD + 4, lift, 0).applyQuaternion(this.vehicle.quaternion)
+        .add(this.vehicle.position);
+      this.camera.lookAt(scratch);
+      return;
+    }
     if (this.cameraMode === "driver") {
       this.orbit.enabled = false;
       cameraOffset.set(0.38, 0.18, 0).applyQuaternion(this.vehicle.quaternion);
@@ -1124,11 +1176,20 @@ export class ReplayScene {
 
   setCameraMode(mode: string): void {
     const previousMode = this.cameraMode;
-    this.cameraMode = ["chase", "driver", "orbit", "top"].includes(mode)
+    this.cameraMode = CAMERA_MODES.includes(mode as CameraMode)
       ? mode as CameraMode
       : "chase";
     this.chaseControlActive = false;
-    this.orbit.enabled = this.cameraMode !== "driver";
+    const onboard = this.cameraMode === "driver" || this.cameraMode === "zed";
+    this.orbit.enabled = !onboard;
+    const fov = this.cameraMode === "zed" ? ZED_FOV : DEFAULT_FOV;
+    if (this.camera.fov !== fov) {
+      this.camera.fov = fov;
+      this.camera.updateProjectionMatrix();
+    }
+    // The car would fill the ZED view; the real camera does not see it.
+    this.vehicle.visible = this.cameraMode !== "zed";
+    this.applySplatVisibility();
     this.orbit.enableRotate = this.cameraMode !== "top";
     this.orbit.maxDistance = this.cameraMode === "top" ? 300 : 30;
     this.topAnchor = null;
@@ -1313,7 +1374,80 @@ export class ReplayScene {
   setPhotoTerrain(enabled: boolean): void {
     this.photoTerrain = enabled;
     if (this.trackAsset) setTerrainPhoto(this.trackAsset, enabled);
+    this.applySplatVisibility();
   }
+
+  get hasSplatView(): boolean {
+    return this.splatView !== null;
+  }
+
+  /**
+   * Load the map's Gaussian splats with Spark (fetched on demand: it is large).
+   * The splats are a visual stand-in for the terrain; physics, picking, and
+   * editing keep using the heightfield, which stays raycastable while hidden.
+   */
+  private async loadSplatView(
+    url: string,
+    name: string,
+    generation: number,
+    ceiling: boolean,
+  ): Promise<void> {
+    const spark = await import("@sparkjsdev/spark");
+    if (generation !== this.assetGeneration) return;
+    if (!this.sparkRenderer) {
+      this.sparkRenderer = new spark.SparkRenderer({ renderer: this.renderer });
+      this.scene.add(this.sparkRenderer);
+    }
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(`splat view unavailable (${response.status})`);
+    const bytes = await response.arrayBuffer();
+    if (generation !== this.assetGeneration) return;
+    // Full 3DGS .ply files keep view-dependent colour; .splat is the compact form.
+    const fileType = name.toLowerCase().endsWith(".ply")
+      ? spark.SplatFileType.PLY
+      : spark.SplatFileType.SPLAT;
+    const mesh = new spark.SplatMesh({ fileBytes: bytes, fileType });
+    await mesh.initialized;
+    if (generation !== this.assetGeneration) {
+      mesh.dispose();
+      return;
+    }
+    // Splats are stored in MuJoCo Z-up coordinates, like the terrain GLB,
+    // except PLY captures kept in their own Y-up frame (noted in the header),
+    // which already match three.js.
+    const holder = new THREE.Group();
+    holder.rotation.x = plyUpAxis(bytes) === "y" ? 0 : -Math.PI / 2;
+    holder.add(mesh);
+    if (ceiling) this.splatCeiling = holder;
+    else this.splatView = holder;
+    this.scene.add(holder);
+    this.applySplatVisibility();
+  }
+
+  private applySplatVisibility(): void {
+    const showSplats = this.splatView !== null && this.photoTerrain;
+    if (this.splatView) this.splatView.visible = showSplats;
+    // The ceiling would block every overhead view; the ZED camera sees it.
+    if (this.splatCeiling) this.splatCeiling.visible = showSplats && this.cameraMode === "zed";
+    // Photo mode shows only the splats. The collision terrain (floor and
+    // walls) is hidden but stays raycastable for picking and editing.
+    if (this.trackAsset) this.trackAsset.visible = !showSplats;
+  }
+
+  private removeSplatView(): void {
+    if (this.trackAsset) this.trackAsset.visible = true;
+    for (const holder of [this.splatView, this.splatCeiling]) {
+      if (!holder) continue;
+      this.scene.remove(holder);
+      holder.traverse((object) => {
+        const disposable = object as unknown as { dispose?: () => void };
+        if (object !== holder && typeof disposable.dispose === "function") disposable.dispose();
+      });
+    }
+    this.splatView = null;
+    this.splatCeiling = null;
+  }
+
 
   setOverlay(name: OverlayName, visible: boolean): void {
     this.overlayVisibility[name] = visible;
@@ -1326,7 +1460,7 @@ export class ReplayScene {
 
   render(): void {
     this.resize();
-    if (this.cameraMode !== "driver") this.orbit.update();
+    if (this.cameraMode !== "driver" && this.cameraMode !== "zed") this.orbit.update();
     this.renderer.render(this.scene, this.camera);
   }
 

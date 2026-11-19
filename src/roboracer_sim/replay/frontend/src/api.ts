@@ -154,6 +154,31 @@ export class ReplayAPI {
     return ((await response.json()) as { run_id: string }).run_id;
   }
 
+  /** Download URL of a custom map as a reloadable .zip. */
+  exportMapURL(trackID: string): string {
+    return `${this.baseURL}/maps/${encodeURIComponent(trackID)}/export`;
+  }
+
+  /** Load an exported map .zip; returns the map ID and its preview run. */
+  async restoreMap(file: Blob, name: string): Promise<{ track_id: string; run_id: string }> {
+    const query = new URLSearchParams({ unique: "true" });
+    if (name) query.set("name", name);
+    const response = await fetch(`${this.baseURL}/maps/restore?${query.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/zip", Accept: "application/json" },
+      body: file,
+    });
+    const result = (await response.json().catch(() => ({}))) as {
+      track_id?: string;
+      run_id?: string;
+      detail?: string;
+    };
+    if (!response.ok || !result.track_id || !result.run_id) {
+      throw new Error(result.detail ?? `Could not load the map (${response.status})`);
+    }
+    return { track_id: result.track_id, run_id: result.run_id };
+  }
+
   /** Flatten `[x, y, radius]` circles on a custom map; returns its new preview run. */
   async eraseMap(trackID: string, circles: number[][]): Promise<string> {
     const response = await fetch(`${this.baseURL}/maps/${encodeURIComponent(trackID)}/erase`, {

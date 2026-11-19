@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 
+from roboracer_sim.config import VehicleConfig
 from roboracer_sim.model import (
     MODEL_NAMES,
     ackermann_polynomial_coefficients,
@@ -125,11 +126,18 @@ def test_generated_scene_has_repaired_vehicle_invariants() -> None:
     wheel_mesh = root.find(f"./asset/mesh[@name='{MODEL_NAMES.wheel_visual_mesh}']")
     assert wheel_mesh is not None
     assert wheel_mesh.get("file") == "wheel.stl"
-    assert wheel_mesh.get("scale") == "1 1 1"
+    # Default 1/10 car: the authored 0.10 m wheel scaled radially to the
+    # configured radius and across its width by the body scale.
+    defaults = VehicleConfig()
+    radial = defaults.wheel_radius / 0.10
+    scale = tuple(float(value) for value in wheel_mesh.get("scale", "").split())
+    assert scale == pytest.approx((radial, defaults.body_scale, radial))
+    half_width = 0.05 * defaults.body_scale
     for name in MODEL_NAMES.wheel_collision_geoms:
         geom = root.find(f".//geom[@name='{name}']")
         assert geom is not None and geom.get("type") == "capsule"
-        assert geom.get("fromto") == "0 -0.05 0 0 0.05 0"
+        fromto = tuple(float(value) for value in geom.get("fromto", "").split())
+        assert fromto == pytest.approx((0, -half_width, 0, 0, half_width, 0))
 
     steering = root.find(".//actuator/position[@name='steering_position']")
     assert steering is not None and steering.get("ctrlrange") == "-0.42 0.42"

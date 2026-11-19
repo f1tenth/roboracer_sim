@@ -43,7 +43,7 @@ class PurePursuitConfig:
     speed_lookahead_gain: float = 0.25
     maximum_lookahead: float = 1.25
     minimum_speed: float = 0.8
-    maximum_speed: float = 3.0
+    maximum_speed: float = 8.0
     obstacle_speed: float = 2.2
     authored_speed_scale: float = 0.75
     maximum_lateral_acceleration: float = 1.6

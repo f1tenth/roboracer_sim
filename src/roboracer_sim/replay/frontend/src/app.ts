@@ -434,9 +434,23 @@ const eraseTool = new EraseTool(
     pathEditor.close();
   },
 );
+const exportMap = required<HTMLButtonElement>("export-map");
+exportMap.addEventListener("click", () => {
+  const trackID = player.manifest?.track.id;
+  if (!trackID) return;
+  const link = document.createElement("a");
+  link.href = api.exportMapURL(trackID);
+  link.download = `${trackID}.zip`;
+  link.click();
+});
+function offerMapTools(trackID: string): void {
+  const custom = customMapIDs.has(trackID);
+  eraseTool.setTrack(trackID, custom);
+  exportMap.hidden = !custom;
+}
 player.addEventListener("loaded", () => {
   const trackID = player.manifest?.track.id ?? "";
-  eraseTool.setTrack(trackID, customMapIDs.has(trackID));
+  offerMapTools(trackID);
   // A map preview is for exploring: free orbit over the whole map, no car.
   if (scene.isPreview) {
     elements.cameraMode.value = "orbit";
@@ -453,8 +467,7 @@ async function detectImports(): Promise<void> {
     mapImport.setAvailable(false);
     customMapIDs = new Set();
   }
-  const trackID = player.manifest?.track.id ?? "";
-  eraseTool.setTrack(trackID, customMapIDs.has(trackID));
+  offerMapTools(player.manifest?.track.id ?? "");
 }
 
 async function refreshRuns(): Promise<void> {

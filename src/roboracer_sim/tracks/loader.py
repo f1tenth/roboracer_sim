@@ -52,10 +52,12 @@ _BUILTIN_ORDER = (
 # The packaged reusable vehicle is authored at these nominal dimensions.  They
 # are used only to keep generated spawn poses conservatively above terrain at
 # all four wheel footprints; runtime VehicleConfig remains authoritative.
-_SPAWN_HALF_WHEELBASE_M = 0.24
-_SPAWN_HALF_TRACK_M = 0.22
-_SPAWN_SUSPENSION_Z_M = 0.0488
-_SPAWN_WHEEL_RADIUS_M = 0.10
+# Default car footprint (``VehicleConfig``), for placing spawns on terrain.
+_SPAWN_HALF_WHEELBASE_M = 0.5 * 0.3302
+_SPAWN_HALF_TRACK_M = 0.5 * 0.3027
+_SPAWN_WHEEL_RADIUS_M = 0.055
+# Suspension roots above the chassis origin (``model.suspension_mount_height``).
+_SPAWN_SUSPENSION_Z_M = 0.6879 * 0.0488 + (_SPAWN_WHEEL_RADIUS_M - 0.6879 * 0.10)
 _SPAWN_CONTACT_MARGIN_M = 0.005
 
 

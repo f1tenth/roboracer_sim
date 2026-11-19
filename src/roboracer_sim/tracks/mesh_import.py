@@ -1101,29 +1101,8 @@ def corridor_loop(
     )
     edge = ndimage.distance_transform_edt(drive) * terrain.cell
     # Half the car's width over the tyres, plus a small margin to each wall.
-    body = 0.5 * VehicleConfig().track_width + 0.05 + 0.05
-    core = edge >= body
-    labels, count = ndimage.label(core)
-    if not count:
-        raise ValueError("no free space is wide enough for the car")
-    skeleton = _thin(core)
-    kernel = np.ones((3, 3))
-    kernel[1, 1] = 0
-    while True:
-        neighbours = ndimage.convolve(skeleton.astype(np.int32), kernel, mode="constant")
-        tips = skeleton & (neighbours <= 1)
-        if not tips.any():
-            break
-        skeleton &= ~tips
-    if not skeleton.any():
-        raise ValueError("the free space has no loop to drive around")
-    labels, count = ndimage.label(skeleton, structure=np.ones((3, 3)))
-    sizes = ndimage.sum(skeleton, labels, range(1, count + 1))
-    skeleton = labels == 1 + int(np.argmax(sizes))
-    enclosed = ndimage.binary_fill_holes(skeleton)
-    if (enclosed & ~skeleton).sum() * terrain.cell**2 < 1.0:
-        raise ValueError("the free space has no loop to drive around")
-    outline = _trace_boundary(enclosed)[:, ::-1] * terrain.cell + terrain.origin
+    vehicle = VehicleConfig()
+    body = 0.5 * vehicle.track_width + 0.05 * vehicle.body_scale + 0.05
 
     def clearance_at(points: np.ndarray) -> np.ndarray:
         coords = (
@@ -1132,23 +1111,64 @@ def corridor_loop(
         )
         return ndimage.map_coordinates(edge, coords, order=1, mode="nearest")
 
-    raw = _closed_resample(outline, 0.25)
-    loop = _closed_resample(_periodic_smooth(_closed_resample(outline, 0.1), 3.0), 0.25)
-    # Smoothing must never pull the route into a wall; keep the raw centre
-    # line wherever the smoothed one loses clearance.
-    nearest = cKDTree_query(raw, loop)
-    loop = np.where((clearance_at(loop) >= body)[:, None], loop, raw[nearest])
-    # Round the corners while staying near the middle: repeated smoothing cuts
-    # each bend toward its inside, and any point that would come within
-    # ``body`` plus a margin of a wall keeps its previous place. The margin
-    # leaves room for controllers that cut corners further.
-    for _ in range(300):
-        candidate = _periodic_smooth(loop, 2.0)
-        keep = clearance_at(candidate) >= body + 0.1
-        loop = _closed_resample(np.where(keep[:, None], candidate, loop), 0.25)
-    dense = _closed_resample(loop, 0.05)
-    if dense.shape[0] < 64 or float(clearance_at(dense).min()) < body - 0.05:
-        raise ValueError("no hallway loop keeps the car clear of the walls")
+    def centre_loop(threshold: float) -> np.ndarray:
+        """Trace the loop through free space at least ``threshold`` from walls."""
+
+        core = edge >= threshold
+        labels, count = ndimage.label(core)
+        if not count:
+            raise ValueError("no free space is wide enough for the car")
+        skeleton = _thin(core)
+        kernel = np.ones((3, 3))
+        kernel[1, 1] = 0
+        while True:
+            neighbours = ndimage.convolve(skeleton.astype(np.int32), kernel, mode="constant")
+            tips = skeleton & (neighbours <= 1)
+            if not tips.any():
+                break
+            skeleton &= ~tips
+        if not skeleton.any():
+            raise ValueError("the free space has no loop to drive around")
+        labels, count = ndimage.label(skeleton, structure=np.ones((3, 3)))
+        sizes = ndimage.sum(skeleton, labels, range(1, count + 1))
+        skeleton = labels == 1 + int(np.argmax(sizes))
+        enclosed = ndimage.binary_fill_holes(skeleton)
+        if (enclosed & ~skeleton).sum() * terrain.cell**2 < 1.0:
+            raise ValueError("the free space has no loop to drive around")
+        outline = _trace_boundary(enclosed)[:, ::-1] * terrain.cell + terrain.origin
+
+        raw = _closed_resample(outline, 0.25)
+        loop = _closed_resample(_periodic_smooth(_closed_resample(outline, 0.1), 3.0), 0.25)
+        # Smoothing must never pull the route into a wall; keep the raw centre
+        # line wherever the smoothed one loses clearance.
+        nearest = cKDTree_query(raw, loop)
+        loop = np.where((clearance_at(loop) >= body)[:, None], loop, raw[nearest])
+        # Round the corners while staying near the middle: repeated smoothing cuts
+        # each bend toward its inside, and any point that would come within
+        # ``body`` plus a margin of a wall keeps its previous place. The margin
+        # leaves room for controllers that cut corners further.
+        for _ in range(300):
+            candidate = _periodic_smooth(loop, 2.0)
+            keep = clearance_at(candidate) >= body + 0.1
+            loop = _closed_resample(np.where(keep[:, None], candidate, loop), 0.25)
+        dense = _closed_resample(loop, 0.05)
+        if dense.shape[0] < 64 or float(clearance_at(dense).min()) < body - 0.05:
+            raise ValueError("no hallway loop keeps the car clear of the walls")
+        return loop
+
+    # A small car fits through doorways, which can pull the traced loop into
+    # side rooms and against door frames. Trace with wider thresholds until
+    # one gives a loop that keeps the actual car clear of the walls.
+    failure: ValueError | None = None
+    for extra in (0.0, 0.05, 0.1, 0.15, 0.2):
+        try:
+            loop = centre_loop(body + extra)
+            break
+        except ValueError as error:
+            failure = failure or error
+    else:
+        assert failure is not None
+        raise failure
     # Start (and so put the start/finish gate) in the middle of the straightest
     # stretch: cars cut hallway corners, which would miss a gate placed there.
     forward = np.roll(loop, -1, axis=0) - loop

@@ -67,7 +67,11 @@ def test_player_contract_is_latest_autoplay_non_looping_and_lazy() -> None:
 def test_dependency_versions_are_exact_and_built_output_is_local() -> None:
     package = json.loads((FRONTEND / "package.json").read_text(encoding="utf-8"))
     lock = json.loads((FRONTEND / "package-lock.json").read_text(encoding="utf-8"))
-    assert package["dependencies"] == {"three": "0.180.0", "uplot": "1.6.31"}
+    assert package["dependencies"] == {
+        "@sparkjsdev/spark": "2.4.0",
+        "three": "0.180.0",
+        "uplot": "1.6.31",
+    }
     assert package["devDependencies"]["typescript"] == "5.9.2"
     assert package["devDependencies"]["vite"] == "7.3.6"
     assert package["devDependencies"]["vitest"] == "4.1.11"

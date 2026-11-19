@@ -35,7 +35,9 @@ def test_nondefault_vehicle_geometry_reaches_the_compiled_model() -> None:
             (-0.5 * config.wheelbase, -0.5 * config.track_width),
         ]
     )
-    expected_suspension_z = 0.0488 + (config.wheel_radius - 0.10)
+    expected_suspension_z = config.body_scale * 0.0488 + (
+        config.wheel_radius - config.body_scale * 0.10
+    )
 
     np.testing.assert_allclose(model.body_pos[suspension_ids, :2], expected_offsets)
     np.testing.assert_allclose(model.body_pos[suspension_ids, 2], expected_suspension_z)
@@ -64,7 +66,7 @@ def test_nondefault_vehicle_geometry_reaches_the_compiled_model() -> None:
     assert len(set(np.asarray(visual_mesh_ids).tolist())) == 1
     np.testing.assert_allclose(
         model.mesh_scale[int(visual_mesh_ids[0])],
-        (config.wheel_radius / 0.10, 1.0, config.wheel_radius / 0.10),
+        (config.wheel_radius / 0.10, config.body_scale, config.wheel_radius / 0.10),
     )
 
     inertia_scale = (config.wheel_radius / 0.10) ** 2
@@ -129,4 +131,18 @@ def test_authored_left_wheel_visual_faces_outward_without_rotating_physics() -> 
     np.testing.assert_allclose(
         model.jnt_axis[np.asarray(ids.wheel_joints)],
         np.tile((0.0, 1.0, 0.0), (4, 1)),
+    )
+
+
+def test_loader_spawn_footprint_matches_default_vehicle() -> None:
+    from roboracer_sim.config import VehicleConfig
+    from roboracer_sim.model import suspension_mount_height
+    from roboracer_sim.tracks import loader
+
+    vehicle = VehicleConfig()
+    assert loader._SPAWN_HALF_WHEELBASE_M == pytest.approx(0.5 * vehicle.wheelbase)
+    assert loader._SPAWN_HALF_TRACK_M == pytest.approx(0.5 * vehicle.track_width)
+    assert loader._SPAWN_WHEEL_RADIUS_M == pytest.approx(vehicle.wheel_radius)
+    assert loader._SPAWN_SUSPENSION_Z_M == pytest.approx(
+        suspension_mount_height(vehicle.wheel_radius, vehicle.body_scale)
     )

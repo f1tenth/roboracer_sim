@@ -167,9 +167,9 @@ def test_road_reset_rejects_corridor_narrower_than_vehicle_footprint() -> None:
     track = load_track("flat_debug")
     narrow_reference = replace(
         track.reference_line,
-        # This corridor can fit the 0.22 m zero-heading half-track plus the
+        # This corridor can fit the 0.151 m zero-heading half-track plus the
         # 0.05 m margin, but not the wheelbase contribution at +/-0.3 rad.
-        widths=np.full_like(track.reference_line.widths, 0.30),
+        widths=np.full_like(track.reference_line.widths, 0.22),
     )
     narrow_track = replace(track, reference_line=narrow_reference)
 
@@ -177,7 +177,7 @@ def test_road_reset_rejects_corridor_narrower_than_vehicle_footprint() -> None:
         ValueError,
         match=(
             r"road_randomized reset cannot fit the configured vehicle footprint: "
-            r"reference 0 left half-width 0.3 m must exceed 0.331099 m"
+            r"reference 0 left half-width 0.22 m must exceed 0.243\d* m"
         ),
     ):
         MjxRacingEnv(
@@ -242,12 +242,14 @@ def test_road_reset_scalar_matches_jit_vmap_and_covers_phase(
     scalar = _ready(jax.jit(flat_road_env.reset)(keys[0]))
     batched = _ready(jax.jit(jax.vmap(flat_road_env.reset))(keys))
 
-    np.testing.assert_allclose(batched[0][0], scalar[0], rtol=1e-6, atol=1e-6)
+    # float32 GPU math reorders across batch sizes; 100 settling steps of the
+    # light 1/10-scale car amplify that rounding to a few 1e-6.
+    np.testing.assert_allclose(batched[0][0], scalar[0], rtol=2e-5, atol=2e-5)
     np.testing.assert_allclose(
         batched[1].data.qpos[0],
         scalar[1].data.qpos,
-        rtol=1e-6,
-        atol=1e-6,
+        rtol=2e-5,
+        atol=2e-5,
     )
     assert batched[0].shape == (batch_size, flat_road_env.observation_size)
     assert batched[1].previous_lateral_error_cost.shape == (batch_size,)

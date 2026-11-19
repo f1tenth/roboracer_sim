@@ -199,6 +199,25 @@ def snapshot_track_assets(
         albedo = writer.add_asset(albedo_source, albedo_path)
         metadata_asset = writer.add_asset(metadata_source, metadata_path)
 
+    # Optional photorealistic Gaussian-splat view (visual only), with the
+    # ceiling kept separate so overhead cameras can see in.
+    splat_assets: dict[str, str] = {}
+    browser_assets = getattr(track, "browser_assets", {})
+    if isinstance(browser_assets, Mapping):
+        for key, stem, viewer_key in (
+            ("splat", "scene", "splat_asset"),
+            ("splat_ceiling", "ceiling", "splat_ceiling_asset"),
+        ):
+            if key not in browser_assets:
+                continue
+            suffix = Path(str(browser_assets[key])).suffix.lower()
+            path = f"{prefix}/{stem}{suffix if suffix in ('.ply', '.splat') else '.splat'}"
+            with TemporaryDirectory(prefix="roboracer-track-splat-") as temporary:
+                source = Path(temporary) / Path(path).name
+                source.write_bytes(track.browser_asset_bytes(key))
+                writer.add_asset(source, path)
+            splat_assets[viewer_key] = path
+
     source_manifest: AssetDescriptor | None = None
     source_path = getattr(track, "source_path", None)
     if source_path is not None:
@@ -217,6 +236,7 @@ def snapshot_track_assets(
                 "track_metadata": metadata_path,
                 "reference_line": metadata["reference_line"],
                 "checkpoints": metadata["checkpoints"],
+                **splat_assets,
             },
             "surface_names": metadata["surface_names"],
         }

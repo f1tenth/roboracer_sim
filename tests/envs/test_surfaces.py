@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from roboracer_sim import load_track
+from roboracer_sim.config import VehicleConfig
 from roboracer_sim.model import load_mujoco_model, resolve_model_ids
 from roboracer_sim.racing import make_jax_track, sample_surface
 
@@ -109,7 +110,7 @@ def test_surface_friction_changes_native_acceleration_and_wheel_slip() -> None:
         mujoco.mju_quat2Mat(rotation, data.qpos[3:7])
         body_speed = float((rotation.reshape(3, 3).T @ data.qvel[:3])[0])
         wheel_dofs = np.asarray([model.jnt_dofadr[joint] for joint in ids.wheel_joints])
-        wheel_speed = float(np.mean(data.qvel[wheel_dofs]) * 0.1)
+        wheel_speed = float(np.mean(data.qvel[wheel_dofs]) * VehicleConfig().wheel_radius)
         return body_speed, wheel_speed
 
     grippy_body, grippy_wheel = response(1.0)

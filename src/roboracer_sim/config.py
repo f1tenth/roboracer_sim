@@ -52,9 +52,13 @@ class VehicleConfig:
     steering_limit: float = 0.38
     minimum_target_speed: float = -2.0
     maximum_target_speed: float = 5.0
-    wheelbase: float = 0.48
-    track_width: float = 0.44
-    wheel_radius: float = 0.10
+    # A 1/10-scale F1TENTH car: 0.33 m wheelbase, Traxxas-size wheels, and
+    # every other chassis dimension (body, mounts, cameras, collision box)
+    # scaled by ``body_scale`` from the 0.48 m-wheelbase authored template.
+    wheelbase: float = 0.3302
+    track_width: float = 0.3027
+    wheel_radius: float = 0.055
+    body_scale: float = 0.6879
     settling_steps: int = 100
     spawn_xy_noise: float = 0.05
     spawn_yaw_noise: float = 0.03
@@ -74,6 +78,7 @@ class VehicleConfig:
         _positive("wheelbase", self.wheelbase)
         _positive("track_width", self.track_width)
         _positive("wheel_radius", self.wheel_radius)
+        _positive("body_scale", self.body_scale)
         _integer("settling_steps", self.settling_steps, minimum=0)
         _nonnegative("spawn_xy_noise", self.spawn_xy_noise)
         _nonnegative("spawn_yaw_noise", self.spawn_yaw_noise)

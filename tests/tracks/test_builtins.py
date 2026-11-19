@@ -7,6 +7,8 @@ import tomllib
 import numpy as np
 import pytest
 
+from roboracer_sim.config import VehicleConfig
+from roboracer_sim.model import suspension_mount_height
 from roboracer_sim.tracks import (
     LapProgress,
     TrackArrays,
@@ -488,12 +490,22 @@ def test_spawn_is_road_aligned_and_all_tires_start_near_contact(track_id: str) -
         )
         np.testing.assert_allclose(rotation, frame, atol=2e-6)
 
-        wheel_offsets = np.asarray(((0.24, 0.22), (0.24, -0.22), (-0.24, 0.22), (-0.24, -0.22)))
+        vehicle = VehicleConfig()
+        half_wheelbase, half_track = 0.5 * vehicle.wheelbase, 0.5 * vehicle.track_width
+        wheel_offsets = np.asarray(
+            (
+                (half_wheelbase, half_track),
+                (half_wheelbase, -half_track),
+                (-half_wheelbase, half_track),
+                (-half_wheelbase, -half_track),
+            )
+        )
+        mount = suspension_mount_height(vehicle.wheel_radius, vehicle.body_scale)
         tire_bottoms = (
             np.asarray(spawn.position)
             + wheel_offsets[:, :1] * rotation[:, 0]
             + wheel_offsets[:, 1:] * rotation[:, 1]
-            + (0.0488 - 0.10) * rotation[:, 2]
+            + (mount - vehicle.wheel_radius) * rotation[:, 2]
         )
         clearances = tire_bottoms[:, 2] - track.sample_height(tire_bottoms[:, :2])
         assert np.all(clearances >= 0.005 - 2e-6)

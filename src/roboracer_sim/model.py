@@ -105,9 +105,10 @@ class _VehicleModelConfig:
     steering_limit: float = 0.38
     minimum_target_speed: float = -2.0
     maximum_target_speed: float = 5.0
-    wheelbase: float = 0.48
-    track_width: float = 0.44
-    wheel_radius: float = 0.10
+    wheelbase: float = 0.3302
+    track_width: float = 0.3027
+    wheel_radius: float = 0.055
+    body_scale: float = 0.6879
 
     @property
     def control_timestep(self) -> float:
@@ -140,7 +141,7 @@ def _coerce_vehicle_config(config: object | None) -> _VehicleModelConfig:
         raise ValueError("target speed limits must be finite")
     if result.minimum_target_speed >= result.maximum_target_speed:
         raise ValueError("minimum_target_speed must be below maximum_target_speed")
-    dimensions = (result.wheelbase, result.track_width, result.wheel_radius)
+    dimensions = (result.wheelbase, result.track_width, result.wheel_radius, result.body_scale)
     if any(not math.isfinite(value) or value <= 0 for value in dimensions):
         raise ValueError("vehicle geometry dimensions must be finite and positive")
     return result
@@ -230,8 +231,8 @@ def action_to_physical(
 def ackermann_steering_angles(
     center_angle: Any,
     *,
-    wheelbase: float = 0.48,
-    track_width: float = 0.44,
+    wheelbase: float = 0.3302,
+    track_width: float = 0.3027,
 ) -> tuple[Any, Any]:
     """Return exact front-left and front-right steering angles.
 
@@ -252,8 +253,8 @@ def ackermann_steering_angles(
 
 def ackermann_polynomial_coefficients(
     *,
-    wheelbase: float = 0.48,
-    track_width: float = 0.44,
+    wheelbase: float = 0.3302,
+    track_width: float = 0.3027,
 ) -> tuple[tuple[float, ...], tuple[float, ...]]:
     """Fourth-order Taylor coefficients accepted by MJCF joint equality."""
 
@@ -269,6 +270,75 @@ def ackermann_polynomial_coefficients(
 
 def _format_numbers(values: Sequence[float]) -> str:
     return " ".join(f"{float(value):.12g}" for value in values)
+
+
+#: Authored height of the suspension roots above the chassis origin (m).
+AUTHORED_SUSPENSION_Z = 0.0488
+#: Wheel radius the template's suspension height was authored for (m).
+AUTHORED_WHEEL_RADIUS = 0.10
+
+
+def suspension_mount_height(wheel_radius: float, body_scale: float) -> float:
+    """Suspension-root height above the chassis origin.
+
+    Wheels larger or smaller than the (scaled) authored wheel move their
+    mounts up or down by the difference, so ride height follows the body.
+    """
+
+    return body_scale * AUTHORED_SUSPENSION_Z + (
+        wheel_radius - body_scale * AUTHORED_WHEEL_RADIUS
+    )
+
+
+def _scale_vehicle_body(root: ET.Element, scale: float, mesh_names: set[str]) -> None:
+    """Scale the authored chassis uniformly: lengths, meshes, and inertias.
+
+    Positions, box sizes, and mesh scales of the chassis subtree are scaled;
+    masses are kept, so inertias scale with the square. Wheels, whose radius,
+    width, placement, and inertia come from ``VehicleConfig``, are left to
+    the code that follows.
+    """
+
+    if scale == 1.0:
+        return
+
+    def scaled(value: str, factor: float) -> str:
+        return _format_numbers(tuple(float(item) * factor for item in value.split()))
+
+    wheel_bodies = {"wheel_fl", "wheel_fr", "wheel_bl", "wheel_br"}
+    chassis = root.find(f".//body[@name='{MODEL_NAMES.chassis_body}']")
+    if chassis is None:
+        raise RuntimeError("vehicle template has no named chassis body")
+    chassis_pos = chassis.get("pos")
+
+    def visit(element: ET.Element, in_wheel: bool) -> None:
+        in_wheel = in_wheel or (element.tag == "body" and element.get("name") in wheel_bodies)
+        if in_wheel and element.tag in ("inertial", "geom"):
+            pass  # set from VehicleConfig below
+        else:
+            if "pos" in element.attrib:
+                element.set("pos", scaled(element.get("pos", ""), scale))
+            if (
+                element.tag == "geom"
+                and element.get("type") == "box"
+                and "size" in element.attrib
+            ):
+                element.set("size", scaled(element.get("size", ""), scale))
+            if "fromto" in element.attrib:
+                element.set("fromto", scaled(element.get("fromto", ""), scale))
+            if element.tag == "inertial" and "diaginertia" in element.attrib:
+                element.set("diaginertia", scaled(element.get("diaginertia", ""), scale**2))
+        for child in element:
+            visit(child, in_wheel)
+
+    visit(chassis, False)
+    if chassis_pos is not None:
+        chassis.set("pos", chassis_pos)  # the spawn pose, not a body dimension
+    for mesh in root.findall("./asset/mesh"):
+        name = mesh.get("name")
+        if name not in mesh_names or name == MODEL_NAMES.wheel_visual_mesh:
+            continue  # track meshes; the wheel is scaled with its radius below
+        mesh.set("scale", scaled(mesh.get("scale", "1 1 1"), scale))
 
 
 def _collision_heightfield_shape(
@@ -536,6 +606,12 @@ def build_scene_xml(
             raise RuntimeError(f"vehicle template has no {tag} section")
         root.append(copy.deepcopy(section))
 
+    _scale_vehicle_body(
+        root,
+        config.body_scale,
+        {str(child.get("name")) for child in template_asset if child.tag == "mesh"},
+    )
+
     steering_range = _format_numbers((-config.steering_limit, config.steering_limit))
     command_joint = root.find(f".//joint[@name='{MODEL_NAMES.steering_command_joint}']")
     if command_joint is None:
@@ -546,13 +622,14 @@ def build_scene_xml(
 
     # Keep the compiled physical geometry consistent with VehicleConfig.  The
     # reusable template is authored at a 0.48 m wheelbase, 0.44 m track, and
-    # 0.10 m wheel radius; scene generation relocates the suspension roots and
+    # 0.10 m wheel radius, then scaled by ``body_scale`` (above); scene
+    # generation relocates the suspension roots and
     # scales the authored visual wheel mesh and resizes the collision wheels
     # for other validated values.  wheel.stl is authored with Y as its axle;
     # scale only radial X/Z so its modeled width remains unchanged.
     half_wheelbase = 0.5 * config.wheelbase
     half_track = 0.5 * config.track_width
-    suspension_z = 0.0488 + (config.wheel_radius - 0.10)
+    suspension_z = suspension_mount_height(config.wheel_radius, config.body_scale)
     suspension_positions = {
         "suspension_fl": (half_wheelbase, half_track, suspension_z),
         "suspension_fr": (half_wheelbase, -half_track, suspension_z),
@@ -577,7 +654,7 @@ def build_scene_xml(
         _format_numbers(
             (
                 authored_scale[0] * radial_scale,
-                authored_scale[1],
+                authored_scale[1] * config.body_scale,
                 authored_scale[2] * radial_scale,
             )
         ),
@@ -604,6 +681,8 @@ def build_scene_xml(
                 f"{MODEL_NAMES.wheel_visual_mesh!r} mesh"
             )
         collision_geom.set("size", f"{config.wheel_radius:.12g}")
+        half_width = 0.05 * config.body_scale
+        collision_geom.set("fromto", _format_numbers((0, -half_width, 0, 0, half_width, 0)))
         wheel_inertial = wheel_body.find("inertial")
         if wheel_inertial is None:
             raise RuntimeError(f"wheel body {wheel_name!r} has no explicit inertia")
@@ -616,6 +695,21 @@ def build_scene_xml(
             "diaginertia",
             _format_numbers(tuple(value * inertia_scale for value in base_inertia)),
         )
+
+    # Wheel-hinge rotor inertia, damping, and friction are authored for the
+    # 0.10 m wheel. Felt at the ground they grow as 1/r^2 (and 1/r), so scale
+    # them with the wheel to keep launch and coasting behaviour unchanged.
+    wheel_ratio = config.wheel_radius / AUTHORED_WHEEL_RADIUS
+    hinge_default = root.find("./default//default[@class='vehicle_wheel_hinge']/joint")
+    if hinge_default is None:
+        raise RuntimeError("vehicle template has no wheel-hinge joint defaults")
+    for joint_name in MODEL_NAMES.wheel_joints:
+        joint = root.find(f".//joint[@name='{joint_name}']")
+        if joint is None:
+            raise RuntimeError(f"vehicle template has no joint {joint_name!r}")
+        for attribute, power in (("armature", 2), ("damping", 2), ("frictionloss", 1)):
+            value = float(joint.get(attribute, hinge_default.get(attribute, "0")))
+            joint.set(attribute, f"{value * wheel_ratio**power:.12g}")
 
     inner_left, inner_right = ackermann_steering_angles(
         config.steering_limit,
@@ -642,7 +736,6 @@ def build_scene_xml(
         assert speed_actuator is not None
         speed_actuator.set("ctrlrange", speed_range)
         speed_actuator.set("gear", f"{config.wheel_radius:.12g}")
-
     left_coefficients, right_coefficients = ackermann_polynomial_coefficients(
         wheelbase=config.wheelbase,
         track_width=config.track_width,

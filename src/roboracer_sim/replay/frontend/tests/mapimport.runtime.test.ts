@@ -112,6 +112,19 @@ describe("add custom map dialog", () => {
     expect(importMap.mock.calls[0]?.[0]).toEqual([file, capture]);
   });
 
+  it("loads an exported map .zip instead of converting", async () => {
+    const restoreMap = vi.fn().mockResolvedValue({ track_id: "hall_copy", run_id: "run-r" });
+    const importMap = vi.fn();
+    const { dialog, elements, onReady } = build({ restoreMap, importMap, importStatus: vi.fn() });
+    const archive = new File(["PK"], "hall.zip");
+    Object.defineProperty(elements.file, "files", { value: [archive], configurable: true });
+    elements.name.value = "hall_copy";
+    await dialog.submit();
+    expect(restoreMap).toHaveBeenCalledWith(archive, "hall_copy");
+    expect(importMap).not.toHaveBeenCalled();
+    expect(onReady).toHaveBeenCalledWith(expect.objectContaining({ run_id: "run-r" }));
+  });
+
   it("reports conversion failures and allows a retry", async () => {
     const { dialog, elements, onReady } = build({
       importMap: vi.fn().mockResolvedValue(job("failed", { message: "no drivable closed loop" })),

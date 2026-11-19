@@ -19,6 +19,7 @@ Examples:
     roboracer-add-map model.obj --name yard --up z --units cm --route drivable
     roboracer-add-map floor.obj walls.obj --name office        # stitched, same frame
     roboracer-add-map floor.obj walls.obj hallway.ply --name office   # coloured by splats
+    roboracer-add-map office.zip --name office_copy            # an exported map
     uv run python examples/run_pure_pursuit.py --track pump_track
 """
 
@@ -196,44 +197,181 @@ def _enclosed_by_walls(
     return test
 
 
-def splat_colours(
-    source: Path, terrain: object, up: str, sections: Sequence[object], poses: dict
-) -> Callable[[object, np.ndarray, float], np.ndarray]:
-    """A texture renderer that colours the map from Gaussian splats.
+def aligned_splats(
+    source: Path, terrain: object, up: str, route: np.ndarray | None = None
+) -> object:
+    """Read Gaussian splats and lift or lower them onto the mesh floor.
 
     The splats must share the meshes' horizontal frame. Their floor often sits
     a few centimetres above or below the mesh floor, so the most common height
-    gap over open floor is measured and removed. Areas the capture never saw
-    keep the mesh's own colours.
+    gap over open floor is measured and removed. With a ``route``, only the
+    floor along it is measured: that is the floor the car drives on and its
+    cameras see, while baseboards and wall feet elsewhere form dense layers of
+    splats a hand-width up that would otherwise be taken for the floor.
     """
 
-    from .mesh_import import render_orthophoto
-    from .splat_import import read_gaussians, splat_texture_renderer
+    from scipy import ndimage
+
+    from .splat_import import read_gaussians
 
     gaussians = read_gaussians(source, ply_up=up)
     xy = gaussians.positions[:, :2]
-    gap = gaussians.positions[:, 2] - terrain.sample(xy)  # type: ignore[attr-defined]
-    solid = gaussians.opacities > 0.2
+    # Measure against the bare floor, over open floor away from walls.
+    gap = gaussians.positions[:, 2] - floor_height(terrain, xy)
+    open_floor = terrain.scanned.copy()  # type: ignore[attr-defined]
     blocked = getattr(terrain, "blocked", None)
     if blocked is not None:
-        cell, origin = terrain.cell, terrain.origin  # type: ignore[attr-defined]
-        rows, columns = blocked.shape
-        column = np.clip(np.rint((xy[:, 0] - origin[0]) / cell).astype(int), 0, columns - 1)
-        row = np.clip(np.rint((xy[:, 1] - origin[1]) / cell).astype(int), 0, rows - 1)
-        solid &= ~blocked[row, column]
+        margin = max(1, int(round(0.3 / terrain.cell)))  # type: ignore[attr-defined]
+        open_floor &= ~ndimage.binary_dilation(blocked, iterations=margin)
+        if open_floor.sum() < 50:
+            open_floor = terrain.scanned & ~blocked  # type: ignore[attr-defined]
+    cell, origin = terrain.cell, terrain.origin  # type: ignore[attr-defined]
+    rows, columns = open_floor.shape
+    column = np.clip(np.rint((xy[:, 0] - origin[0]) / cell).astype(int), 0, columns - 1)
+    row = np.clip(np.rint((xy[:, 1] - origin[1]) / cell).astype(int), 0, rows - 1)
+    solid = (gaussians.opacities > 0.2) & open_floor[row, column]
     near = solid & (np.abs(gap) < 0.6)
+    if route is not None and len(route) > 1:
+        from scipy.spatial import cKDTree
+
+        distance, _ = cKDTree(np.asarray(route)[:, :2]).query(xy)
+        on_route = near & (distance < 0.3)
+        if on_route.sum() >= 100:
+            near = on_route
     if near.sum() < 100:
         raise ValueError(
             f"{source.name} does not overlap the meshes; it must share their coordinate frame"
         )
-    counts, edges = np.histogram(gap[near], bins=np.arange(-0.6, 0.62, 0.02))
+    counts, edges = np.histogram(
+        gap[near], bins=np.arange(-0.6, 0.62, 0.02), weights=gaussians.opacities[near]
+    )
     peak = int(counts.argmax())
     gaussians.positions[:, 2] -= 0.5 * (edges[peak] + edges[peak + 1])
+    return gaussians
+
+
+def splat_colours(
+    gaussians: object, sections: Sequence[object], poses: dict
+) -> Callable[[object, np.ndarray, float], np.ndarray]:
+    """A texture renderer that colours the map from aligned Gaussian splats.
+
+    Areas the capture never saw keep the mesh's own colours.
+    """
+
+    from .mesh_import import render_orthophoto
+    from .splat_import import splat_texture_renderer
 
     def mesh_colours(ground: object, bounds: np.ndarray, resolution: float) -> np.ndarray:
         return render_orthophoto(sections, poses, ground, bounds, resolution=resolution)  # type: ignore[arg-type]
 
-    return splat_texture_renderer(gaussians, background=mesh_colours)
+    return splat_texture_renderer(gaussians, background=mesh_colours)  # type: ignore[arg-type]
+
+
+def floor_height(terrain: object, xy: np.ndarray) -> np.ndarray:
+    """Floor height under each point, ignoring walls and other obstacles.
+
+    The collision heightfield raises walls to their tops and guesses outside
+    the scan; both would make floor splats look far below the floor. Open,
+    scanned floor cells are used, and every other cell takes the height of
+    the nearest one.
+    """
+
+    from scipy import ndimage
+
+    heights = terrain.heights  # type: ignore[attr-defined]
+    valid = terrain.scanned.copy()  # type: ignore[attr-defined]
+    blocked = getattr(terrain, "blocked", None)
+    if blocked is not None:
+        valid &= ~blocked
+    if valid.any() and not valid.all():
+        _, (rows, columns) = ndimage.distance_transform_edt(~valid, return_indices=True)
+        heights = heights[rows, columns]
+    cell, origin = terrain.cell, terrain.origin  # type: ignore[attr-defined]
+    coords = ((xy[:, 1] - origin[1]) / cell, (xy[:, 0] - origin[0]) / cell)
+    return ndimage.map_coordinates(heights, coords, order=1, mode="nearest")
+
+
+def add_splat_view(
+    destination: Path,
+    gaussians: object,
+    terrain: object,
+    *,
+    source: Path | None = None,
+    up: str = "z",
+    ceiling: float = 1.6,
+) -> None:
+    """Store the splats as the map's photorealistic 3-D view (visual only).
+
+    Every splat is kept and only lifted or lowered onto the bundle's floor.
+    Splats more than ``ceiling`` metres above the floor go into a separate
+    ceiling file, which the viewer hides for overhead cameras and shows for
+    ground-level ones. A ``.ply`` source keeps its original records
+    (view-dependent colour included); USD sources use the ``.splat`` format.
+    Physics keeps using the heightfield.
+    """
+
+    from hashlib import sha256
+
+    from numpy.lib.recfunctions import repack_fields
+
+    from .loader import load_track
+    from .splat_import import read_ply_records, splat_file_bytes, write_ply_records
+
+    track = load_track(destination)
+    route = np.asarray(track.reference_line.points)
+    # The bundle stores heights relative to the route's lowest point.
+    shift = float(np.median(terrain.sample(route[:, :2]) - route[:, 2]))  # type: ignore[attr-defined]
+
+    positions = gaussians.positions  # type: ignore[attr-defined]
+    rise = positions[:, 2] - floor_height(terrain, positions[:, :2])
+    upper = rise > ceiling
+
+    records = None
+    if source is not None and source.suffix.lower() == ".ply" and up in ("y", "z"):
+        records = read_ply_records(source)
+        if len(records) != len(positions):
+            records = None
+    files: dict[str, bytes] = {}
+    if records is not None:
+        # Same splats in the same order: one vertical offset maps the file's
+        # heights onto the bundle's. Normals are unused by splat renderers.
+        # A Y-up file stays in its own frame (rotating it would also mean
+        # rotating its view-dependent colour); a header comment tells the
+        # viewer, and its up axis takes the height offset.
+        vertical = "z" if up == "z" else "y"
+        offset = float(np.median(positions[:, 2] - records[vertical])) - shift
+        kept = [name for name in records.dtype.names or () if name not in ("nx", "ny", "nz")]
+        records = repack_fields(records[kept])
+        records[vertical] += np.float32(offset)
+        comments = (f"roboracer_up {up}",)
+        files["splat"] = write_ply_records(
+            destination / "scene.ply", records[~upper], comments=comments
+        )
+        if upper.any():
+            files["splat_ceiling"] = write_ply_records(
+                destination / "ceiling.ply", records[upper], comments=comments
+            )
+        names = {"splat": "scene.ply", "splat_ceiling": "ceiling.ply"}
+    else:
+        moved = replace(gaussians, positions=positions - np.array((0.0, 0.0, shift)))
+        for key, mask, name in (
+            ("splat", ~upper, "scene.splat"),
+            ("splat_ceiling", upper, "ceiling.splat"),
+        ):
+            if mask.any():
+                files[key] = splat_file_bytes(moved.subset(mask))  # type: ignore[attr-defined]
+                (destination / name).write_bytes(files[key])
+        names = {"splat": "scene.splat", "splat_ceiling": "ceiling.splat"}
+
+    manifest = destination / "manifest.toml"
+    text = manifest.read_text(encoding="utf-8")
+    entries = "".join(f'{key} = "{names[key]}"\n' for key in files)
+    hashes = "".join(
+        f'"browser.{key}" = "{sha256(data).hexdigest()}"\n' for key, data in files.items()
+    )
+    text = text.replace("[browser]\n", f"[browser]\n{entries}", 1)
+    text = text.replace("[hashes]\n", f"[hashes]\n{hashes}", 1)
+    manifest.write_text(text, encoding="utf-8")
 
 
 def _length(loop: np.ndarray) -> float:
@@ -387,11 +525,11 @@ def import_obj_map(
         )
 
     texture_renderer = None
+    gaussians = None
     if colour_from is not None:
         step("Reading Gaussian splats for colour", 0.6)
-        texture_renderer = splat_colours(
-            Path(colour_from).expanduser(), terrain, up, sections, poses
-        )
+        gaussians = aligned_splats(Path(colour_from).expanduser(), terrain, up, route=loop)
+        texture_renderer = splat_colours(gaussians, sections, poses)
 
     step("Rendering photorealistic texture", 0.65)
     config = CenterlineImportConfig(
@@ -431,6 +569,11 @@ def import_obj_map(
     }
     root.mkdir(parents=True, exist_ok=True)
     write_bundle(circuit, config, destination, provenance=provenance, browser_mesh=False)
+    if gaussians is not None:
+        step("Adding the photorealistic splat view", 0.9)
+        add_splat_view(
+            destination, gaussians, terrain, source=Path(colour_from).expanduser(), up=up
+        )
     widths = np.asarray(circuit.reference_widths)[:, 0]
     return ImportedMap(
         track_id=track_id,
@@ -499,10 +642,32 @@ def main(argv: Sequence[str] | None = None) -> None:
             print(f"[{int(100 * fraction):3d}%] {stage}", flush=True)
 
     try:
+        from .bundle_archive import is_map_archive, restore_map
         from .splat_import import import_splat_map, is_splat_source
 
-        # One standard entry for every file mix: OBJ files are the geometry,
-        # and a splat given with them colours it; a splat alone is the map.
+        # One standard entry for every file mix: an exported map .zip is
+        # restored; OBJ files are the geometry, and a splat given with them
+        # colours it; a splat alone is the map.
+        if len(args.mesh) == 1 and is_map_archive(args.mesh[0]):
+            restored = restore_map(
+                args.mesh[0],
+                name=args.name,
+                output_root=args.output_root,
+                overwrite=args.overwrite,
+                unique=args.unique,
+            )
+            run = None
+            if args.preview_root is not None:
+                from ..replay.preview import record_map_preview
+
+                run = record_map_preview(restored, args.preview_root)
+            if args.json:
+                done = {"done": True, "track_id": restored.name, "path": str(restored)}
+                done |= {"route": "restored", "lap_length_m": None, "run_id": run}
+                print(json.dumps(done), flush=True)
+            else:
+                print(f"Map {restored.name!r} restored to {restored}")
+            return
         splats = [path for path in args.mesh if is_splat_source(path)]
         meshes = [path for path in args.mesh if path not in splats]
         colour_from = args.colour_from

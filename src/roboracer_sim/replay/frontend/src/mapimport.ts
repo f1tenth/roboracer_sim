@@ -93,6 +93,26 @@ export class MapImportDialog {
     this.elements.bar.hidden = !active;
   }
 
+  /** Load a map exported with "Export Map". */
+  private async restore(file: File, name: string): Promise<void> {
+    try {
+      this.setStatus("Loading exported map…", 0.5, true);
+      const restored = await this.api.restoreMap(file, name);
+      this.setStatus(`Map “${restored.track_id}” is ready.`, 1, false);
+      this.elements.result.textContent = `Run any example on it with --track ${restored.track_id}`;
+      this.onReady({
+        job_id: "restore", name: restored.track_id, state: "done", stage: "Ready", progress: 1,
+        message: "", track_id: restored.track_id, run_id: restored.run_id, lap_length_m: null,
+        route: "restored",
+      });
+    } catch (error: unknown) {
+      this.setStatus(error instanceof Error ? error.message : String(error), 0, false);
+      this.elements.submit.disabled = false;
+    } finally {
+      this.busy = false;
+    }
+  }
+
   async submit(): Promise<void> {
     const meshes = Array.from(this.elements.file.files ?? []);
     const splat = this.elements.splat?.files?.[0];
@@ -112,6 +132,10 @@ export class MapImportDialog {
     };
     this.busy = true;
     this.elements.submit.disabled = true;
+    if (meshes.length === 1 && /\.zip$/i.test(file.name)) {
+      await this.restore(file, this.elements.name.value.trim());
+      return;
+    }
     try {
       const what = files.length === 1 ? "mesh" : `${files.length} files`;
       this.setStatus(`Uploading ${what}…`, 0, true);

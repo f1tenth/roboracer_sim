@@ -274,6 +274,76 @@ def create_app(
     erase_custom_map.__annotations__["request"] = Request
     app.post("/api/maps/{track_id}/erase")(erase_custom_map)
 
+    def custom_bundle(track_id: str) -> Path:
+        from ..tracks.loader import user_track_dir
+
+        active = require_imports()
+        root = active.track_root if active.track_root is not None else user_track_dir()
+        bundle = (root / track_id).resolve()
+        if bundle.parent != root.resolve() or not (bundle / "manifest.toml").is_file():
+            raise not_found("custom map", track_id)
+        return bundle
+
+    @app.get("/api/maps/{track_id}/export")
+    async def export_custom_map(track_id: str) -> Any:
+        """The custom map, with all edits, as a reloadable .zip download."""
+
+        from starlette.concurrency import run_in_threadpool
+        from starlette.responses import Response
+
+        from ..tracks.bundle_archive import export_map
+
+        data = await run_in_threadpool(export_map, custom_bundle(track_id))
+        return Response(
+            data,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{track_id}.zip"'},
+        )
+
+    async def restore_custom_map(
+        request: Any,
+        name: str | None = Query(default=None, max_length=64),
+        overwrite: bool = False,
+        unique: bool = False,
+    ) -> dict[str, Any]:
+        """Load an exported map .zip (raw body) and record its preview."""
+
+        from starlette.concurrency import run_in_threadpool
+
+        from ..tracks.bundle_archive import MAX_ARCHIVE_BYTES, restore_map
+        from .preview import record_map_preview
+
+        active = require_imports()
+        body = bytearray()
+        async for block in request.stream():  # type: ignore[attr-defined]
+            body += block
+            if len(body) > MAX_ARCHIVE_BYTES:
+                raise HTTPException(status_code=413, detail="map archive exceeds 2 GiB")
+
+        def restore() -> tuple[Path, str]:
+            destination = restore_map(
+                bytes(body),
+                name=name or None,
+                output_root=active.track_root,
+                overwrite=overwrite,
+                unique=unique,
+            )
+            return destination, record_map_preview(destination, replay_store.root)
+
+        try:
+            destination, run_id = await run_in_threadpool(restore)
+        except FileExistsError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        except (ValueError, OSError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+        except Exception as error:  # noqa: BLE001 - zipfile and loader errors vary
+            detail = f"not a valid map archive: {error}"
+            raise HTTPException(status_code=422, detail=detail) from None
+        return {"track_id": destination.name, "run_id": run_id}
+
+    restore_custom_map.__annotations__["request"] = Request
+    app.post("/api/maps/restore")(restore_custom_map)
+
     from .paths import default_path_root, list_paths, load_checkpoints, load_path, save_path
 
     paths_root = Path(path_root).expanduser() if path_root is not None else default_path_root()

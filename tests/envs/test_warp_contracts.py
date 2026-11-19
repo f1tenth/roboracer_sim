@@ -9,7 +9,12 @@ import pytest
 
 from roboracer_sim import EnvConfig, ObservationConfig, ResetConfig, VehicleConfig, load_track
 from roboracer_sim.envs.warp import WarpVisionBatchEnv, _rotation_matrix_wxyz
-from roboracer_sim.model import MODEL_NAMES, build_scene_xml, load_mujoco_model
+from roboracer_sim.model import (
+    MODEL_NAMES,
+    build_scene_xml,
+    load_mujoco_model,
+    suspension_mount_height,
+)
 
 
 def _road_reset_environment() -> WarpVisionBatchEnv:
@@ -22,18 +27,20 @@ def _road_reset_environment() -> WarpVisionBatchEnv:
     )
     environment.track_spec = load_track("offroad_3d")
     environment._track_arrays = environment.track_spec.to_numpy()
-    half_wheelbase = 0.5 * environment.config.vehicle.wheelbase
-    half_track = 0.5 * environment.config.vehicle.track_width
+    vehicle = environment.config.vehicle
+    half_wheelbase = 0.5 * vehicle.wheelbase
+    half_track = 0.5 * vehicle.track_width
+    mount = suspension_mount_height(vehicle.wheel_radius, vehicle.body_scale)
     environment._reset_wheel_offsets = np.asarray(
         (
-            (half_wheelbase, half_track, 0.0488),
-            (half_wheelbase, -half_track, 0.0488),
-            (-half_wheelbase, half_track, 0.0488),
-            (-half_wheelbase, -half_track, 0.0488),
+            (half_wheelbase, half_track, mount),
+            (half_wheelbase, -half_track, mount),
+            (-half_wheelbase, half_track, mount),
+            (-half_wheelbase, -half_track, mount),
         ),
         dtype=np.float32,
     )
-    environment._reset_wheel_radii = np.full(4, 0.10, dtype=np.float32)
+    environment._reset_wheel_radii = np.full(4, vehicle.wheel_radius, dtype=np.float32)
     return environment
 
 
@@ -53,8 +60,9 @@ def test_terrain_depth_camera_is_stable_and_points_32_degrees_down() -> None:
 
     assert camera is not None
     assert "terrain_depth" in MODEL_NAMES.cameras
+    body_scale = VehicleConfig().body_scale
     assert tuple(float(value) for value in camera.get("pos", "").split()) == pytest.approx(
-        (0.26, 0.0, 0.36)
+        (0.26 * body_scale, 0.0, 0.36 * body_scale)
     )
     assert float(camera.get("fovy", "nan")) == pytest.approx(60.0)
     axes = np.asarray([float(value) for value in camera.get("xyaxes", "").split()])
@@ -66,7 +74,7 @@ def test_terrain_depth_camera_is_stable_and_points_32_degrees_down() -> None:
     # front axle, proving this camera observes a ground patch, not the horizon.
     origin = np.asarray([float(value) for value in camera.get("pos", "").split()])
     intersection = origin + (-origin[2] / viewing_direction[2]) * viewing_direction
-    assert intersection[0] == pytest.approx(0.8361, abs=1e-3)
+    assert intersection[0] == pytest.approx(0.8361 * body_scale, abs=1e-3)
     assert intersection[1] == pytest.approx(0.0, abs=1e-7)
     assert intersection[2] == pytest.approx(0.0, abs=1e-7)
 

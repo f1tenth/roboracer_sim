@@ -57,6 +57,10 @@ export interface ViewerConfig {
   surface_asset?: string;
   vehicle_asset?: string;
   albedo_asset?: string;
+  /** Optional photorealistic Gaussian-splat view (visual only). */
+  splat_asset?: string;
+  /** Splats above the ceiling cut: shown only for ground-level cameras. */
+  splat_ceiling_asset?: string;
   track_metadata?: string;
   sensor_camera?: SensorCameraConfig;
 }

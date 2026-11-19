@@ -92,10 +92,12 @@ def is_splat_source(path: str | os.PathLike[str]) -> bool:
     return False
 
 
-def read_ply_gaussians(path: str | os.PathLike[str], *, up: str = "z") -> Gaussians:
-    """Read a standard binary little-endian 3DGS ``.ply`` (``up`` is its up axis)."""
+_PLY_TYPES = {"float": "<f4", "float32": "<f4", "double": "<f8", "uchar": "u1", "int": "<i4"}
 
-    types = {"float": "<f4", "float32": "<f4", "double": "<f8", "uchar": "u1", "int": "<i4"}
+
+def read_ply_records(path: str | os.PathLike[str]) -> np.ndarray:
+    """The vertex records of a binary little-endian PLY, every property kept."""
+
     with Path(path).expanduser().open("rb") as handle:
         if handle.readline().strip() != b"ply":
             raise ValueError(f"{path} is not a PLY file")
@@ -113,10 +115,36 @@ def read_ply_gaussians(path: str | os.PathLike[str], *, up: str = "z") -> Gaussi
                     count = int(size)
             elif line.startswith("property") and in_vertex:
                 _, kind, name = line.split()[:3]
-                fields.append((name, types[kind]))
+                fields.append((name, _PLY_TYPES[kind]))
             elif line == "end_header":
                 break
-        data = np.fromfile(handle, dtype=np.dtype(fields), count=count)
+        return np.fromfile(handle, dtype=np.dtype(fields), count=count)
+
+
+def write_ply_records(
+    path: str | os.PathLike[str], records: np.ndarray, *, comments: Sequence[str] = ()
+) -> bytes:
+    """Write vertex records as a binary little-endian PLY; return the file bytes."""
+
+    from numpy.lib.recfunctions import repack_fields
+
+    names = {np.dtype(v).str: k for k, v in _PLY_TYPES.items() if k != "float32"}
+    records = repack_fields(records)  # field subsets keep padding otherwise
+    dtype = records.dtype
+    header = ["ply", "format binary_little_endian 1.0"]
+    header += [f"comment {comment}" for comment in comments]
+    header.append(f"element vertex {len(records)}")
+    header += [f"property {names[dtype[name].str]} {name}" for name in dtype.names or ()]
+    header.append("end_header")
+    data = ("\n".join(header) + "\n").encode("ascii") + records.tobytes()
+    Path(path).write_bytes(data)
+    return data
+
+
+def read_ply_gaussians(path: str | os.PathLike[str], *, up: str = "z") -> Gaussians:
+    """Read a standard binary little-endian 3DGS ``.ply`` (``up`` is its up axis)."""
+
+    data = read_ply_records(path)
     names = set(data.dtype.names or ())
     if not {"x", "f_dc_0", "opacity", "scale_0", "rot_0"} <= names:
         raise ValueError(f"{path} is not a Gaussian-splat PLY (missing 3DGS properties)")
@@ -381,6 +409,37 @@ def splat_terrain(
     )
 
 
+def splat_file_bytes(gaussians: Gaussians) -> bytes:
+    """Gaussians in the compact ``.splat`` format (32 bytes each), Z-up metres.
+
+    Per splat: position (3 x float32), scale (3 x float32, standard
+    deviations), colour RGBA (4 x uint8, alpha is opacity), and the rotation
+    quaternion w, x, y, z (4 x uint8, mapped from [-1, 1]). Viewers such as
+    Spark read it directly. Larger, more opaque splats come first.
+    """
+
+    from scipy.spatial.transform import Rotation
+
+    quaternions = Rotation.from_matrix(gaussians.rotations).as_quat()  # x, y, z, w
+    wxyz = np.column_stack((quaternions[:, 3], quaternions[:, :3]))
+    order = np.argsort(-(np.prod(gaussians.scales, axis=1) * gaussians.opacities))
+    record = np.zeros(
+        len(order),
+        dtype=[
+            ("position", "<f4", 3),
+            ("scale", "<f4", 3),
+            ("rgba", "u1", 4),
+            ("rot", "u1", 4),
+        ],
+    )
+    record["position"] = gaussians.positions[order]
+    record["scale"] = gaussians.scales[order]
+    colour = np.column_stack((gaussians.colors[order], gaussians.opacities[order]))
+    record["rgba"] = np.clip(np.rint(colour * 255.0), 0, 255)
+    record["rot"] = np.clip(np.rint(wxyz[order] * 128.0 + 128.0), 0, 255)
+    return record.tobytes()
+
+
 def gaussian_points(gaussians: Gaussians) -> tuple[np.ndarray, np.ndarray]:
     """Centres plus ±1σ along each splat's two largest axes, with colours."""
 
@@ -533,7 +592,7 @@ def car_half_diagonal() -> float:
 
     vehicle = VehicleConfig()
     half_length = 0.5 * vehicle.wheelbase + vehicle.wheel_radius
-    half_width = 0.5 * vehicle.track_width + 0.05  # half tyre width
+    half_width = 0.5 * vehicle.track_width + 0.05 * vehicle.body_scale  # half tyre width
     return float(np.hypot(half_length, half_width))
 
 
@@ -644,6 +703,11 @@ def route_from_path(
     return loop, widths
 
 
+def _loop_length(loop: np.ndarray) -> float:
+    closed = np.vstack((loop, loop[:1]))
+    return float(np.linalg.norm(np.diff(closed, axis=0), axis=1).sum())
+
+
 def import_splat_map(
     source: str | os.PathLike[str],
     *,
@@ -666,8 +730,8 @@ def import_splat_map(
 
     from .centerline_import import CenterlineImportConfig, write_bundle
     from .loader import _BUILTIN_ORDER, user_track_dir
-    from .mesh_import import auto_loop, build_scan_circuit
-    from .obj_import import ImportedMap, track_id_from
+    from .mesh_import import auto_loop, build_scan_circuit, corridor_loop
+    from .obj_import import ImportedMap, add_splat_view, track_id_from
 
     def step(stage: str, fraction: float) -> None:
         if progress is not None:
@@ -716,6 +780,15 @@ def import_splat_map(
                 break
             except ValueError:
                 continue
+    if route == "auto" and used != "camera":
+        # Hallways are too narrow for the open-area loop; keep the longer route.
+        try:
+            hall, hall_widths = corridor_loop(terrain)
+        except ValueError:
+            pass
+        else:
+            if loop is None or _loop_length(hall) > _loop_length(loop):
+                loop, widths, used = hall, hall_widths, "corridor"
     if loop is None:
         raise ValueError("no drivable closed loop fits this capture")
 
@@ -751,6 +824,11 @@ def import_splat_map(
     }
     root.mkdir(parents=True, exist_ok=True)
     write_bundle(circuit, config, destination, provenance=provenance, browser_mesh=False)
+    step("Adding the photorealistic splat view", 0.94)
+    # Every splat of the capture, in file order, so .ply records stay lossless.
+    add_splat_view(
+        destination, raw, terrain, source=source if source.is_file() else None, up=ply_up
+    )
     reference_widths = np.asarray(circuit.reference_widths)[:, 0]
     return ImportedMap(
         track_id=track_id,
@@ -764,6 +842,8 @@ def import_splat_map(
 
 __all__: Sequence[str] = (
     "Gaussians",
+    "read_ply_records",
+    "write_ply_records",
     "clean_gaussians",
     "import_splat_map",
     "is_splat_source",

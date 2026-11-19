@@ -293,3 +293,39 @@ def test_erasing_flattens_a_custom_map_and_records_a_preview(tmp_path: Path) -> 
     assert client.post("/api/maps/nope/erase", json={"circles": [[0, 0, 1]]}).status_code == 404
     bad = client.post("/api/maps/hall/erase", json={"circles": [[0, 0, -1]]})
     assert bad.status_code == 422
+
+
+def test_exported_map_with_edits_and_splat_view_restores(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from roboracer_sim.replay.server import create_app
+    from roboracer_sim.tracks.bundle_archive import export_map, restore_map
+
+    floor, walls = write_hallway_objs(tmp_path)
+    splat = write_red_floor_splat(tmp_path / "capture.ply")
+    maps = tmp_path / "maps"
+    import_obj_map([floor, walls], name="hall", up="z", colour_from=splat, output_root=maps)
+    assert "splat" in load_track(maps / "hall").browser_assets  # photorealistic 3-D view
+
+    client = TestClient(create_app(tmp_path / "rollouts", allow_imports=True, track_root=maps))
+    erase = client.post("/api/maps/hall/erase", json={"circles": [[5.5, 1.6, 0.4]]})
+    assert erase.status_code == 200
+    exported = client.get("/api/maps/hall/export")
+    assert exported.status_code == 200
+    assert exported.headers["content-type"] == "application/zip"
+
+    restored = client.post(
+        "/api/maps/restore", params={"name": "hall copy"}, content=exported.content
+    )
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["track_id"] == "hall_copy"
+    copy = load_track(maps / "hall_copy")
+    assert copy.track_id == "hall_copy"
+    assert abs(copy.sample_height(np.array([[5.5, 1.6]]))[0]) < 0.05  # the edit came along
+    assert "splat" in copy.browser_assets
+    runs = client.get("/api/runs").json()["runs"]
+    assert restored.json()["run_id"] in [run["run_id"] for run in runs]
+
+    assert client.post("/api/maps/restore", content=b"not a zip").status_code == 422
+    with pytest.raises(FileExistsError):
+        restore_map(export_map(maps / "hall"), name="hall_copy", output_root=maps)
