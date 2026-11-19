@@ -37,7 +37,7 @@ from roboracer_sim.training import evaluate_policy
 class PurePursuitConfig:
     """Geometry and conservative pace parameters for the baseline."""
 
-    wheelbase: float = 0.48
+    wheelbase: float = 0.3302  # VehicleConfig default (1/10 car)
     steering_limit: float = 0.38
     base_lookahead: float = 0.60
     speed_lookahead_gain: float = 0.25
@@ -294,7 +294,7 @@ def main(argv: list[str] | None = None) -> None:
         default=Path("artifacts/tailnet_web_report_rollouts"),
     )
     parser.add_argument("--minimum-speed", type=float, default=0.8)
-    parser.add_argument("--maximum-speed", type=float, default=3.0)
+    parser.add_argument("--maximum-speed", type=float, default=8.0)
     parser.add_argument("--obstacle-speed", type=float, default=2.2)
     parser.add_argument("--authored-speed-scale", type=float, default=0.75)
     parser.add_argument("--maximum-lateral-acceleration", type=float, default=1.6)
@@ -321,7 +321,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     vehicle = VehicleConfig(
         minimum_target_speed=0.0,
-        maximum_target_speed=5.0,
+        maximum_target_speed=args.maximum_speed,
         spawn_xy_noise=0.0,
         spawn_yaw_noise=0.0,
     )
