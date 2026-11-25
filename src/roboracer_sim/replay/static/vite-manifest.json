@@ -8,7 +8,7 @@
     "name": "uplot"
   },
   "index.html": {
-    "file": "assets/index-BbpDKZnq.js",
+    "file": "assets/index-DCEF5BE0.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -26,7 +26,7 @@
     ]
   },
   "src/app.ts": {
-    "file": "assets/app-nlrPZGeU.js",
+    "file": "assets/app-BQuFVPWR.js",
     "name": "app",
     "src": "src/app.ts",
     "isDynamicEntry": true,
@@ -39,7 +39,7 @@
       "node_modules/@sparkjsdev/spark/dist/spark.module.js"
     ],
     "css": [
-      "assets/app-CJeMcIze.css"
+      "assets/app-DSVU_UEf.css"
     ]
   }
 }

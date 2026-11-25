@@ -67,8 +67,15 @@ def grid_slots(
 
     if lanes is None:
         lanes = [None] * count  # type: ignore[list-item]
-    _, state = env.reset(jax.random.PRNGKey(0))
-    start = np.asarray(jax.device_get(state.data.qpos))[:2]
+    # Only the spawn point is needed: read it without running (and, eagerly,
+    # compiling op by op) a whole physics reset, which took most of a race's
+    # start-up.
+    if hasattr(env, "reset_pose"):
+        position, _ = jax.jit(env.reset_pose)(jax.random.PRNGKey(0))
+        start = np.asarray(jax.device_get(position))[:2]
+    else:
+        _, state = jax.jit(env.reset)(jax.random.PRNGKey(0))
+        start = np.asarray(jax.device_get(state.data.qpos))[:2]
     reference = env.track_spec.reference_line
     points = np.asarray(reference.points)[:, :2]
     tangents = np.asarray(reference.tangents)[:, :2]

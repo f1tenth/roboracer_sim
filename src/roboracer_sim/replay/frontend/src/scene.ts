@@ -26,8 +26,8 @@ import type {
 } from "./types";
 import type { ReplayAPI } from "./api";
 
-type CameraMode = "chase" | "driver" | "zed" | "orbit" | "top";
-const CAMERA_MODES: CameraMode[] = ["chase", "driver", "zed", "orbit", "top"];
+type CameraMode = "chase" | "zed" | "orbit" | "top";
+const CAMERA_MODES: CameraMode[] = ["chase", "zed", "orbit", "top"];
 /** ZED camera on the car: lens height above the ground and field of view. */
 const ZED_HEIGHT = 0.16;
 const ZED_FORWARD = 0.2;
@@ -1336,14 +1336,6 @@ export class ReplayScene {
       this.camera.lookAt(scratch);
       return;
     }
-    if (this.cameraMode === "driver") {
-      this.orbit.enabled = false;
-      cameraOffset.set(0.38, 0.18, 0).applyQuaternion(this.vehicle.quaternion);
-      this.camera.position.copy(cameraOffset.add(this.vehicle.position));
-      scratch.set(4, 0.08, 0).applyQuaternion(this.vehicle.quaternion).add(this.vehicle.position);
-      this.camera.lookAt(scratch);
-      return;
-    }
     // Chase uses OrbitControls too, but the camera and target offsets are kept
     // in the vehicle's local frame. User orbit/pan/zoom choices therefore keep
     // following both translation and heading instead of being overwritten by
@@ -1410,11 +1402,13 @@ export class ReplayScene {
 
   setCameraMode(mode: string): void {
     const previousMode = this.cameraMode;
-    this.cameraMode = CAMERA_MODES.includes(mode as CameraMode)
-      ? mode as CameraMode
+    // "driver" was the old bonnet camera: the ZED view is the driver view now.
+    const requested = mode === "driver" ? "zed" : mode;
+    this.cameraMode = CAMERA_MODES.includes(requested as CameraMode)
+      ? requested as CameraMode
       : "chase";
     this.chaseControlActive = false;
-    const onboard = this.cameraMode === "driver" || this.cameraMode === "zed";
+    const onboard = this.cameraMode === "zed";
     this.orbit.enabled = !onboard;
     const fov = this.cameraMode === "zed" ? ZED_FOV : DEFAULT_FOV;
     if (this.camera.fov !== fov) {
@@ -1771,7 +1765,7 @@ export class ReplayScene {
 
   render(): void {
     this.resize();
-    if (this.cameraMode !== "driver" && this.cameraMode !== "zed") this.orbit.update();
+    if (this.cameraMode !== "zed") this.orbit.update();
     this.renderer.render(this.scene, this.camera);
   }
 

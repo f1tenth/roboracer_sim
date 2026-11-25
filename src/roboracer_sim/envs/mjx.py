@@ -840,11 +840,14 @@ class MjxRacingEnv:
     def reset(self, key: jax.Array) -> tuple[jax.Array, EnvState]:
         """Reset one world explicitly; no autoreset state is hidden."""
 
+        return self._reset_from_pose(*self.reset_pose(key))
+
+    def reset_pose(self, key: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """The spawn position and quaternion ``reset(key)`` starts from, before settling."""
+
         if self.config.reset.mode == "road_randomized":
-            position, quaternion = self._road_randomized_reset_pose(key)
-        else:
-            position, quaternion = self._authored_reset_pose(key)
-        return self._reset_from_pose(position, quaternion)
+            return self._road_randomized_reset_pose(key)
+        return self._authored_reset_pose(key)
 
     def reset_at(self, xy: jax.Array, yaw: jax.Array) -> tuple[jax.Array, EnvState]:
         """Reset with the car placed at world ``xy`` (m) heading ``yaw`` (rad).

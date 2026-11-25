@@ -879,11 +879,15 @@ if (liveMode) {
       }
       rateSelect.value = value;
     }
+    const shown = achieved >= 10 ? achieved.toFixed(0) : achieved.toFixed(2);
     achievedOutput.textContent = paused
       ? "paused"
       : achieved > 0
-        ? `running ${achieved >= 10 ? achieved.toFixed(0) : achieved.toFixed(2)}× real time`
+        ? `running ${shown}× real time`
         : "—";
+    // Red while the sim runs slower than the requested speed (∞ max has no target).
+    const behind = !paused && achieved > 0 && typeof rate === "number" && Number(shown) < rate;
+    achievedOutput.classList.toggle("behind", behind);
   };
   player.addEventListener("loaded", async () => {
     if (started || !player.manifest) return;
@@ -937,6 +941,7 @@ if (liveMode) {
         const timestep = player.manifest?.timestep ?? 0.02;
         const frame = focusFrame(raw, scene.focus);
         updateTelemetry({ frame, frameIndex: index, time: index * timestep });
+        player.chartLive(index * timestep, frame, scene.focus);
         agentsBar.update(raw);
         if (!scene.isPreview) engineer.observe(frame, index, true);
       },

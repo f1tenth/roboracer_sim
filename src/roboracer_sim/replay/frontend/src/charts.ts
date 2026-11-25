@@ -1,6 +1,6 @@
 import uPlot from "uplot";
 
-import type { FrameValue, ReplayChunk, RolloutManifest } from "./types";
+import type { FrameValue, ReplayChunk, ReplayFrame, RolloutManifest } from "./types";
 
 type SeriesData = Array<number | null>;
 
@@ -31,6 +31,13 @@ function speedAt(chunk: ReplayChunk, index: number): number | null {
   );
   if (!velocity) return null;
   return Math.hypot(...velocity.slice(0, 3).map((value) => value ?? 0));
+}
+
+function speedOf(frame: ReplayFrame): number | null {
+  const direct = scalar(frame.speed);
+  if (direct !== null) return direct;
+  const velocity = vector(frame.linear_velocity ?? frame.velocity);
+  return velocity ? Math.hypot(...velocity.slice(0, 3).map((value) => value ?? 0)) : null;
 }
 
 class ReplayChart {
@@ -91,8 +98,8 @@ class ReplayChart {
     this.plot.setData(data, true);
   }
 
-  setPlayhead(time: number): void {
-    const value = Math.min(this.duration, Math.max(0, time));
+  setPlayhead(time: number, unbounded = false): void {
+    const value = unbounded ? time : Math.min(this.duration, Math.max(0, time));
     this.plot.setCursor({ left: this.plot.valToPos(value, "x"), top: -10 }, false);
   }
 
@@ -108,9 +115,18 @@ function requiredElement(selector: string): HTMLElement {
   return element;
 }
 
+/** Seconds of history the live charts keep. */
+export const LIVE_WINDOW_SECONDS = 30;
+
+type SeriesName = "speed" | "lateral" | "heading" | "reward";
+
 export class TelemetryCharts {
-  private readonly times: number[];
-  private readonly values: Record<"speed" | "lateral" | "heading" | "reward", SeriesData>;
+  private times: number[];
+  private values: Record<SeriesName, SeriesData>;
+  /** Live play: frames arrive one by one and the charts scroll. */
+  private live = false;
+  private liveKey: unknown = undefined;
+  private lastLiveRefresh = 0;
   private readonly charts: ReplayChart[];
 
   constructor(private readonly manifest: RolloutManifest) {
@@ -157,6 +173,39 @@ export class TelemetryCharts {
     this.refresh();
   }
 
+  /**
+   * Live play: chart `frame` at sim `time`, keeping the last
+   * LIVE_WINDOW_SECONDS. A restart (time running backwards) or a new `key`
+   * (another car followed) starts the history afresh.
+   */
+  pushLive(time: number, frame: ReplayFrame, key: unknown = undefined): void {
+    const last = this.times[this.times.length - 1];
+    if (!this.live || key !== this.liveKey || (last !== undefined && time < last)) {
+      this.live = true;
+      this.liveKey = key;
+      this.times = [];
+      this.values = { speed: [], lateral: [], heading: [], reward: [] };
+    }
+    if (last !== undefined && time === last) return;
+    this.times.push(time);
+    this.values.speed.push(speedOf(frame));
+    this.values.lateral.push(scalar(frame.lateral_error));
+    this.values.heading.push(scalar(frame.heading_error));
+    this.values.reward.push(scalar(frame.reward));
+    let drop = 0;
+    while (drop < this.times.length && this.times[drop]! < time - LIVE_WINDOW_SECONDS) drop += 1;
+    if (drop > 0) {
+      this.times.splice(0, drop);
+      for (const series of Object.values(this.values)) series.splice(0, drop);
+    }
+    // Redraw about 10 times a second, not on every 50 Hz frame.
+    const now = performance.now();
+    if (now - this.lastLiveRefresh < 100 && this.times.length > 1) return;
+    this.lastLiveRefresh = now;
+    this.refresh();
+    this.setPlayhead(time);
+  }
+
   private refresh(): void {
     this.charts[0]?.setData([this.times, this.values.speed] as uPlot.AlignedData);
     this.charts[1]?.setData(
@@ -166,7 +215,7 @@ export class TelemetryCharts {
   }
 
   setPlayhead(time: number): void {
-    for (const chart of this.charts) chart.setPlayhead(time);
+    for (const chart of this.charts) chart.setPlayhead(time, this.live);
   }
 
   destroy(): void {

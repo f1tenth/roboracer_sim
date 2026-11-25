@@ -105,6 +105,12 @@ Run these from the repository root. Each step's section below has the details.
    uv run ruff check .
    ```
 
+The first launch of teleop, live play, a race, or training compiles the physics
+(about 30–40 s) and saves it in `~/.cache/roboracer_sim/jax`; later launches on
+the same machine with the same track and settings start in about 15 s. Each
+machine builds its own cache, and a JAX upgrade or new flags compile once again
+(`ROBORACER_SIM_JAX_CACHE=off` disables it, or set it to another folder).
+
 Add `--lidar` to steps 2, 4, and 5 to simulate the F1TENTH-gym laser scanner
 ([2-D LiDAR](#2-d-lidar)); `--path NAME` takes any path saved in the viewer or
 recorded with **Record waypoints**.
@@ -411,8 +417,8 @@ uv run roboracer-viewer prune --root artifacts/rollouts --yes    # delete the re
 The viewer selects the newest completed run, starts at frame zero, autoplays at
 1× simulated time, and stops at the end unless loop is enabled. The same player
 can select historical runs per map and offers seek, single-step, restart,
-0.25–4× speed with smooth interpolated motion, chase/driver/orbit/top-down
-cameras, a trail-length slider, overlays (reference line, followed path,
+0.25–4× speed with smooth interpolated motion, chase, driver view (the ZED
+camera's view), orbit, and top-down cameras, a trail-length slider, overlays (reference line, followed path,
 checkpoints, surfaces, sensor frustum), a **Photorealistic terrain** toggle, an
 elevation profile (the reference line's height, plus the height the car
 actually drove, so climbs on banking show even where the centre line is level),
@@ -424,7 +430,8 @@ recorded depth retain full playback with an explicit not-recorded state.
 Every new replay (pure pursuit, PPO/SAC evaluations, recorded teleop drives)
 records the depth image of the car's ZED camera (lens 0.16 m up, 70° vertical
 field of view, 128×72, 0.1–10 m), rendered by MuJoCo from the physics scene
-every frame, so the depth panel plays along on every map; teleop also shows it
+every frame (read straight from the renderer's depth buffer, not estimated
+from an RGB image; it sees the physics geometry, not the splats or photo), so the depth panel plays along on every map; teleop also shows it
 live. `--no-depth` (or `evaluate_policy(..., depth_camera=None)`) turns it off;
 runs recorded before this have none. The
 packaged TypeScript/Vite bundle contains pinned
@@ -445,8 +452,8 @@ uv run roboracer-teleop --track hallwaytest --max-speed 3      # any built-in, a
 Click the 3-D view, then drive with **W/↑** accelerate, **S/↓** brake then
 reverse, **A/D** or **←/→** steer, **Space** brake hard, and **R** restart at
 the start line. The physics runs in real time on your machine; the page only
-sends keys and draws the frames it receives, so every camera (chase, driver,
-ZED, orbit, top-down) and the photorealistic splats work live. The page plays
+sends keys and draws the frames it receives, so every camera (chase, driver view,
+orbit, top-down) and the photorealistic splats work live. The page plays
 the streamed frames on the simulation clock, a few frames behind, so motion
 stays smooth. Inputs ramp smoothly, and a steering assist limits cornering to
 8 m/s² at speed so a held key does not roll the 1/10 car
@@ -503,7 +510,9 @@ uv run python examples/run_pure_pursuit.py --track my_map --path fast_line --liv
 The page opens in live mode with the policy driving. The bar at the bottom has
 **⏸ Pause / ▶ Resume** (or **Space**), a **Speed** menu (0.25×–8×, or **∞ max**
 to run as fast as the machine can), and the real-time factor the sim actually
-achieves. The page plays at that achieved pace, so the car moves smoothly even
+achieves, in red while it is below the requested speed. The side panel's
+speed, error, and reward charts scroll live over the last 30 s of the car
+you follow. The page plays at that achieved pace, so the car moves smoothly even
 when a requested speed is beyond what the machine can step: one car's physics
 step takes about 5–10 ms, so expect roughly 2–3× at most. **R** restarts and double-clicking the car places it anywhere, so you
 can watch the controller recover. **● Record run** saves what you watch as a
@@ -600,6 +609,10 @@ Recorded runs keep every frame's `lidar_scan` (metres) and `lidar_pose`
 `EnvConfig(lidar=LidarConfig(enabled=True))` puts each step's scan in
 `info.lidar_scan`; `in_observation=True` also appends it (divided by the
 maximum range) to the state observation for training.
+
+There is no localization: controllers read the car's exact pose from the
+physics. The lidar and depth camera are there for policies, or for your own
+estimator (for example a particle filter over the scan and the map).
 
 ## PPO, SAC, and vision examples
 

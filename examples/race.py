@@ -80,6 +80,9 @@ def _load_target(target: str) -> Any:
 
 
 def main(argv: list[str] | None = None) -> None:
+    from roboracer_sim.jax_cache import enable_compilation_cache
+
+    enable_compilation_cache()
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )

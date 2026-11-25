@@ -9,6 +9,7 @@ import pytest
 def pytest_configure(config: pytest.Config) -> None:
     # Set before collection: some tests are parametrized over `list_tracks()`.
     os.environ["ROBORACER_SIM_USER_TRACK_DIR"] = tempfile.mkdtemp(prefix="user_tracks_")
+    os.environ.setdefault("ROBORACER_SIM_JAX_CACHE", "off")  # tests compile fresh
 
 
 @pytest.fixture(autouse=True)

@@ -982,6 +982,9 @@ def train_ppo(
 
 
 def main(argv: list[str] | None = None) -> None:
+    from ..jax_cache import enable_compilation_cache
+
+    enable_compilation_cache()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--track", default="flat_debug")
     parser.add_argument(

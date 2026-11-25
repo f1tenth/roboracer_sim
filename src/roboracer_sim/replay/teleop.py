@@ -954,6 +954,9 @@ def resolve_track(name: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
+    from ..jax_cache import enable_compilation_cache
+
+    enable_compilation_cache()
     parser = argparse.ArgumentParser(
         prog="roboracer-teleop",
         description="Drive the car live from the keyboard in the web viewer",

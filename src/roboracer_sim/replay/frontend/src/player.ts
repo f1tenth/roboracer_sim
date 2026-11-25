@@ -5,6 +5,7 @@ import type { ReplayScene } from "./scene";
 import type {
   PlayerFrameDetail,
   PlayerStateDetail,
+  ReplayFrame,
   RolloutManifest,
   RolloutSummary,
 } from "./types";
@@ -115,6 +116,11 @@ export class ReplayPlayer extends EventTarget {
     }
     this.scene.render();
     this.animation = requestAnimationFrame((time) => this.tick(time));
+  }
+
+  /** Live play: add a streamed frame to the side-panel charts. */
+  chartLive(time: number, frame: ReplayFrame, key?: unknown): void {
+    this.charts?.pushLive(time, frame, key);
   }
 
   async seek(frameIndex: number, { setClock = true }: SeekOptions = {}): Promise<void> {
