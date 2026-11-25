@@ -78,6 +78,24 @@ def _tree_select(predicate: jax.Array, when_true: Any, when_false: Any) -> Any:
     )
 
 
+def wall_cells(heights: np.ndarray, wall_height: float) -> np.ndarray:
+    """Heightfield cells on or beside a wall.
+
+    A wall cell stands more than ``wall_height`` above its lowest neighbour.
+    The cells around it (the floor at its foot) are marked too, so a contact
+    on the wall face is found whichever side of it the point falls.
+    """
+
+    def windows(values: np.ndarray) -> list[np.ndarray]:
+        padded = np.pad(values, 1, mode="edge")
+        rows, columns = values.shape
+        return [padded[r : r + rows, c : c + columns] for r in range(3) for c in range(3)]
+
+    heights = np.asarray(heights, dtype=np.float64)
+    wall = heights - np.min(windows(heights), axis=0) > wall_height
+    return np.any(windows(wall), axis=0)
+
+
 def _rotation_matrix_to_quaternion_wxyz(rotation: jax.Array) -> jax.Array:
     """Convert a proper rotation matrix to a finite normalized wxyz quaternion.
 
@@ -265,6 +283,19 @@ class MjxRacingEnv:
             track_arrays.spawn_quaternions_wxyz, dtype=jnp.float32
         )
         self._heightfield = jnp.asarray(track_arrays.heightfield_m, dtype=jnp.float32)
+        self._wall_cells = jnp.asarray(
+            wall_cells(np.asarray(track_arrays.heightfield_m), config.episode.wall_height)
+        )
+        self._lidar_tables = None
+        if config.lidar.enabled:
+            from ..lidar import build_lidar_tables
+
+            self._lidar_tables = build_lidar_tables(
+                np.asarray(track_arrays.heightfield_m),
+                np.asarray(track_arrays.origin_xy),
+                np.asarray(track_arrays.cell_size_xy),
+                config.lidar,
+            )
         self._heightfield_origin_xy = jnp.asarray(track_arrays.origin_xy, dtype=jnp.float32)
         self._heightfield_cell_size_xy = jnp.asarray(
             track_arrays.cell_size_xy, dtype=jnp.float32
@@ -330,11 +361,44 @@ class MjxRacingEnv:
         lookahead_count = len(self.config.observation.lookahead_distances)
         lookahead_size = 9 * lookahead_count
         reference_size = 12 + (2 if self.config.observation.include_track_phase else 0)
-        return 9 + position_count + velocity_count + 2 + reference_size + lookahead_size
+        lidar = self.config.lidar
+        lidar_size = lidar.num_beams if lidar.enabled and lidar.in_observation else 0
+        return (
+            9
+            + position_count
+            + velocity_count
+            + 2
+            + reference_size
+            + lookahead_size
+            + lidar_size
+        )
 
     @property
     def control_timestep(self) -> float:
         return self.config.vehicle.control_timestep
+
+    def lidar_pose(self, data: Any) -> jax.Array:
+        """The lidar's world ``(x, y, heading, z)``: its chassis mount, the car's heading."""
+
+        position, _, rotation = self._pose(data)
+        lidar = self.config.lidar
+        mount = position + rotation @ jnp.asarray(
+            (lidar.mount_x, 0.0, lidar.mount_z), dtype=jnp.float32
+        )
+        heading = jnp.arctan2(rotation[1, 0], rotation[0, 0])
+        return jnp.stack((mount[0], mount[1], heading, mount[2]))
+
+    def _lidar(self, data: Any, step: jax.Array) -> jax.Array:
+        """One scan for this state (empty when the lidar is off)."""
+
+        if self._lidar_tables is None:
+            return jnp.zeros((0,), dtype=jnp.float32)
+        from ..lidar import lidar_scan
+
+        pose = self.lidar_pose(data)
+        # Seeded per step, so a run's scans (noise included) are reproducible.
+        key = jax.random.fold_in(jax.random.PRNGKey(self.config.lidar.seed), step)
+        return lidar_scan(self._lidar_tables, self.config.lidar, pose[0], pose[1], pose[2], key)
 
     def _pose(self, data: Any) -> tuple[jax.Array, jax.Array, jax.Array]:
         position = data.qpos[:3]
@@ -425,7 +489,9 @@ class MjxRacingEnv:
             )
         ).reshape(-1)
 
-    def _observe(self, state: EnvState, projection: Any | None = None) -> jax.Array:
+    def _observe(
+        self, state: EnvState, projection: Any | None = None, scan: jax.Array | None = None
+    ) -> jax.Array:
         position, _, rotation = self._pose(state.data)
         linear, angular = self._body_velocity(state.data, rotation)
         if projection is None:
@@ -474,20 +540,23 @@ class MjxRacingEnv:
             )
         lookahead = self._lookahead_points(projection.progress, position, rotation).reshape(-1)
         lookahead_profile = self._lookahead_profile(projection.progress)
-        return jnp.concatenate(
-            (
-                linear,
-                angular,
-                gravity,
-                joints,
-                joint_velocities,
-                state.previous_action,
-                reference_features,
-                lookahead,
-                lookahead_profile,
-            ),
-            dtype=jnp.float32,
-        )
+        parts = [
+            linear,
+            angular,
+            gravity,
+            joints,
+            joint_velocities,
+            state.previous_action,
+            reference_features,
+            lookahead,
+            lookahead_profile,
+        ]
+        lidar = self.config.lidar
+        if lidar.enabled and lidar.in_observation:
+            if scan is None:
+                scan = self._lidar(state.data, state.step)
+            parts.append(jnp.clip(scan / lidar.max_range, 0.0, 1.0))
+        return jnp.concatenate(parts, dtype=jnp.float32)
 
     def _settle(self, data: Any) -> Any:
         def one_step(_: int, current: Any) -> Any:
@@ -640,6 +709,13 @@ class MjxRacingEnv:
             0.0,
         )
         center = point + lateral_fraction * usable_width * lateral
+        return self._seat_on_terrain(center, rotation), quaternion
+
+    def _seat_on_terrain(self, center: jax.Array, rotation: jax.Array) -> jax.Array:
+        """Move a chassis pose along its up axis until all four tires clear the ground."""
+
+        up = rotation[:, 2]
+        wheel_offsets_world = self._reset_wheel_offsets @ rotation.T
 
         def align_to_terrain(_: int, position: jax.Array) -> jax.Array:
             wheel_centers = position + wheel_offsets_world
@@ -653,8 +729,39 @@ class MjxRacingEnv:
         # On a locally planar heightfield one iteration is exact.  A fixed small
         # count also converges after crossing a bilinear cell boundary, while
         # remaining static and inexpensive under jit(vmap(reset)).
-        position = jax.lax.fori_loop(0, 6, align_to_terrain, center)
-        return position, quaternion
+        return jax.lax.fori_loop(0, 6, align_to_terrain, center)
+
+    def placed_pose(self, xy: jax.Array, yaw: jax.Array) -> tuple[jax.Array, jax.Array]:
+        """A pose at world ``xy`` heading ``yaw`` (rad), tilted to the local ground.
+
+        The ground normal comes from the heightfield over the car's footprint,
+        so on banking or a slope the car sits flat on it, all tires touching.
+        """
+
+        xy = jnp.asarray(xy, dtype=jnp.float32).reshape(2)
+        yaw = jnp.asarray(yaw, dtype=jnp.float32)
+        reach = jnp.max(jnp.abs(self._reset_wheel_offsets[:, :2]), axis=0)
+        dx = jnp.asarray((reach[0], 0.0), dtype=jnp.float32)
+        dy = jnp.asarray((0.0, reach[1]), dtype=jnp.float32)
+        heights = self._sample_heightfield(jnp.stack((xy + dx, xy - dx, xy + dy, xy - dy)))
+        slope_x = (heights[0] - heights[1]) / (2.0 * jnp.maximum(reach[0], 1e-3))
+        slope_y = (heights[2] - heights[3]) / (2.0 * jnp.maximum(reach[1], 1e-3))
+        up = jnp.asarray((-slope_x, -slope_y, 1.0), dtype=jnp.float32)
+        up /= jnp.linalg.norm(up)
+        # Lift the heading vertically onto the ground plane (rather than
+        # projecting it along the normal), so on banking the car still points
+        # exactly at ``yaw`` seen from above.
+        cosine, sine = jnp.cos(yaw), jnp.sin(yaw)
+        rise = -(cosine * up[0] + sine * up[1]) / jnp.maximum(up[2], 1e-3)
+        forward = jnp.stack((cosine, sine, rise))
+        forward /= jnp.linalg.norm(forward)
+        lateral = jnp.cross(up, forward)
+        rotation = jnp.column_stack((forward, lateral, up))
+        ground = self._sample_heightfield(xy[None])[0]
+        center = jnp.concatenate((xy, ground[None]))
+        return self._seat_on_terrain(center, rotation), _rotation_matrix_to_quaternion_wxyz(
+            rotation
+        )
 
     def _authored_reset_pose(self, key: jax.Array) -> tuple[jax.Array, jax.Array]:
         """Retain authored-spawn selection and legacy XY/world-yaw noise semantics."""
@@ -737,6 +844,22 @@ class MjxRacingEnv:
             position, quaternion = self._road_randomized_reset_pose(key)
         else:
             position, quaternion = self._authored_reset_pose(key)
+        return self._reset_from_pose(position, quaternion)
+
+    def reset_at(self, xy: jax.Array, yaw: jax.Array) -> tuple[jax.Array, EnvState]:
+        """Reset with the car placed at world ``xy`` (m) heading ``yaw`` (rad).
+
+        Like a 2-D pose estimate in RViz: anywhere on the map, on or off the
+        track. The car is tilted to the ground there and settled onto its
+        tires; progress and laps start from the nearest point of the track.
+        """
+
+        position, quaternion = self.placed_pose(xy, yaw)
+        return self._reset_from_pose(position, quaternion)
+
+    def _reset_from_pose(
+        self, position: jax.Array, quaternion: jax.Array
+    ) -> tuple[jax.Array, EnvState]:
         qpos = self._zero_data.qpos.at[:3].set(position)
         qpos = qpos.at[3:7].set(quaternion)
         data = self._zero_data.replace(
@@ -846,7 +969,24 @@ class MjxRacingEnv:
         # A real chassis strike must therefore be selected by penetration.
         active = contact.dist < 0.0
         chassis = self.model_ids.chassis_collision_geom
-        return jnp.any(active & ((contacts[:, 0] == chassis) | (contacts[:, 1] == chassis)))
+        chassis_strike = active & ((contacts[:, 0] == chassis) | (contacts[:, 1] == chassis))
+        # The front tyres stand ahead of the chassis box, so driving into a
+        # wall stops the car on its tyres. A tyre contact on a wall cell whose
+        # surface is steeper than 60 degrees is a strike, not rolling.
+        wheel = jnp.isin(contacts[:, 0], self._wheel_collision_geoms) | jnp.isin(
+            contacts[:, 1], self._wheel_collision_geoms
+        )
+        normal_z = contact.frame.reshape(contact.frame.shape[0], -1)[:, 2]
+        grid = jnp.rint(
+            (contact.pos[:, :2] - self._heightfield_origin_xy)
+            / jnp.maximum(self._heightfield_cell_size_xy, 1e-8)
+        ).astype(jnp.int32)
+        rows, columns = self._wall_cells.shape
+        on_wall = self._wall_cells[
+            jnp.clip(grid[:, 1], 0, rows - 1), jnp.clip(grid[:, 0], 0, columns - 1)
+        ]
+        wall_strike = active & wheel & (jnp.abs(normal_z) < 0.5) & on_wall
+        return jnp.any(chassis_strike | wall_strike)
 
     def step(
         self, key: jax.Array, state: EnvState, action: jax.Array
@@ -854,22 +994,7 @@ class MjxRacingEnv:
         """Advance one control interval while retaining terminal state/metrics."""
 
         del key  # Deterministic dynamics; the key keeps the functional API extensible.
-        action = jnp.asarray(action, dtype=jnp.float32)
-        physical_action = action_to_physical(
-            action,
-            self.config.vehicle,
-            normalized=self.config.action.mode == "normalized",
-        )
-        canonical_action = jnp.asarray(
-            physical_action_to_normalized(physical_action, self.config.vehicle),
-            dtype=jnp.float32,
-        )
-        data, preexisting_unrecoverable = self._repair_unrecoverable_data(
-            state.data,
-            state.previous_position,
-        )
-        _, traction, resistance, _ = self._surface_state(data)
-        data, physics_model = self._apply_control(data, physical_action, traction, resistance)
+        data, physics_model, preexisting_unrecoverable = self.control_inputs(state, action)
 
         def physics_step(_: int, current: Any) -> Any:
             return mjx.step(physics_model, current)
@@ -879,6 +1004,57 @@ class MjxRacingEnv:
             self.config.vehicle.control_decimation,
             physics_step,
             data,
+        )
+        return self.step_from_physics(state, action, data, preexisting_unrecoverable)
+
+    def control_inputs(self, state: EnvState, action: jax.Array) -> tuple[Any, Any, jax.Array]:
+        """The controls, wheel friction, and rolling drag for one control interval.
+
+        Returns the data to step (repaired if needed, with ``ctrl`` and
+        ``xfrc_applied`` set), the model with this interval's wheel friction,
+        and whether the incoming state needed repair. Physics then runs
+        ``control_decimation`` steps; :meth:`step_from_physics` finishes.
+        """
+
+        action = jnp.asarray(action, dtype=jnp.float32)
+        physical_action = action_to_physical(
+            action,
+            self.config.vehicle,
+            normalized=self.config.action.mode == "normalized",
+        )
+        data, preexisting_unrecoverable = self._repair_unrecoverable_data(
+            state.data,
+            state.previous_position,
+        )
+        _, traction, resistance, _ = self._surface_state(data)
+        data, physics_model = self._apply_control(data, physical_action, traction, resistance)
+        return data, physics_model, preexisting_unrecoverable
+
+    def step_from_physics(
+        self,
+        state: EnvState,
+        action: jax.Array,
+        data: Any,
+        preexisting_unrecoverable: jax.Array,
+        extra_collision: jax.Array | bool = False,
+    ) -> tuple[jax.Array, EnvState, jax.Array, jax.Array, StepInfo]:
+        """Finish a control interval from the data physics produced.
+
+        Everything after the physics substeps: projection, laps, termination,
+        reward, and observation. ``data`` must hold this car's kinematics and
+        contacts (``mjx.forward`` of its state). ``extra_collision`` adds
+        strikes found elsewhere, such as against other cars in a shared world.
+        """
+
+        action = jnp.asarray(action, dtype=jnp.float32)
+        physical_action = action_to_physical(
+            action,
+            self.config.vehicle,
+            normalized=self.config.action.mode == "normalized",
+        )
+        canonical_action = jnp.asarray(
+            physical_action_to_normalized(physical_action, self.config.vehicle),
+            dtype=jnp.float32,
         )
         data, stepped_unrecoverable = self._repair_unrecoverable_data(
             data,
@@ -908,14 +1084,19 @@ class MjxRacingEnv:
         )
         sim_time = state.step.astype(jnp.float32) * self.control_timestep
         surface_ids, traction, resistance, offroad_fraction = self._surface_state(data)
-        offroad = offroad_fraction > 0.0
+        # Off track means the whole car is off: no wheel touches a track
+        # surface (the usual track-limits rule). One or more wheels over
+        # the edge is still on track; the reward's per-wheel off-road
+        # penalty still shapes that.
+        offroad = offroad_fraction >= 1.0
+        off_track = offroad.astype(jnp.float32)
         offroad_event = offroad & (state.offroad_time <= 0.0)
         offroad_time = jnp.where(
             offroad,
             state.offroad_time + self.control_timestep,
             jnp.asarray(0.0, dtype=jnp.float32),
         )
-        collision = self._collision(data)
+        collision = self._collision(data) | jnp.asarray(extra_collision, dtype=jnp.bool_)
         rollover = (
             jnp.dot(rotation[:, 2], projection.up_axis) < self.config.episode.rollover_up_z
         )
@@ -941,9 +1122,9 @@ class MjxRacingEnv:
             lap_valid=state.lap_valid,
             lap_offroad_exposure=state.lap_offroad_exposure,
             checkpoint_credit=state.checkpoint_credit,
-            gate_eligible=(offroad_fraction <= 0.0) & ~terminated,
+            gate_eligible=~offroad & ~terminated,
             unsafe=terminated,
-            offroad_fraction=offroad_fraction,
+            offroad_fraction=off_track,
             lap_offroad_exposure_limit=self.config.reward.lap_offroad_exposure_limit,
         )
         next_step = state.step + 1
@@ -1019,7 +1200,7 @@ class MjxRacingEnv:
             heading_error_cost,
             state.previous_heading_error_cost,
         )
-        credited_delta = credited_progress_delta(race, offroad_fraction)
+        credited_delta = credited_progress_delta(race, off_track)
         next_state = state.replace(
             data=data,
             step=next_step,
@@ -1044,6 +1225,7 @@ class MjxRacingEnv:
             lap_valid=race.lap_valid,
             lap_offroad_exposure=race.lap_offroad_exposure,
         )
+        scan = self._lidar(data, next_step)
         info = StepInfo(
             terminated=terminated,
             truncated=truncated,
@@ -1089,8 +1271,20 @@ class MjxRacingEnv:
             lap_valid=race.lap_valid,
             lap_invalidated=race.lap_invalidated,
             lap_offroad_exposure=race.lap_offroad_exposure,
+            lidar_scan=scan,
+            lidar_pose=(
+                self.lidar_pose(data)
+                if self._lidar_tables is not None
+                else jnp.zeros((0,), dtype=jnp.float32)
+            ),
         )
-        return self._observe(next_state, stable_projection), next_state, reward, done, info
+        return (
+            self._observe(next_state, stable_projection, scan),
+            next_state,
+            reward,
+            done,
+            info,
+        )
 
 
 __all__ = [

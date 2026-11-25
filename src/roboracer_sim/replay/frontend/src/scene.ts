@@ -4,6 +4,10 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
 import { WheelSpinSmoother } from "./interpolate";
 import { EraseLayer } from "./erase";
+import { FrictionLayer } from "./friction";
+import { LidarCloud, lidarLayout } from "./lidar";
+import { CarPlacer } from "./place";
+import { agentCount, agentFields, focusFrame, type AgentInfo } from "./agents";
 import { CheckpointEditLayer, PathEditLayer } from "./pathlayer";
 import {
   applyMujocoPose,
@@ -13,6 +17,7 @@ import {
 import type {
   CheckpointMarker,
   FrameValue,
+  FrictionZone,
   ReplayChunk,
   ReplayFrame,
   RolloutManifest,
@@ -33,7 +38,7 @@ const ZED_FOV = 70;
  */
 const CAR_ORIGIN_HEIGHT = 0.032;
 const DEFAULT_FOV = 52;
-type OverlayName = "reference" | "checkpoints" | "surface" | "frustum" | "followed";
+type OverlayName = "reference" | "checkpoints" | "surface" | "frustum" | "followed" | "lidar";
 
 const CAR_GREEN = new THREE.Color("#c6ff3d");
 const OFFROAD_AMBER = new THREE.Color("#ffb84a");
@@ -526,6 +531,74 @@ function lineFromMujocoPoints(
   return new THREE.LineLoop(geometry, material);
 }
 
+interface AgentCar {
+  group: THREE.Group;
+  joints: VehicleJointBindings | null;
+  label: THREE.Sprite;
+  wheels: WheelSpinSmoother;
+}
+
+/** Each car mesh's own materials, before any tint (clones get their own entry). */
+const ORIGINAL_MATERIALS = new WeakMap<THREE.Mesh, THREE.Material | THREE.Material[]>();
+
+/**
+ * Recolour a car's body (not its tyres) toward `colour`, or back to its own
+ * materials with `null`. The originals are kept, so tints never stack.
+ */
+function tint(root: THREE.Object3D, colour: string | null): void {
+  const target = colour === null ? null : new THREE.Color(colour);
+  root.traverse((object) => {
+    if (!(object instanceof THREE.Mesh)) return;
+    if (/wheel|tire|tyre/i.test(`${object.name} ${object.parent?.name ?? ""}`)) return;
+    let original = ORIGINAL_MATERIALS.get(object);
+    if (!original) {
+      original = object.material as THREE.Material | THREE.Material[];
+      ORIGINAL_MATERIALS.set(object, original);
+    }
+    if (target === null) {
+      object.material = original;
+      return;
+    }
+    const materials = Array.isArray(original) ? original : [original];
+    const tinted = materials.map((material) => {
+      const copy = material.clone() as THREE.MeshStandardMaterial;
+      if (copy.color) copy.color.lerp(target, 0.75);
+      return copy;
+    });
+    object.material = Array.isArray(original) ? tinted : tinted[0]!;
+  });
+}
+
+/** A camera-facing name tag in the car's colour. */
+function nameTag(text: string, colour: string): THREE.Sprite {
+  const canvas = document.createElement("canvas");
+  canvas.width = 384;
+  canvas.height = 64;
+  const context = canvas.getContext("2d");
+  if (context) {
+    context.fillStyle = "rgba(12, 16, 13, 0.82)";
+    context.beginPath();
+    context.roundRect(4, 8, 376, 48, 14);
+    context.fill();
+    context.fillStyle = colour;
+    context.beginPath();
+    context.arc(32, 32, 10, 0, Math.PI * 2);
+    context.fill();
+    context.font = "600 26px ui-monospace, monospace";
+    context.textBaseline = "middle";
+    context.fillStyle = "#edf2eb";
+    context.fillText(text.length > 20 ? `${text.slice(0, 19)}…` : text, 52, 33);
+  }
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(
+    new THREE.SpriteMaterial({ map: texture, depthTest: false, transparent: true }),
+  );
+  sprite.scale.set(1.2, 0.2, 1);
+  sprite.renderOrder = 15;
+  return sprite;
+}
+
 function makeDefaultCar(): THREE.Group {
   const group = new THREE.Group();
   group.name = "vehicle";
@@ -656,11 +729,18 @@ export class ReplayScene {
   private manifest: RolloutManifest | null = null;
   private api: ReplayAPI | null = null;
   private currentFrame: ReplayFrame | null = null;
+  /** The last race frame as recorded (every car), for re-focusing. */
+  private currentRaw: ReplayFrame | null = null;
   private assetGeneration = 0;
   private chaseInitialized = false;
+  private lastChaseUpdate: number | null = null;
   private chaseControlActive = false;
   private photoTerrain = true;
   private readonly wheelSpin = new WheelSpinSmoother();
+  /** Races: the cars, by index, and which one the camera follows. */
+  private agentInfo: AgentInfo[] | null = null;
+  private agentCars: AgentCar[] = [];
+  private focusIndex = 0;
   /** Called with the reference line's MuJoCo points whenever guides change. */
   onReferenceLine: ((points: number[][] | null) => void) | null = null;
   /** Called when the reference line is double-clicked (outside edit mode). */
@@ -668,6 +748,9 @@ export class ReplayScene {
   private referencePoints: number[][] | null = null;
   private pathEdit: PathEditLayer | null = null;
   private eraseLayer: EraseLayer | null = null;
+  private frictionLayer: FrictionLayer | null = null;
+  /** Called once a run's ground (terrain and its draped surface mesh) has loaded. */
+  onGroundReady: (() => void) | null = null;
   private checkpointEdit: CheckpointEditLayer | null = null;
   /** Photorealistic Gaussian-splat view of the map, when the run has one. */
   private splatView: THREE.Object3D | null = null;
@@ -687,7 +770,10 @@ export class ReplayScene {
     surface: false,
     frustum: false,
     followed: true,
+    lidar: true,
   };
+  /** The run's 2-D lidar scan, drawn when it recorded one. */
+  private lidarCloud: LidarCloud | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     this.scene.background = new THREE.Color("#0b100c");
@@ -780,6 +866,19 @@ export class ReplayScene {
     this.chaseTargetOffset.copy(DEFAULT_CHASE_TARGET_OFFSET);
     this.chaseInitialized = false;
     this.topAnchor = null;
+    // Zone tints share the old ground's meshes: drop them with it.
+    this.stopFriction();
+    if (this.lidarCloud) {
+      this.scene.remove(this.lidarCloud.object);
+      this.lidarCloud.dispose();
+      this.lidarCloud = null;
+    }
+    const layout = lidarLayout(manifest.config);
+    if (layout) {
+      this.lidarCloud = new LidarCloud(layout);
+      this.lidarCloud.object.visible = this.overlayVisibility.lidar;
+      this.scene.add(this.lidarCloud.object);
+    }
     this.assetGeneration += 1;
     this.frameCount = manifest.frame_count;
     this.trailPositions = new Float32Array(this.frameCount * 3);
@@ -975,6 +1074,7 @@ export class ReplayScene {
       prepareSurfaceOverlay(this.surfaceOverlay, this.overlayVisibility.surface);
       this.surfaceGroup.add(this.surfaceOverlay);
     }
+    if (this.trackAsset) this.onGroundReady?.();
     if (viewer.vehicle_asset) {
       const gltf = await load(viewer.vehicle_asset);
       if (generation !== this.assetGeneration) {
@@ -1001,6 +1101,121 @@ export class ReplayScene {
       });
       this.vehicle.add(this.vehicleAsset);
     }
+    this.rebuildAgentCars();
+  }
+
+  // -- races ---------------------------------------------------------------------
+  /** The car the camera, telemetry, and placement follow. */
+  get focus(): number {
+    return this.focusIndex;
+  }
+
+  get agents(): AgentInfo[] | null {
+    return this.agentInfo;
+  }
+
+  /** Describe the race's cars (null: a single-car run). */
+  setAgents(info: AgentInfo[] | null): void {
+    this.agentInfo = info && info.length > 1 ? info : null;
+    this.focusIndex = 0;
+    this.rebuildAgentCars();
+  }
+
+  /** Follow car `index`; the others are drawn around it. */
+  setFocus(index: number): void {
+    const count = this.agentInfo?.length ?? 1;
+    this.focusIndex = Math.max(0, Math.min(count - 1, Math.trunc(index)));
+    this.wheelSpin.reset();
+    this.chaseInitialized = false;
+    // The recorded trail is car 0's path.
+    this.trail.visible = this.focusIndex === 0;
+    this.tintFollowed();
+    if (this.currentRaw) this.update(this.currentRaw, this.currentFrameIndex, false);
+  }
+
+  /** In a race the followed car wears its colour too (alone, its own). */
+  private tintFollowed(): void {
+    if (!this.vehicleAsset) return;
+    const agent = this.agentInfo?.[this.focusIndex];
+    tint(this.vehicleAsset, agent ? agent.colour : null);
+  }
+
+  private rebuildAgentCars(): void {
+    // Copies start from the car's own colours, then each takes its tint.
+    if (this.vehicleAsset) tint(this.vehicleAsset, null);
+    for (const car of this.agentCars) {
+      this.scene.remove(car.group);
+      car.label.material.map?.dispose();
+      car.label.material.dispose();
+    }
+    this.agentCars = [];
+    if (!this.agentInfo) {
+      this.tintFollowed();
+      return;
+    }
+    this.agentCars = this.agentInfo.map((agent, index) => {
+      const group = new THREE.Group();
+      group.name = `agent-${index}`;
+      let joints: VehicleJointBindings | null = null;
+      if (this.vehicleAsset) {
+        const model = this.vehicleAsset.clone(true);
+        tint(model, agent.colour);
+        group.add(model);
+        try {
+          joints = bindVehicleJoints(model);
+        } catch {
+          joints = null;
+        }
+      } else {
+        const model = makeDefaultCar();
+        (model.userData.bodyMaterial as THREE.MeshStandardMaterial).color.set(agent.colour);
+        group.add(model);
+      }
+      const label = nameTag(agent.name, agent.colour);
+      label.position.set(0, 0.42, 0);
+      group.add(label);
+      group.visible = false;
+      this.scene.add(group);
+      return { group, joints, label, wheels: new WheelSpinSmoother() };
+    });
+    this.tintFollowed();
+  }
+
+  /** Pose every car but the followed one from a race frame. */
+  private poseAgents(raw: ReplayFrame, smooth: boolean): void {
+    this.currentRaw = raw;
+    const count = agentCount(raw);
+    this.agentCars.forEach((car, index) => {
+      if (index === this.focusIndex || index >= count) {
+        car.group.visible = false;
+        return;
+      }
+      const fields = agentFields(raw, index);
+      const position = vector(fields.position);
+      const orientation = vector(fields.orientation);
+      if (!position || !orientation) {
+        car.group.visible = false;
+        return;
+      }
+      applyMujocoPose(car.group, position, orientation);
+      if (car.joints) {
+        const wheels = vector(fields.wheel_angles);
+        applyVehicleJoints(
+          car.joints,
+          wheels ? { ...fields, wheel_angles: car.wheels.next(wheels, smooth) } : fields,
+        );
+      }
+      car.group.visible = true;
+    });
+  }
+
+  /** Every car the user can pick up: the followed one and the others. */
+  private pickableCars(): Array<{ object: THREE.Object3D; agent: number }> {
+    const cars = [{ object: this.vehicle as THREE.Object3D, agent: this.focusIndex }];
+    this.agentCars.forEach((car, index) => {
+      if (index !== this.focusIndex && car.group.visible) cars.push({ object: car.group, agent: index });
+    });
+    return cars;
   }
 
   ingestChunk(chunk: ReplayChunk): void {
@@ -1043,17 +1258,25 @@ export class ReplayScene {
    * colour, and the trail still follow whole frames through `update`.
    */
   showInterpolated(frame: ReplayFrame): void {
-    this.applyVehiclePose(frame, true);
+    this.poseAgents(frame, true);
+    const focused = focusFrame(frame, this.focusIndex);
+    this.applyVehiclePose(focused, true);
+    this.lidarCloud?.update(focused);
     this.updateCamera();
   }
 
-  update(frame: ReplayFrame, frameIndex: number, playing = false): void {
+  update(raw: ReplayFrame, frameIndex: number, playing = false): void {
+    if (!playing) this.poseAgents(raw, false);
+    const frame = focusFrame(raw, this.focusIndex);
     this.currentFrame = frame;
     this.currentFrameIndex = frameIndex;
     // While playing, `showInterpolated` poses the car and camera once per
     // rendered frame. Posing here too would add an extra camera easing step
     // only on ticks that cross a recorded frame, which judders at 1x.
-    if (!playing) this.applyVehiclePose(frame, false);
+    if (!playing) {
+      this.applyVehiclePose(frame, false);
+      this.lidarCloud?.update(frame);
+    }
     const bodyMaterial = this.vehicle.userData.bodyMaterial as THREE.MeshStandardMaterial;
     bodyMaterial.color.copy(
       frameBoolean(frame.offroad ?? frame.off_track) ? OFFROAD_AMBER : CAR_GREEN,
@@ -1138,7 +1361,18 @@ export class ReplayScene {
       this.vehicle.quaternion,
       this.chaseTargetWorld,
     );
-    const blend = this.chaseInitialized ? 0.16 : 1;
+    // Ease toward the chase pose by 16% per 1/60 s, whatever the frame rate:
+    // a fixed share per drawn frame lags more when frames come slower, so an
+    // uneven frame rate would make the car slide back and forth on screen.
+    // The frame's own timestamp (the one the car's pose was sampled at), not
+    // the moment this code runs, so the car and the camera agree on time.
+    const frameTime = document.timeline?.currentTime;
+    const now = typeof frameTime === "number" ? frameTime : performance.now();
+    const elapsed = this.lastChaseUpdate === null ? 1 / 60 : (now - this.lastChaseUpdate) / 1000;
+    this.lastChaseUpdate = now;
+    const blend = this.chaseInitialized
+      ? 1 - Math.pow(1 - 0.16, Math.min(0.25, Math.max(0, elapsed)) * 60)
+      : 1;
     this.camera.position.lerp(this.chaseCameraWorld, blend);
     this.orbit.target.lerp(this.chaseTargetWorld, blend);
     this.camera.lookAt(this.orbit.target);
@@ -1274,6 +1508,53 @@ export class ReplayScene {
     this.orbit.update();
   }
 
+  /**
+   * Yaw (rad) of a MuJoCo heading against the nearest stretch of the
+   * reference line: 0 along the direction of travel, positive to the left
+   * (counter-clockwise, right-hand rule about up). Null without a line.
+   */
+  trackRelativeYaw(x: number, y: number, yaw: number): number | null {
+    const points = this.referencePoints;
+    if (!points || points.length < 3) return null;
+    let nearest = 0;
+    let best = Infinity;
+    points.forEach(([px = 0, py = 0], index) => {
+      const distance = (px - x) ** 2 + (py - y) ** 2;
+      if (distance < best) {
+        best = distance;
+        nearest = index;
+      }
+    });
+    const [ax = 0, ay = 0] = points[(nearest - 1 + points.length) % points.length] ?? [];
+    const [bx = 0, by = 0] = points[(nearest + 1) % points.length] ?? [];
+    const along = Math.atan2(by - ay, bx - ax);
+    return Math.atan2(Math.sin(yaw - along), Math.cos(yaw - along));
+  }
+
+  /**
+   * Let the live car be picked up (double-click it) and placed on the terrain;
+   * see {@link CarPlacer}.
+   */
+  startPlacement(
+    place: (x: number, y: number, yaw: number, agent: number) => void,
+    onActive: (active: boolean) => void,
+  ): CarPlacer {
+    return new CarPlacer(
+      {
+        scene: this.scene,
+        camera: this.camera,
+        canvas: this.renderer.domElement,
+        controls: this.orbit,
+        terrain: () => this.trackAsset,
+        vehicle: this.vehicle,
+        cars: () => this.pickableCars(),
+      },
+      place,
+      onActive,
+      (x, y, yaw) => this.trackRelativeYaw(x, y, yaw),
+    );
+  }
+
   /** Start marking circles to erase on the loaded map's terrain. */
   startErase(radius: () => number, onChange: (count: number) => void): EraseLayer | null {
     this.stopErase();
@@ -1295,6 +1576,35 @@ export class ReplayScene {
   stopErase(): void {
     this.eraseLayer?.dispose();
     this.eraseLayer = null;
+  }
+
+  /** Show and edit the map's friction zones, tinted over its ground. */
+  startFriction(
+    friction: () => number,
+    onChange: (zones: readonly FrictionZone[], selected: number) => void,
+  ): FrictionLayer | null {
+    this.stopFriction();
+    if (!this.trackAsset) return null;
+    this.frictionLayer = new FrictionLayer(
+      {
+        scene: this.scene,
+        camera: this.camera,
+        canvas: this.renderer.domElement,
+        controls: this.orbit,
+        terrain: () => this.trackAsset,
+        // The surface overlay is draped just over the ground on every map
+        // (under splats too); the terrain mesh stands in when it is missing.
+        ground: () => this.surfaceOverlay ?? this.trackAsset,
+      },
+      friction,
+      onChange,
+    );
+    return this.frictionLayer;
+  }
+
+  stopFriction(): void {
+    this.frictionLayer?.dispose();
+    this.frictionLayer = null;
   }
 
   get editingPath(): boolean {
@@ -1456,6 +1766,7 @@ export class ReplayScene {
     if (name === "surface" && this.surfaceOverlay) this.surfaceOverlay.visible = visible;
     if (name === "frustum") this.sensorFrustum.visible = visible;
     if (name === "followed" && this.followedPath) this.followedPath.visible = visible;
+    if (name === "lidar" && this.lidarCloud) this.lidarCloud.object.visible = visible;
   }
 
   render(): void {
@@ -1473,6 +1784,7 @@ export class ReplayScene {
     this.renderer.domElement.removeEventListener("dblclick", this.handleReferenceDoubleClick);
     this.stopPathEdit();
     this.stopErase();
+    this.stopFriction();
     this.orbit.dispose();
     disposeObjectResources(this.scene);
     this.renderer.dispose();

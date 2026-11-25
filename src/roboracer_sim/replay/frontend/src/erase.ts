@@ -1,6 +1,7 @@
 import * as THREE from "three";
 
 import type { ReplayAPI } from "./api";
+import type { FrictionTool } from "./friction";
 import { threeToMujoco, type PathLayerHost } from "./pathlayer";
 
 /**
@@ -133,6 +134,18 @@ export interface EraseToolElements {
   status: HTMLElement;
 }
 
+/** The map editor's second mode: friction zones (tabs and their sections). */
+export interface MapEditModes {
+  title: HTMLElement;
+  eraseTab: HTMLButtonElement;
+  frictionTab: HTMLButtonElement;
+  eraseSection: HTMLElement;
+  frictionSection: HTMLElement;
+  friction: FrictionTool;
+}
+
+export type MapEditMode = "erase" | "friction";
+
 /** Scene operations the erase tool needs (implemented by `ReplayScene`). */
 export interface EraseScene {
   startErase(radius: () => number, onChange: (count: number) => void): EraseLayer | null;
@@ -146,6 +159,7 @@ export interface EraseScene {
 export class EraseTool {
   private layer: EraseLayer | null = null;
   private trackID = "";
+  private mode: MapEditMode = "erase";
 
   constructor(
     private readonly api: ReplayAPI,
@@ -153,7 +167,10 @@ export class EraseTool {
     private readonly elements: EraseToolElements,
     private readonly onEdited: (runID: string) => void,
     private readonly onOpen: () => void = () => undefined,
+    private readonly modes: MapEditModes | null = null,
   ) {
+    modes?.eraseTab.addEventListener("click", () => this.setMode("erase"));
+    modes?.frictionTab.addEventListener("click", () => this.setMode("friction"));
     elements.open.addEventListener("click", () => this.open());
     elements.close.addEventListener("click", () => this.close());
     elements.undo.addEventListener("click", () => this.layer?.undo());
@@ -164,12 +181,46 @@ export class EraseTool {
   }
 
   get active(): boolean {
-    return this.layer !== null;
+    return this.layer !== null || this.modes?.friction.active === true;
   }
 
-  /** Remove the last mark (Ctrl+Z). */
+  get isOpen(): boolean {
+    return !this.elements.panel.hidden;
+  }
+
+  /** Remove the last mark or zone (Ctrl+Z). */
   undo(): void {
-    this.layer?.undo();
+    if (this.mode === "friction") this.modes?.friction.undo();
+    else this.layer?.undo();
+  }
+
+  /** Switch the editor between erasing bumps and friction zones. */
+  setMode(mode: MapEditMode): void {
+    const modes = this.modes;
+    if (!modes) return;
+    this.mode = mode;
+    const friction = mode === "friction";
+    modes.eraseTab.classList.toggle("active", !friction);
+    modes.frictionTab.classList.toggle("active", friction);
+    modes.eraseTab.setAttribute("aria-selected", String(!friction));
+    modes.frictionTab.setAttribute("aria-selected", String(friction));
+    modes.eraseSection.hidden = friction;
+    modes.frictionSection.hidden = !friction;
+    modes.title.textContent = friction ? "Friction zones" : "Erase bumps";
+    if (!this.isOpen) return;
+    if (friction) {
+      this.scene.stopErase();
+      this.layer = null;
+      void modes.friction.start(this.trackID);
+    } else {
+      modes.friction.stop();
+      this.startErasing();
+    }
+  }
+
+  /** The map (re)loaded its ground: bring the open mode's layer back onto it. */
+  groundReady(): void {
+    if (this.isOpen) this.setMode(this.mode);
   }
 
   /** Offer the tool only on custom maps of a server that accepts edits. */
@@ -180,16 +231,28 @@ export class EraseTool {
   }
 
   open(): void {
-    this.layer = this.scene.startErase(() => this.radiusMetres(), (count) => this.changed(count));
-    if (!this.layer) return;
+    if (this.modes) {
+      this.onOpen();
+      this.elements.panel.hidden = false;
+      this.elements.status.textContent = "";
+      this.setMode(this.mode);
+      return;
+    }
+    if (!this.startErasing()) return;
     this.onOpen();
     this.elements.panel.hidden = false;
-    this.changed(0);
     this.elements.status.textContent = "";
+  }
+
+  private startErasing(): boolean {
+    this.layer = this.scene.startErase(() => this.radiusMetres(), (count) => this.changed(count));
+    this.changed(0);
+    return this.layer !== null;
   }
 
   close(): void {
     this.scene.stopErase();
+    this.modes?.friction.stop();
     this.layer = null;
     this.elements.panel.hidden = true;
   }

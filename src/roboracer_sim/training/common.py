@@ -8,6 +8,7 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, fields, is_dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import flax.serialization
@@ -231,6 +232,36 @@ def _vehicle_joint_fields(
     }
 
 
+_STATE_FIELDS = (
+    "progress",
+    "lap_count",
+    "last_lap_time",
+    "best_lap_time",
+    "previous_position",
+    "previous_velocity",
+)
+
+
+def _host_view(state: Any, info: Any, action: Any, reward: Any) -> tuple[Any, ...]:
+    """Copy what a replay frame reads from the device in one transfer.
+
+    Reading some forty scalars one by one waits on the accelerator forty
+    times; one ``device_get`` of the lot waits once.
+    """
+
+    data = getattr(state, "data", None)
+    wanted: dict[str, Any] = {
+        name: getattr(state, name) for name in _STATE_FIELDS if hasattr(state, name)
+    }
+    if data is not None and hasattr(data, "qpos"):
+        wanted["qpos"], wanted["qvel"] = data.qpos, data.qvel
+    host, info, action, reward = jax.device_get((wanted, info, action, reward))
+    view = SimpleNamespace(**{k: v for k, v in host.items() if k not in ("qpos", "qvel")})
+    if "qpos" in host:
+        view.data = SimpleNamespace(qpos=host["qpos"], qvel=host["qvel"])
+    return view, info, action, reward
+
+
 def _frame(
     state: Any,
     action: Any,
@@ -239,7 +270,10 @@ def _frame(
     *,
     vehicle_model: Any | None = None,
     model_ids: Any | None = None,
+    env: Any | None = None,
 ) -> dict[str, Any]:
+    lidar = _lidar_fields(env, state, info)
+    state, info, action, reward = _host_view(state, info, action, reward)
     position, orientation, velocity = _pose_fields(state)
     terms = getattr(info, "rewards", None)
     components = np.asarray(
@@ -302,6 +336,61 @@ def _frame(
         "truncation_code": np.int32(_host_scalar(getattr(info, "truncation_code", 0))),
     }
     frame.update(_vehicle_joint_fields(state, vehicle_model, model_ids))
+    frame.update(lidar)
+    return frame
+
+
+def _lidar_fields(env: Any, state: Any, info: Any) -> dict[str, np.ndarray]:
+    """The 2-D lidar's ranges and the world pose (x, y, heading, z) they were taken from.
+
+    From the step's info, or, for a frame without one (a reset or a
+    placement), scanned from the state itself, so every frame of a run with
+    the lidar on carries it.
+    """
+
+    scan = getattr(info, "lidar_scan", None)
+    if scan is not None and np.size(scan):
+        return {
+            "lidar_scan": np.asarray(jax.device_get(scan), dtype=np.float32),
+            "lidar_pose": np.asarray(jax.device_get(info.lidar_pose), dtype=np.float32),
+        }
+    lidar = getattr(getattr(env, "config", None), "lidar", None)
+    if lidar is None or not lidar.enabled or not hasattr(env, "lidar_pose"):
+        return {}
+    data, step = state.data, getattr(state, "step", 0)
+    return {
+        "lidar_scan": np.asarray(jax.device_get(env._lidar(data, step)), dtype=np.float32),
+        "lidar_pose": np.asarray(jax.device_get(env.lidar_pose(data)), dtype=np.float32),
+    }
+
+
+def lidar_manifest(config: Any) -> dict[str, Any]:
+    """The run manifest's ``lidar`` entry (beam layout), or nothing when it is off."""
+
+    lidar = getattr(config, "lidar", None)
+    if lidar is None or not lidar.enabled:
+        return {}
+    return {
+        "lidar": {
+            "model": "f1tenth_gym ScanSimulator2D",
+            "preset": lidar.preset,
+            "num_beams": lidar.num_beams,
+            "fov": lidar.fov,
+            "angle_min": -lidar.fov / 2.0,
+            "angle_increment": lidar.angle_increment,
+            "max_range": lidar.max_range,
+            "std_dev": lidar.std_dev,
+            "mount": [lidar.mount_x, 0.0, lidar.mount_z],
+        }
+    }
+
+
+def _with_depth(frame: dict[str, Any], state: Any, camera: Any | None) -> dict[str, Any]:
+    """Add the camera's depth image for this state to a replay frame."""
+
+    data = getattr(state, "data", None)
+    if camera is not None and data is not None and hasattr(data, "qpos"):
+        frame["depth"] = camera.render(np.asarray(jax.device_get(data.qpos)))
     return frame
 
 
@@ -316,8 +405,15 @@ def evaluate_policy(
     policy_name: str = "policy",
     policy_metadata: Mapping[str, Any] | None = None,
     policy_uses_state: bool = False,
+    depth_camera: Any | None = "auto",
 ) -> EvaluationResult:
     """Run one explicit-reset deterministic episode and optionally export it.
+
+    An exported replay also records a chassis camera's depth image each frame,
+    rendered by MuJoCo, for the viewer's depth panel: the ZED camera by
+    default (``"auto"``), another :class:`roboracer_sim.replay.DepthCameraConfig`,
+    or none with ``depth_camera=None``. Where no OpenGL context can be made
+    the run is recorded without depth (with a warning).
 
     ``policy`` normally receives ``(params, observation)``.  A deterministic
     controller baseline can set ``policy_uses_state=True`` to receive
@@ -334,6 +430,7 @@ def evaluate_policy(
     model_ids = getattr(env, "model_ids", None)
     limit = int(max_steps or getattr(getattr(env, "config", None), "max_steps", 1_000))
     writer = None
+    depth_renderer = None
     replay_config = getattr(getattr(env, "config", None), "replay", None)
     automatic_replay = (
         replay_root is None
@@ -350,6 +447,16 @@ def evaluate_policy(
             track = getattr(env, "track_spec", None)
             track_id = getattr(track, "track_id", "unknown")
             policy_manifest = {"name": policy_name, **dict(policy_metadata or {})}
+            if depth_camera is not None and vehicle_model is not None:
+                from ..replay.depth_camera import DepthCameraConfig, open_depth_camera
+
+                config = DepthCameraConfig() if depth_camera == "auto" else depth_camera
+                depth_renderer = open_depth_camera(vehicle_model, config)
+            sensor_config = (
+                {"sensor_observation": depth_renderer.config.manifest()}
+                if depth_renderer is not None
+                else {}
+            )
             writer = replay_module.RolloutWriter(
                 replay_root,
                 track_id=track_id,
@@ -361,6 +468,8 @@ def evaluate_policy(
                 config={
                     "environment": _jsonable(getattr(env, "config", {})),
                     "reward_component_names": list(REWARD_COMPONENT_NAMES),
+                    **sensor_config,
+                    **lidar_manifest(getattr(env, "config", None)),
                 },
                 chunk_size=(
                     int(replay_config.chunk_size)
@@ -377,18 +486,25 @@ def evaluate_policy(
             # span exactly N * dt in the viewer and preserves the first travelled
             # segment in distance metrics.
             writer.append(
-                _frame(
+                _with_depth(
+                    _frame(
+                        state,
+                        np.zeros((int(getattr(env, "action_size", 2)),), dtype=np.float32),
+                        np.float32(0.0),
+                        None,
+                        vehicle_model=vehicle_model,
+                        env=env,
+                        model_ids=model_ids,
+                    ),
                     state,
-                    np.zeros((int(getattr(env, "action_size", 2)),), dtype=np.float32),
-                    np.float32(0.0),
-                    None,
-                    vehicle_model=vehicle_model,
-                    model_ids=model_ids,
+                    depth_renderer,
                 )
             )
         except BaseException:
             if writer is not None:
                 writer.abort()
+            if depth_renderer is not None:
+                depth_renderer.close()
             raise
 
     episode_return = 0.0
@@ -410,13 +526,18 @@ def evaluate_policy(
             steps = index + 1
             if writer is not None:
                 writer.append(
-                    _frame(
+                    _with_depth(
+                        _frame(
+                            state,
+                            action,
+                            reward,
+                            info,
+                            vehicle_model=vehicle_model,
+                            env=env,
+                            model_ids=model_ids,
+                        ),
                         state,
-                        action,
-                        reward,
-                        info,
-                        vehicle_model=vehicle_model,
-                        model_ids=model_ids,
+                        depth_renderer,
                     )
                 )
             if done:
@@ -430,6 +551,9 @@ def evaluate_policy(
         if writer is not None:
             writer.abort()
         raise
+    finally:
+        if depth_renderer is not None:
+            depth_renderer.close()
 
     laps = int(_host_scalar(getattr(info, "lap_count", 0))) if info is not None else 0
     distance_m = _host_scalar(getattr(state, "unwrapped_progress", 0.0))

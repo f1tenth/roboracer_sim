@@ -67,6 +67,11 @@
            below the chassis +X axis while retaining a level image horizon. -->
       <camera name="terrain_depth" mode="fixed" pos="0.26 0 0.36" fovy="60"
               xyaxes="0 -1 0 0.5299192642 0 0.8480480962"/>
+      <!-- The ZED stereo camera of the real 1/10 car: lens 0.16 m above the
+           ground (the chassis origin rides 0.032 m up), 0.2 m ahead of the
+           origin, looking level along +X. Replays record its depth. -->
+      <camera name="zed" mode="fixed" pos="0.2 0 0.128" fovy="70"
+              xyaxes="0 -1 0 0 0 1"/>
       <site name="imu" pos="-0.005 0 0.165"/>
 
       <geom name="chassis_visual" class="vehicle_visual" type="mesh"

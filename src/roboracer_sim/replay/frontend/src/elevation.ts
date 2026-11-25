@@ -1,6 +1,8 @@
 /**
  * Lap elevation profile: reference-line height against distance along the lap,
- * with the car's position and the climb or drop in the stretch ahead.
+ * with the car's position and the climb or drop in the stretch ahead, plus the
+ * height the car actually drove. On a banked oval the reference (centre) line
+ * stays level while a car running high or low on the banking climbs and drops.
  */
 
 export interface Profile {
@@ -113,9 +115,17 @@ export function lookahead(profile: Profile, from: number, distance: number): Loo
   return { distance, climb, drop, maxGrade };
 }
 
+/** Chassis origin above the ground at rest (m), as in the 3-D scene. */
+const RIDE_HEIGHT = 0.032;
+/** Driven-height samples per lap metre. */
+const DRIVEN_PER_METRE = 4;
+
 export class ElevationProfile {
   private profile: Profile | null = null;
   private position: number | null = null;
+  /** Ground height under the car, binned by lap distance (NaN: not driven). */
+  private driven = new Float64Array(0);
+  private carHeight: number | null = null;
   private readonly resizeObserver: ResizeObserver;
 
   constructor(
@@ -130,14 +140,21 @@ export class ElevationProfile {
   configure(points: number[][] | undefined | null): void {
     this.profile = buildProfile(points);
     this.position = null;
+    this.carHeight = null;
+    this.driven = new Float64Array(
+      this.profile ? Math.max(2, Math.ceil(this.profile.length * DRIVEN_PER_METRE)) : 0,
+    ).fill(Number.NaN);
     this.canvas.hidden = this.profile === null;
     this.empty.hidden = this.profile !== null;
     this.readout.textContent = this.profile ? `${this.profile.length.toFixed(0)} m lap` : "—";
     this.draw();
   }
 
-  /** Move the marker using recorded progress, or the nearest point to `xy`. */
-  update(progress: number | null, xy: [number, number] | null): void {
+  /**
+   * Move the marker using recorded progress, or the nearest point to `xy`, and
+   * record the car's own height (`carZ`, chassis origin) at that distance.
+   */
+  update(progress: number | null, xy: [number, number] | null, carZ: number | null = null): void {
     const profile = this.profile;
     if (!profile) return;
     if (progress !== null && Number.isFinite(progress)) this.position = wrap(profile, progress);
@@ -145,8 +162,39 @@ export class ElevationProfile {
     else return;
     const here = heightAt(profile, this.position);
     const grade = (heightAt(profile, this.position + 0.5) - heightAt(profile, this.position - 0.5)) * 100;
-    this.readout.textContent = `${here.toFixed(1)} m · ${grade >= 0 ? "+" : ""}${grade.toFixed(0)}%`;
+    let text = `line ${here.toFixed(2)} m · ${grade >= 0 ? "+" : ""}${grade.toFixed(0)}%`;
+    this.carHeight = null;
+    if (carZ !== null && Number.isFinite(carZ)) {
+      const ground = carZ - RIDE_HEIGHT;
+      this.carHeight = ground;
+      const bin = Math.min(
+        this.driven.length - 1,
+        Math.floor((this.position / profile.length) * this.driven.length),
+      );
+      this.driven[bin] = ground;
+      text = `car ${ground.toFixed(2)} m · ${text}`;
+    }
+    this.readout.textContent = text;
     this.draw();
+  }
+
+  /** Driven heights as runs of consecutive bins, for drawing. */
+  private drivenRuns(): Array<Array<[number, number]>> {
+    const profile = this.profile;
+    if (!profile) return [];
+    const runs: Array<Array<[number, number]>> = [];
+    let run: Array<[number, number]> = [];
+    for (let bin = 0; bin < this.driven.length; bin += 1) {
+      const value = this.driven[bin] ?? Number.NaN;
+      if (Number.isFinite(value)) {
+        run.push([((bin + 0.5) / this.driven.length) * profile.length, value]);
+      } else if (run.length) {
+        runs.push(run);
+        run = [];
+      }
+    }
+    if (run.length) runs.push(run);
+    return runs;
   }
 
   draw(): void {
@@ -170,8 +218,15 @@ export class ElevationProfile {
     const bottom = 18;
     const plotWidth = Math.max(1, width - left - right);
     const plotHeight = Math.max(1, height - top - bottom);
-    const lowest = Math.min(...profile.z);
-    const highest = Math.max(...profile.z);
+    const runs = this.drivenRuns();
+    let lowest = Math.min(...profile.z);
+    let highest = Math.max(...profile.z);
+    for (const run of runs) {
+      for (const [, value] of run) {
+        lowest = Math.min(lowest, value);
+        highest = Math.max(highest, value);
+      }
+    }
     const pad = Math.max(0.05, 0.12 * (highest - lowest));
     const zMin = lowest - pad;
     const zMax = highest + pad;
@@ -191,7 +246,7 @@ export class ElevationProfile {
       context.fillStyle = COLORS.muted;
       context.textAlign = "right";
       context.textBaseline = "middle";
-      context.fillText(`${value.toFixed(1)}`, left - 5, y);
+      context.fillText(`${value.toFixed(highest - lowest < 2 ? 2 : 1)}`, left - 5, y);
     }
     context.textAlign = "left";
     context.textBaseline = "alphabetic";
@@ -247,9 +302,21 @@ export class ElevationProfile {
     context.lineWidth = 1.4;
     context.stroke();
 
+    // Where the car actually drove: high or low on banking, over bumps.
+    context.strokeStyle = COLORS.ink;
+    context.lineWidth = 1.2;
+    for (const run of runs) {
+      context.beginPath();
+      run.forEach(([distance, value], index) => {
+        if (index === 0) context.moveTo(toX(distance), toY(value));
+        else context.lineTo(toX(distance), toY(value));
+      });
+      context.stroke();
+    }
+
     if (this.position !== null) {
       const x = toX(this.position);
-      const y = toY(heightAt(profile, this.position));
+      const y = toY(this.carHeight ?? heightAt(profile, this.position));
       context.strokeStyle = "rgba(237, 242, 235, 0.55)";
       context.lineWidth = 1;
       context.setLineDash([2, 3]);

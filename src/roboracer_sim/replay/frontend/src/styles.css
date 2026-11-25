@@ -150,6 +150,11 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .depth-frame { position: relative; aspect-ratio: var(--depth-aspect,3 / 2); overflow: hidden; border-top: 1px solid var(--line); background: #050706; }
 #depth-viewport { display: block; width: 100%; height: 100%; image-rendering: crisp-edges; image-rendering: pixelated; }
 #depth-viewport[hidden] { display: none; }
+.lidar-panel[hidden] { display: none; }
+.lidar-frame { border-top: 1px solid var(--line); background: #0b0f0c; }
+#lidar-canvas { display: block; width: 100%; height: auto; }
+.lidar-zoom select { padding: 2px 4px; color: var(--muted); background: #121612; border: 1px solid var(--line); border-radius: 4px; font: 600 9px/1 ui-monospace, monospace; }
+.lidar-stats { display: flex; justify-content: space-between; margin: 0; padding: 6px 9px; color: var(--muted); font: 600 9px/1.2 ui-monospace, monospace; border-top: 1px solid var(--line); }
 .depth-empty { position: absolute; inset: 0; display: grid; place-items: center; padding: 20px; color: var(--faint); text-align: center; font: 600 9px/1.5 ui-monospace,monospace; text-transform: uppercase; letter-spacing: .08em; }
 .depth-empty[hidden] { display: none; }
 .depth-colorbar { padding: 8px 9px 7px; border-top: 1px solid var(--line); }
@@ -219,6 +224,19 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .erase-actions { display: flex; gap: 8px; }
 .erase-actions button { flex: 1; }
 .erase-panel footer { display: flex; justify-content: flex-end; }
+.map-edit-section { display: grid; gap: 12px; }
+.map-edit-section[hidden] { display: none; }
+.map-edit-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; background: #171c19; border: 1px solid var(--line); border-radius: 6px; }
+.map-edit-tabs button { padding: 6px 8px; color: var(--muted); background: transparent; border: 0; border-radius: 4px; font: 600 12px/1.2 inherit; cursor: pointer; }
+.map-edit-tabs button.active { color: #0c100d; background: var(--acid); }
+.friction-ramp { display: inline-block; width: 64px; height: 9px; vertical-align: middle; border-radius: 5px; background: linear-gradient(90deg, rgb(60,140,255), rgb(70,220,200), rgb(190,230,60), rgb(255,120,60)); }
+.friction-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; max-height: 210px; overflow-y: auto; }
+.friction-list:empty { display: none; }
+.friction-list li { display: grid; grid-template-columns: 12px 1fr 66px auto; align-items: center; gap: 7px; padding: 4px 6px; border: 1px solid transparent; border-radius: 5px; background: #141815; }
+.friction-list li.selected { border-color: var(--acid); }
+.friction-list .swatch { width: 12px; height: 12px; border-radius: 3px; }
+.friction-list .zone-name { overflow: hidden; padding: 0; color: var(--ink); text-align: left; white-space: nowrap; text-overflow: ellipsis; background: none; border: 0; font: 12px/1.3 inherit; cursor: pointer; }
+.friction-list input { width: 100%; padding: 3px 5px; color: var(--ink); background: #0e1210; border: 1px solid var(--line); border-radius: 4px; font: 12px/1.2 ui-monospace, monospace; }
 /* Race engineer: a small round badge under the scene toolbar; its messages
    slide in beside it on race events and fade out. */
 .engineer { position: absolute; top: 78px; right: 22px; z-index: 4; display: flex; flex-direction: row-reverse; align-items: center; gap: 10px; pointer-events: none; }
@@ -232,3 +250,94 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 }
 @media (prefers-reduced-motion: reduce) { .engineer-bubble.visible { animation: none; opacity: 1; transform: none; } }
 .extra-files summary { cursor: pointer; color: var(--muted); font-size: 12px; margin: 2px 0 6px; }
+
+/* Live keyboard teleop (roboracer-teleop). */
+.live-hud { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; max-width: 100%; padding: 10px 13px; background: rgba(12,16,13,.94); border: 1px solid #39433c; border-radius: 7px; backdrop-filter: blur(14px); box-shadow: 0 16px 50px #0009; }
+.live-badge { color: var(--danger); font: 800 10px/1 ui-monospace,monospace; letter-spacing: .14em; }
+.live-keys { display: flex; flex-wrap: wrap; gap: 5px; }
+.live-hud kbd { min-width: 34px; padding: 5px 7px; text-align: center; color: #c7d0c9; background: #171c19; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; font: 700 10px/1 ui-monospace,monospace; }
+.live-hud kbd.active { color: #0c100d; background: var(--acid); border-color: var(--acid); }
+.live-hud small { color: var(--muted); font-size: 11px; }
+body.live-mode .playback-dock { display: none; }
+.live-hud[hidden], .live-countdown[hidden] { display: none; }
+.live-countdown { position: absolute; top: 50%; left: 50%; z-index: 6; transform: translate(-50%, -50%); color: var(--acid); font: 900 132px/1 ui-monospace,monospace; text-shadow: 0 6px 40px #000c; pointer-events: none; }
+.live-countdown.tick { animation: live-tick .9s ease-out; }
+@keyframes live-tick { 0% { opacity: 0; transform: translate(-50%, -50%) scale(1.5); } 25% { opacity: 1; transform: translate(-50%, -50%) scale(1); } 100% { opacity: .15; transform: translate(-50%, -50%) scale(.9); } }
+@media (prefers-reduced-motion: reduce) { .live-countdown.tick { animation: none; } }
+.quiet-button.recording, .accent-button.recording { color: #fff; background: var(--danger); border-color: var(--danger); }
+.live-badge.recording::after { content: " · REC"; }
+
+/* Live play of a policy: pause and speed in the live bar. */
+.live-play {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.live-play[hidden] { display: none; }
+.live-play button {
+  font: inherit;
+  padding: 3px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(198, 255, 61, 0.5);
+  background: rgba(198, 255, 61, 0.12);
+  color: inherit;
+  cursor: pointer;
+}
+.live-play button.paused { background: rgba(198, 255, 61, 0.85); color: #0c100d; }
+.live-play label { display: inline-flex; align-items: center; gap: 6px; }
+.live-play select { font: inherit; }
+.live-play output { font-variant-numeric: tabular-nums; min-width: 9ch; opacity: 0.85; }
+.live-keys[hidden], #live-help[hidden] { display: none; }
+/* Driving a car in a race: the key help already says this. */
+#live-help:not([hidden]) ~ .live-play small { display: none; }
+
+/* Yaw readout beside the cursor while aiming a placed car. */
+.place-yaw {
+  position: absolute;
+  z-index: 20;
+  pointer-events: none;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: rgba(12, 16, 13, 0.85);
+  border: 1px solid rgba(198, 255, 61, 0.6);
+  color: #c6ff3d;
+  font: 600 12px ui-monospace, monospace;
+}
+.place-yaw[hidden] { display: none; }
+
+/* Races: one chip per car; click to follow it. */
+.overlay-stack {
+  position: absolute;
+  left: 16px;
+  bottom: 104px;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  max-width: calc(100% - 32px);
+  pointer-events: none;
+}
+.overlay-stack > * { pointer-events: auto; }
+body.live-mode .overlay-stack { bottom: 20px; }
+.agents-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.agents-bar[hidden] { display: none; }
+.agents-bar button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px 4px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(237, 242, 235, 0.18);
+  background: rgba(12, 16, 13, 0.82);
+  color: #edf2eb;
+  font: 12px ui-monospace, monospace;
+  cursor: pointer;
+}
+.agents-bar button.focused { border-color: var(--agent-colour); box-shadow: 0 0 0 1px var(--agent-colour) inset; }
+.agents-bar .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--agent-colour); }
+.agents-bar .stats { opacity: 0.7; font-variant-numeric: tabular-nums; }

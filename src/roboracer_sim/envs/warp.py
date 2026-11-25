@@ -592,7 +592,12 @@ class WarpVisionBatchEnv:
         )
         sim_time = state.step.astype(jnp.float32) * self.control_timestep
         surface_ids, traction, resistance, offroad_fraction = self._core._surface_state(data)
-        offroad = offroad_fraction > 0.0
+        # Off track means the whole car is off: no wheel touches a track
+        # surface (the usual track-limits rule). One or more wheels over
+        # the edge is still on track; the reward's per-wheel off-road
+        # penalty still shapes that.
+        offroad = offroad_fraction >= 1.0
+        off_track = offroad.astype(jnp.float32)
         offroad_event = offroad & (state.offroad_time <= 0.0)
         offroad_time = jnp.where(
             offroad,
@@ -625,9 +630,9 @@ class WarpVisionBatchEnv:
             lap_valid=state.lap_valid,
             lap_offroad_exposure=state.lap_offroad_exposure,
             checkpoint_credit=state.checkpoint_credit,
-            gate_eligible=(offroad_fraction <= 0.0) & ~terminated,
+            gate_eligible=~offroad & ~terminated,
             unsafe=terminated,
-            offroad_fraction=offroad_fraction,
+            offroad_fraction=off_track,
             lap_offroad_exposure_limit=self.config.reward.lap_offroad_exposure_limit,
         )
         next_step = state.step + 1
@@ -697,7 +702,7 @@ class WarpVisionBatchEnv:
             heading_cost,
             state.previous_heading_error_cost,
         )
-        credited_delta = credited_progress_delta(race, offroad_fraction)
+        credited_delta = credited_progress_delta(race, off_track)
         next_state = state.replace(
             data=data,
             step=next_step,

@@ -56,6 +56,7 @@ splat = [
 [project.scripts]
 roboracer-viewer = "roboracer_sim.replay.server:main"
 roboracer-add-map = "roboracer_sim.tracks.obj_import:main"
+roboracer-teleop = "roboracer_sim.replay.teleop:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/roboracer_sim"]

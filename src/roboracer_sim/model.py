@@ -66,7 +66,7 @@ class ModelNames:
     wheel_visual_mesh: str = "wheel_mesh"
     chassis_collision_geom: str = "chassis_collision"
     terrain_geom: str = "terrain"
-    cameras: tuple[str, ...] = ("first_person", "third_person", "terrain_depth")
+    cameras: tuple[str, ...] = ("first_person", "third_person", "terrain_depth", "zed")
     actuators: tuple[str, ...] = (
         "steering_position",
         "target_speed_fl",
@@ -786,6 +786,40 @@ def load_mujoco_model(
     except ImportError as exc:  # pragma: no cover - exercised without the extra
         raise ImportError("MuJoCo is required to compile a RoboRacer scene") from exc
 
+    xml, assets = scene_source(
+        vehicle_config,
+        track=track,
+        terrain_assets_xml=terrain_assets_xml,
+        terrain_worldbody_xml=terrain_worldbody_xml,
+        terrain_asset_bytes=terrain_asset_bytes,
+        spawn_position=spawn_position,
+        spawn_quaternion_wxyz=spawn_quaternion_wxyz,
+        spawn_yaw=spawn_yaw,
+        spawn_index=spawn_index,
+        model_name=model_name,
+        minimum_collision_heightfield_spacing=minimum_collision_heightfield_spacing,
+    )
+    model = mujoco.MjModel.from_xml_string(xml, assets=assets)
+    apply_exact_heightfield(model, track)
+    return model
+
+
+def scene_source(
+    vehicle_config: object | None = None,
+    *,
+    track: object | None = None,
+    terrain_assets_xml: str | None = None,
+    terrain_worldbody_xml: str | None = None,
+    terrain_asset_bytes: Mapping[str, bytes] | None = None,
+    spawn_position: Sequence[float] | None = None,
+    spawn_quaternion_wxyz: Sequence[float] | None = None,
+    spawn_yaw: float = 0.0,
+    spawn_index: int = 0,
+    model_name: str = "roboracer_scene",
+    minimum_collision_heightfield_spacing: float = 0.0,
+) -> tuple[str, dict[str, bytes]]:
+    """The scene MJCF and its asset files, as :func:`load_mujoco_model` compiles them."""
+
     assets = vehicle_asset_bytes()
     collision_heightfield_shape: tuple[int, int] | None = None
     if track is not None:
@@ -824,7 +858,14 @@ def load_mujoco_model(
         model_name=model_name,
         collision_heightfield_shape=collision_heightfield_shape,
     )
-    model = mujoco.MjModel.from_xml_string(xml, assets=assets)
+    return xml, assets
+
+
+def apply_exact_heightfield(model: Any, track: object | None) -> None:
+    """Replace the PNG-decoded heightfield samples with the track's exact values."""
+
+    import mujoco
+
     if track is not None:
         # MuJoCo currently decodes even a 16-bit PNG hfield through an
         # eight-bit internal image path.  Replace those decoded samples with
@@ -852,7 +893,6 @@ def load_mujoco_model(
         start = int(model.hfield_adr[heightfield_id])
         stop = start + row_count * column_count
         model.hfield_data[start:stop] = values.reshape(-1)
-    return model
 
 
 def resolve_model_ids(model: Any, names: ModelNames = MODEL_NAMES) -> ModelIds:

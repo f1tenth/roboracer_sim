@@ -39,8 +39,12 @@ export function depthLayout(manifest: RolloutManifest): DepthLayout | null {
   const field = manifest.fields.depth;
   if (!field) return null;
   const shape = field.shape;
-  const observation = manifest.config.environment?.observation
-    ?? manifest.config.observation;
+  const sensor = manifest.config.sensor_observation;
+  // A depth camera recorded beside a state policy describes itself; vision
+  // policies' depth is their observation.
+  const observation = sensor?.camera !== undefined
+    ? { ...sensor, depth_min: sensor.source_depth_min, depth_max: sensor.source_depth_max }
+    : manifest.config.environment?.observation ?? manifest.config.observation;
   const shapeHeight = positiveInteger(shape[0]);
   const shapeWidth = positiveInteger(shape[1]);
   const height = positiveInteger(observation?.height) ?? shapeHeight;
@@ -318,6 +322,21 @@ export class DepthViewport {
       );
     }
     this.empty.textContent = "Loading depth input…";
+  }
+
+  /** Draw a depth image that arrived live (normalised 0 near … 1 at depthMax). */
+  showValues(values: Float32Array): void {
+    const layout = this.layout;
+    if (!layout || !this.context) return;
+    if (values.length !== layout.width * layout.height) return;
+    this.generation += 1; // a pending recorded frame must not overwrite it
+    const image = this.context.createImageData(layout.width, layout.height);
+    image.data.set(depthPixels(values, layout.depthMin, layout.depthMax));
+    this.context.putImageData(image, 0, 0);
+    this.hasRenderedFrame = true;
+    this.canvas.hidden = false;
+    this.empty.hidden = true;
+    this.error.hidden = true;
   }
 
   async update(frameIndex: number): Promise<void> {

@@ -36,6 +36,79 @@ MJWarp 3.12.0, Warp 1.16.0, Optax 0.2.6, and Flax 0.12.9. Flax 0.12.5 is
 not usable with JAX 0.11.1 because it still calls the removed
 `jax.core.get_opaque_trace_state` API; 0.12.9 is the compatible patch release.
 
+## Quick start: the main commands, step by step
+
+Run these from the repository root. Each step's section below has the details.
+
+1. **Install** (once):
+
+   ```bash
+   uv sync --locked --extra dev --extra viewer --extra training
+   export ROBORACER_SIM_TRACK_DIR=$PWD/assets/tracks   # use the shipped tracks by ID
+   ```
+
+2. **Drive a car yourself** (keyboard teleop, opens http://127.0.0.1:8766):
+
+   ```bash
+   uv run roboracer-teleop --track bristol_motor_speedway
+   uv run roboracer-teleop --track bristol_motor_speedway --lidar   # with the 2-D LiDAR
+   ```
+
+   Click the 3-D view, then **W/S** throttle and brake, **A/D** steer, **R**
+   restart. **Record waypoints** saves the line you drive as a path.
+
+3. **Import your own map** (optional): a `.obj` scan, several `.obj` files, or
+   a Gaussian splat. It then works as `--track my_map` everywhere.
+
+   ```bash
+   uv run roboracer-add-map ~/scans/mesh.obj --name my_map
+   ```
+
+4. **Watch a controller drive live** (pure pursuit, Pause and Speed in the bottom bar):
+
+   ```bash
+   uv run python examples/run_pure_pursuit.py --track bristol_motor_speedway --live
+   uv run python examples/run_pure_pursuit.py --track my_map --path NAME --live   # follow a saved path
+   ```
+
+5. **Race several cars** (yourself included with `--agent keyboard`):
+
+   ```bash
+   uv run python examples/race.py --track bristol_motor_speedway --agents 4
+   uv run python examples/race.py --track bristol_motor_speedway \
+     --agent keyboard --agent pure_pursuit --agent pure_pursuit:speed=3
+   ```
+
+6. **Record runs and replay them** in the viewer (http://127.0.0.1:8765):
+
+   ```bash
+   uv run python examples/run_pure_pursuit.py --track bristol_motor_speedway \
+     --duration-seconds 60 --replay-root artifacts/rollouts
+   uv run roboracer-viewer --root artifacts/rollouts
+   ```
+
+   In the viewer, **Edit Map** erases bumps and sets **friction zones**, and
+   double-clicking the reference line edits and saves paths. Zones apply to
+   runs started after you save them.
+
+7. **Train** a policy (small smoke runs; raise the sizes for real training):
+
+   ```bash
+   uv run python -m roboracer_sim.training.ppo --track flat_debug --num-envs 4 --rollout-steps 32 --updates 2
+   uv run python -m roboracer_sim.training.sac --track flat_debug --num-envs 4 --steps 512
+   ```
+
+8. **Test** before you commit:
+
+   ```bash
+   uv run pytest -m "not gpu and not slow"
+   uv run ruff check .
+   ```
+
+Add `--lidar` to steps 2, 4, and 5 to simulate the F1TENTH-gym laser scanner
+([2-D LiDAR](#2-d-lidar)); `--path NAME` takes any path saved in the viewer or
+recorded with **Record waypoints**.
+
 ## Functional MJX API
 
 `make()` selects MJX for state observations. Reset is explicit, stepping never
@@ -83,7 +156,12 @@ The physical step is 2 ms. Default decimation is 10, giving 50 Hz controls and
 6,000 control steps in the default 120-second timed session. Valid laps require
 ordered, forward checkpoint crossings followed by a forward start-gate crossing.
 Collision, rollover, invalid numeric state, or sustained off-track driving can
-end a session early.
+end a session early. A collision is the chassis striking terrain, or a tyre
+striking a wall (terrain rising over `EpisodeConfig.wall_height`, 0.5 m, within
+one cell: scanned walls, not climbable rocks) head-on. The car is off track only when all four wheels are on
+off-track surfaces; with any wheel still on the track it is on track (laps,
+checkpoints, and progress still count), and the reward's off-road term
+penalises each wheel over the edge.
 
 ## Functional MJX-Warp vision batches
 
@@ -227,10 +305,35 @@ uv run python examples/run_pure_pursuit.py --track assets/tracks/red_bull_ring -
    along their middle. A Gaussian splat (`.ply`/USD) of the same place, given
    with the meshes, colours the map. The up axis is detected automatically;
    use `--up`, `--units cm`, or `--route drivable|corridor` to override.
+   Indoor (hallway) maps are levelled: slow scan drift that makes a flat floor
+   rise and fall over the length of a hallway is removed from the floor, walls,
+   and splats alike, while sills and bumps are kept (`--no-level-floor` keeps
+   the floor as scanned; `--level-floor` levels other maps).
 
    The new map opens as a car-free preview to explore. On custom maps,
    **Erase bumps** in the viewer flattens marked debris or poles (also
    `python -m roboracer_sim.tracks.terrain_edit MAP x,y,radius`).
+
+   **Friction zones** (the second tab of **Edit Map**) give parts of the track
+   their own grip: drag a rectangle over the track, type its friction μ
+   (ordinary track is 1.0; 0.05 to 3.0), and **Save zones**. While editing,
+   each zone is tinted on the ground in its grip colour (blue low, green
+   ordinary, red high) with a μ tag; click a zone or its row to select it and
+   retype its μ, or remove it. A rectangle changes the track inside it and
+   the ground along any waypoint path you saved for the map (Record
+   waypoints, or the path editor), as far either side as the track's own
+   half-width there, so a line driven off the detected track can be given its
+   grip too. Walls never change, and a zone changes only grip: ground off the
+   track still counts as off the track. The tint shows exactly the cells that
+   change (save a new path, then reopen the panel to see it included). Each friction becomes a surface of the map, so
+   the physics picks it up like any other: every control step each wheel
+   samples the surface under it and its tyre friction becomes that μ, so a
+   car with two wheels on a slippery patch feels the split. This holds for
+   training, pure pursuit, live play, teleop, and races alike. Zones can be
+   changed or cleared any time; the map keeps its surfaces from before them.
+   From the command line:
+   `python -m roboracer_sim.tracks.friction_zones MAP x0,y0,x1,y1,mu ...`
+   (no zones clears them).
 
 2. **Drive it** with the pure-pursuit baseline and record a replay:
 
@@ -311,16 +414,192 @@ can select historical runs per map and offers seek, single-step, restart,
 0.25–4× speed with smooth interpolated motion, chase/driver/orbit/top-down
 cameras, a trail-length slider, overlays (reference line, followed path,
 checkpoints, surfaces, sensor frustum), a **Photorealistic terrain** toggle, an
-elevation profile, downloads, and cursor-synchronized metrics. Map import and
+elevation profile (the reference line's height, plus the height the car
+actually drove, so climbs on banking show even where the centre line is level),
+downloads, and cursor-synchronized metrics. Map import and
 path saving are allowed only when the viewer is bound to localhost (or started
 with `--allow-imports`). Vision-policy replays additionally show the current
 downward depth input in a playhead-synchronized viewport; older rollouts without
-recorded depth retain full playback with an explicit not-recorded state. The
+recorded depth retain full playback with an explicit not-recorded state.
+Every new replay (pure pursuit, PPO/SAC evaluations, recorded teleop drives)
+records the depth image of the car's ZED camera (lens 0.16 m up, 70° vertical
+field of view, 128×72, 0.1–10 m), rendered by MuJoCo from the physics scene
+every frame, so the depth panel plays along on every map; teleop also shows it
+live. `--no-depth` (or `evaluate_policy(..., depth_camera=None)`) turns it off;
+runs recorded before this have none. The
 packaged TypeScript/Vite bundle contains pinned
 Three.js and uPlot versions, so playback does not depend on a runtime CDN. Set
 `ROBORACER_SIM_ROLLOUT_DIR` to change the default local history directory. See
 [Replay integration](docs/replay.md). Older/custom replays without the vehicle
 asset or joint fields remain compatible and use the viewer's rigid fallback.
+
+### Live keyboard teleop
+
+Drive the car yourself on any track and watch it live in the same viewer:
+
+```bash
+uv run roboracer-teleop --track bristol_motor_speedway        # opens http://127.0.0.1:8766
+uv run roboracer-teleop --track hallwaytest --max-speed 3      # any built-in, asset, or custom map
+```
+
+Click the 3-D view, then drive with **W/↑** accelerate, **S/↓** brake then
+reverse, **A/D** or **←/→** steer, **Space** brake hard, and **R** restart at
+the start line. The physics runs in real time on your machine; the page only
+sends keys and draws the frames it receives, so every camera (chase, driver,
+ZED, orbit, top-down) and the photorealistic splats work live. The page plays
+the streamed frames on the simulation clock, a few frames behind, so motion
+stays smooth. Inputs ramp smoothly, and a steering assist limits cornering to
+8 m/s² at speed so a held key does not roll the 1/10 car
+(`--no-steering-assist` allows full lock at any speed). Driving off the track
+is allowed; a rollover or crash restarts at the start line.
+
+**Place the car anywhere** (like RViz's 2-D pose estimate): double-click the
+car and it lifts and follows the cursor over the map. Click to drop it there
+with its current heading, or press, drag toward where it should face (an
+arrow and a live **yaw** readout show it), and release; **Esc** cancels. Yaw is
+measured against the track: 0° points forward along it, and by the right-hand
+rule about the up axis positive turns left (counter-clockwise), negative right. The sim resets the car at exactly that point, tilted
+to the ground (banking included) and resting on its tires; on or off the
+track both work. Like a restart, placing ends any running recording.
+
+Two buttons in the top bar record only when you ask:
+
+- **● Record drive** saves the drive as a normal replay run in
+  `artifacts/rollouts` (`--replay-root` to change, `--record` to start
+  recording at launch) for review in `roboracer-viewer`.
+- **Record waypoints** counts down 3-2-1, then samples your trajectory every
+  0.15 m (`--waypoint-spacing`) until **■ Stop waypoint record**. The CSV
+  (`x_m,y_m,z_m,speed_mps,time_s`) is saved with the viewer's saved paths in
+  `~/.local/share/roboracer_sim/paths/<track>/teleop_<date>_<time>.csv`
+  (`--path-root` to change), and the race engineer confirms its name and file.
+  Pure pursuit follows it, including the recorded speeds, by name or file:
+
+  ```bash
+  uv run python examples/run_pure_pursuit.py --track assets/tracks/bristol_motor_speedway \
+    --path teleop_20261119_175859 --authored-speed-scale 1.0
+  ```
+
+  Drive a full lap before stopping: controllers treat the waypoints as a
+  closed loop. A crash or restart also stops and saves both recordings.
+
+The physics runs on the CPU by default (`--device gpu` to change): one car
+steps in about 10 ms either way, and the CPU keeps a steady 50 Hz while the
+browser uses the GPU to draw the splats. The target speed never leads the car's
+real speed by more than 1 m/s and releasing the throttle stops pushing at once,
+so the car answers keys within a frame or two.
+
+Other options: `--reverse-speed`, `--port`, `--host`, `--no-browser`, `--no-depth`.
+
+### Live play of a policy
+
+Watch a controller drive live instead of recording a replay first:
+
+```bash
+uv run python examples/run_pure_pursuit.py --track bristol_motor_speedway --live
+uv run python examples/run_pure_pursuit.py --track hallwaytest --live --rate 4
+uv run python examples/run_pure_pursuit.py --track my_map --path fast_line --live --rate max
+```
+
+The page opens in live mode with the policy driving. The bar at the bottom has
+**⏸ Pause / ▶ Resume** (or **Space**), a **Speed** menu (0.25×–8×, or **∞ max**
+to run as fast as the machine can), and the real-time factor the sim actually
+achieves. The page plays at that achieved pace, so the car moves smoothly even
+when a requested speed is beyond what the machine can step: one car's physics
+step takes about 5–10 ms, so expect roughly 2–3× at most. **R** restarts and double-clicking the car places it anywhere, so you
+can watch the controller recover. **● Record run** saves what you watch as a
+normal replay (`--record` from the start), and **Record waypoints** works as in
+teleop. Other options: `--port` (8766), `--device gpu`, `--no-browser`,
+`--no-depth`; a live episode lasts an hour (`--duration-seconds`) before it
+restarts. Your own controller can do the same:
+
+```python
+from roboracer_sim.replay.teleop import TeleopSession, serve_live
+
+session = TeleopSession(env=env, policy=policy, policy_name="my controller", rate=1.0)
+serve_live(session)  # policy(params, observation, state) -> physical action
+```
+
+### Multi-agent racing
+
+Race several cars on one track. They share one physics world, so they push,
+block, and bump each other; each keeps its own laps, checkpoints, off-track
+time, and termination, exactly as a single car would, so any single-car
+controller can drive any car:
+
+```bash
+uv run python examples/race.py --track bristol_motor_speedway --agents 4
+uv run python examples/race.py --track hallwaytest \
+  --agent keyboard --agent pure_pursuit --agent pure_pursuit:speed=3
+uv run python examples/race.py --track bristol_motor_speedway \
+  --agent pure_pursuit:speed=6 --agent pure_pursuit:speed=5,lane=0.4 \
+  --agent ppo:checkpoint=examples/pretrained/ppo_repaired_terrain_v1_1_1_laptime_seed7
+uv run python examples/race.py --track bristol_motor_speedway --agents 3 \
+  --record-only --duration-seconds 60      # no viewer: save one replay, fast
+```
+
+Give one `--agent` per car, or `--agents N --controller KIND` for N alike
+(any `--agent` then replaces the first ones). Controllers:
+
+| `--agent`                                        | drives with                                   |
+| ------------------------------------------------ | --------------------------------------------- |
+| `pure_pursuit[:path=NAME,speed=6,lane=0.3,lookahead=0.6]` | the pure-pursuit baseline; `lane` (m, + left) offsets its line; `path` is a line you saved for that map in the path editor (or a CSV file) |
+| `ppo:checkpoint=DIR`                             | a trained PPO checkpoint, in its own training settings |
+| `keyboard[:speed=5]`                             | you, with the teleop keys (one car)          |
+| `python:module_or_file.py:function`             | your own: `function(env)` returns `policy(params, observation, state)` |
+| `idle`                                           | a parked car                                  |
+
+Pure-pursuit cars without a lane spread across the track so they can pass
+each other, and every car starts in its own lane on a staggered grid. The car
+the page follows first (yours, else car 1) starts at the back, so the chase
+camera has the whole field in view from the first frame. The live
+page draws every car in its colour with a name tag; the chips above the bottom
+bar show each car's lap and speed, and clicking one makes the camera,
+telemetry, and depth image follow it. Pause, speed (up to ∞ max), **● Record
+run**, waypoints, **R** (everyone back to the grid), and double-clicking any
+car to place it work as in live play. Several tabs can watch one race; keys
+held in any of them drive your car, so a tab left open in the background never
+cancels them, and a tab left open from an earlier run reloads onto the new one. A bump between cars is reported but the
+cars race on (`--contact-ends-run` makes it end both runs, like hitting a
+wall); a car whose run ends restarts on the nearest free grid slot. Recorded
+races replay every car in `roboracer-viewer`, with the same chips to follow
+any of them (the depth image is car 1's).
+
+From Python, `roboracer_sim.multi.MultiCarWorld(envs)` steps the shared world
+(`reset()`, `step(actions)`, `place(car, x, y, yaw)`), and
+`roboracer_sim.replay.race.RaceSession` serves it live.
+
+### 2-D LiDAR
+
+A planar laser scanner, simulated exactly as the
+[F1TENTH gym](https://github.com/f1tenth/f1tenth_gym) does
+(`laser_models.py`'s `ScanSimulator2D`): each beam ray-marches over a distance
+transform of an occupancy map; beams run from -fov/2 to +fov/2 in
+`num_beams - 1` equal steps through the gym's 2000-entry angle table; ranges
+are capped at the maximum range; and N(0, 0.01 m) noise is added, unclipped.
+In races, as in the gym, each scan is also cut short by the other cars'
+footprints. The occupancy map is the track's terrain: a cell is an obstacle
+when it rises more than `obstacle_height` (0.1 m) above its neighbours, so
+walls, barriers, and posts show up, and the scan follows the car over hills.
+It is off unless you ask for it:
+
+```bash
+uv run python examples/run_pure_pursuit.py --track hallwaytest --live --lidar
+uv run roboracer-teleop --track hallwaytest --lidar
+uv run python examples/race.py --track bristol_motor_speedway --agents 3 --lidar
+uv run python examples/run_pure_pursuit.py --track my_map --lidar --lidar-preset sick_tim5xx
+```
+
+`f1tenth` (default) is the gym's scanner: 1080 beams over 4.7 rad (269
+degrees), 30 m. `sick_tim5xx` uses the SICK TiM5xx's 270-degree view (the
+-135..+135 degree span of SICK's `sick_scan_xd` driver); set `--lidar-beams`,
+`--lidar-range`, and `--lidar-noise` to match your unit's datasheet. The
+viewer draws the returns as a coloured point cloud (**Overlays → LiDAR scan**)
+and a top-down scan panel beside the depth image, for replays and live play.
+Recorded runs keep every frame's `lidar_scan` (metres) and `lidar_pose`
+(world x, y, heading, z) for offline use. From Python,
+`EnvConfig(lidar=LidarConfig(enabled=True))` puts each step's scan in
+`info.lidar_scan`; `in_observation=True` also appends it (divided by the
+maximum range) to the state observation for training.
 
 ## PPO, SAC, and vision examples
 

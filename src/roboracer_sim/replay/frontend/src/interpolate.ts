@@ -1,3 +1,4 @@
+import { AGENT_POSE_FIELDS } from "./agents";
 import type { FrameValue, ReplayFrame } from "./types";
 
 /** Fields blended between recorded frames for smooth playback. */
@@ -41,6 +42,20 @@ export function interpolateFrame(a: ReplayFrame, b: ReplayFrame, alpha: number):
     const from = numbers(a[name]);
     const to = numbers(b[name]);
     if (from && to && from.length === 4 && to.length === 4) result[name] = slerpWxyz(from, to, t);
+  }
+  // Races: every car's pose, one row per car.
+  for (const name of AGENT_POSE_FIELDS) {
+    const key = `agents_${name}`;
+    const from = a[key];
+    const to = b[key];
+    if (!Array.isArray(from) || !Array.isArray(to) || from.length !== to.length) continue;
+    result[key] = from.map((rowA, index) => {
+      const x = numbers(rowA as FrameValue);
+      const y = numbers(to[index] as FrameValue);
+      if (!x || !y || x.length !== y.length) return rowA;
+      if (name === "orientation" && x.length === 4) return slerpWxyz(x, y, t);
+      return x.map((value, k) => value + ((y[k] ?? value) - value) * t);
+    }) as FrameValue;
   }
   return result;
 }

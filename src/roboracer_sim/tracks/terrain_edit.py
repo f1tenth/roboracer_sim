@@ -88,7 +88,13 @@ def erase_terrain(bundle: str | Path, circles: Sequence[Sequence[float]]) -> int
     assets = document["assets"]
 
     heights = np.load(bundle / assets["heightfield"]).astype(np.float32)
-    labels = np.load(bundle / assets["surface_labels"])
+    # A map with friction zones keeps its labels from before them: erase
+    # those, then lay the zones over the result again.
+    from .friction_zones import BASE_LABELS, ZONES_FILE
+
+    zoned = (bundle / BASE_LABELS).is_file() and (bundle / ZONES_FILE).is_file()
+    labels_path = bundle / (BASE_LABELS if zoned else assets["surface_labels"])
+    labels = np.load(labels_path)
     xs, ys = _grid(document, heights.shape)
     cell = float(xs[1] - xs[0])
     mask = _circle_mask(xs, ys, circles)
@@ -107,7 +113,7 @@ def erase_terrain(bundle: str | Path, circles: Sequence[Sequence[float]]) -> int
         floor_labels = floor_labels[(floor_labels != _STEEP) & (floor_labels != _UNSCANNED)]
         labels[inside] = np.bincount(floor_labels).argmax() if floor_labels.size else 1
     np.save(bundle / assets["heightfield"], heights)
-    np.save(bundle / assets["surface_labels"], labels)
+    np.save(labels_path, labels)
 
     albedo_path = bundle / assets["albedo"]
     albedo = np.load(albedo_path)
@@ -159,6 +165,10 @@ def erase_terrain(bundle: str | Path, circles: Sequence[Sequence[float]]) -> int
         digest = sha256((bundle / name).read_bytes()).hexdigest()
         text = re.sub(rf'("{re.escape(key)}" = )"[0-9a-f]+"', rf'\g<1>"{digest}"', text)
     manifest_path.write_text(text, encoding="utf-8")
+    if zoned:
+        from .friction_zones import apply_friction_zones, load_friction_zones
+
+        apply_friction_zones(bundle, load_friction_zones(bundle))
     return int(mask.sum())
 
 

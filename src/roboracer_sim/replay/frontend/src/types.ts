@@ -91,6 +91,10 @@ export interface ManifestConfig {
     stored_representation?: string;
     source_depth_min?: number;
     source_depth_max?: number;
+    /** A camera recorded alongside a state policy (pure pursuit, teleop). */
+    camera?: string;
+    width?: number;
+    height?: number;
   };
   observation?: {
     camera?: string;
@@ -243,4 +247,13 @@ export interface SavedPath {
   file: string;
   /** Checkpoint lap fractions saved with the path, if edited. */
   checkpoints?: number[];
+}
+
+/** Part of a custom map with its own tyre friction: a rectangle in map metres. */
+export interface FrictionZone {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  friction: number;
 }

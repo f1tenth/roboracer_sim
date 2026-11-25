@@ -197,8 +197,57 @@ def _enclosed_by_walls(
     return test
 
 
+def floor_drift(terrain: object, *, scale: float = 1.0) -> Callable[[np.ndarray], np.ndarray]:
+    """The slow height drift of a scanned floor, as a function of ``(x, y)``.
+
+    Handheld scans of a flat indoor floor accumulate tracking drift: a long
+    hallway comes out tilted or bowed by a hand-width or more. The floor height
+    (walls and gaps filled from the nearest open floor) is smoothed over
+    ``scale`` metres, so slopes and bows spanning metres are measured while
+    real local features such as door sills, cables, and bumps are kept.
+    Subtracting it levels the floor at height zero.
+    """
+
+    from scipy import ndimage
+
+    heights = terrain.heights  # type: ignore[attr-defined]
+    rows, columns = heights.shape
+    cell, origin = terrain.cell, terrain.origin  # type: ignore[attr-defined]
+    yy, xx = np.mgrid[0:rows, 0:columns]
+    grid = np.column_stack((origin[0] + xx.ravel() * cell, origin[1] + yy.ravel() * cell))
+    floor = floor_height(terrain, grid).reshape(rows, columns)
+    drift = ndimage.gaussian_filter(floor, sigma=scale / cell, mode="nearest")
+
+    def at(xy: np.ndarray) -> np.ndarray:
+        xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
+        coords = ((xy[:, 1] - origin[1]) / cell, (xy[:, 0] - origin[0]) / cell)
+        return ndimage.map_coordinates(drift, coords, order=1, mode="nearest")
+
+    return at
+
+
+def level_floor(
+    terrain: object, sections: Sequence[object], drift: Callable[[np.ndarray], np.ndarray]
+) -> tuple[object, list[object]]:
+    """Remove ``drift`` from the heightfield and from every mesh vertex."""
+
+    grid = terrain.grid_xy()  # type: ignore[attr-defined]
+    heights = terrain.heights - drift(grid).reshape(terrain.heights.shape)  # type: ignore[attr-defined]
+    levelled = replace(terrain, heights=heights.astype(np.float32))  # type: ignore[type-var]
+    flattened = []
+    for section in sections:
+        vertices = np.array(section.vertices, dtype=np.float64)  # type: ignore[attr-defined]
+        vertices[:, 2] -= drift(vertices[:, :2])
+        flattened.append(replace(section, vertices=vertices.astype(section.vertices.dtype)))  # type: ignore[type-var, attr-defined]
+    return levelled, flattened
+
+
 def aligned_splats(
-    source: Path, terrain: object, up: str, route: np.ndarray | None = None
+    source: Path,
+    terrain: object,
+    up: str,
+    route: np.ndarray | None = None,
+    drift: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> object:
     """Read Gaussian splats and lift or lower them onto the mesh floor.
 
@@ -216,6 +265,9 @@ def aligned_splats(
 
     gaussians = read_gaussians(source, ply_up=up)
     xy = gaussians.positions[:, :2]
+    if drift is not None:
+        # The capture drifted with the meshes; level it the same way.
+        gaussians.positions[:, 2] -= drift(xy).astype(gaussians.positions.dtype)
     # Measure against the bare floor, over open floor away from walls.
     gap = gaussians.positions[:, 2] - floor_height(terrain, xy)
     open_floor = terrain.scanned.copy()  # type: ignore[attr-defined]
@@ -333,16 +385,17 @@ def add_splat_view(
             records = None
     files: dict[str, bytes] = {}
     if records is not None:
-        # Same splats in the same order: one vertical offset maps the file's
-        # heights onto the bundle's. Normals are unused by splat renderers.
-        # A Y-up file stays in its own frame (rotating it would also mean
-        # rotating its view-dependent colour); a header comment tells the
-        # viewer, and its up axis takes the height offset.
+        # Same splats in the same order: each splat's height in the file is
+        # moved to its aligned (and, indoors, levelled) height in the bundle.
+        # Normals are unused by splat renderers. A Y-up file stays in its own
+        # frame (rotating it would also mean rotating its view-dependent
+        # colour); a header comment tells the viewer, and its up axis takes
+        # the height offset.
         vertical = "z" if up == "z" else "y"
-        offset = float(np.median(positions[:, 2] - records[vertical])) - shift
+        offset = positions[:, 2] - records[vertical].astype(np.float64) - shift
         kept = [name for name in records.dtype.names or () if name not in ("nx", "ny", "nz")]
         records = repack_fields(records[kept])
-        records[vertical] += np.float32(offset)
+        records[vertical] += offset.astype(np.float32)
         comments = (f"roboracer_up {up}",)
         files["splat"] = write_ply_records(
             destination / "scene.ply", records[~upper], comments=comments
@@ -393,6 +446,7 @@ def import_obj_map(
     texture_resolution: float = 0.02,
     maximum_speed: float = 3.0,
     colour_from: str | Path | None = None,
+    level: bool | None = None,
     progress: Progress | None = None,
 ) -> ImportedMap:
     """Convert one OBJ mesh, or several in one shared frame, into a track bundle.
@@ -411,6 +465,10 @@ def import_obj_map(
     ``colour_from`` paints the viewer texture from a Gaussian-splat capture
     (3DGS ``.ply`` or USD) of the same place, in the meshes' frame; a small
     height offset between the two is found and removed automatically.
+
+    ``level`` removes slow scan drift from the floor (see :func:`floor_drift`)
+    so it is flat; by default it is on for hallway (``corridor``) maps, which
+    are indoors, and off elsewhere, where slopes are usually real.
     """
 
     from .centerline_import import CenterlineImportConfig, write_bundle
@@ -524,11 +582,21 @@ def import_obj_map(
             "--up and --units, include the floor, or scan a larger flat area"
         )
 
+    drift = None
+    levelled = level if level is not None else used == "corridor"
+    if levelled:
+        # Indoor floors are flat; what rises and falls is scan drift.
+        step("Levelling the floor", 0.55)
+        drift = floor_drift(terrain)
+        terrain, sections = level_floor(terrain, sections, drift)
+
     texture_renderer = None
     gaussians = None
     if colour_from is not None:
         step("Reading Gaussian splats for colour", 0.6)
-        gaussians = aligned_splats(Path(colour_from).expanduser(), terrain, up, route=loop)
+        gaussians = aligned_splats(
+            Path(colour_from).expanduser(), terrain, up, route=loop, drift=drift
+        )
         texture_renderer = splat_colours(gaussians, sections, poses)
 
     step("Rendering photorealistic texture", 0.65)
@@ -566,6 +634,7 @@ def import_obj_map(
         "route": used,
         "fusion": terrain.stats,
         "colour_source": Path(colour_from).name if colour_from is not None else "mesh",
+        "floor_levelled": levelled,
     }
     root.mkdir(parents=True, exist_ok=True)
     write_bundle(circuit, config, destination, provenance=provenance, browser_mesh=False)
@@ -631,6 +700,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--preview-root",
         type=Path,
         help="also record a map-preview replay into this rollout root",
+    )
+    parser.add_argument(
+        "--level-floor",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="remove scan drift so the floor is flat (default: on for hallway/corridor maps)",
     )
     parser.add_argument("--json", action="store_true", help="emit JSON progress lines")
     args = parser.parse_args(argv)
@@ -701,6 +776,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 overwrite=args.overwrite,
                 unique=args.unique,
                 colour_from=colour_from,
+                level=args.level_floor,
                 progress=report,
             )
         preview_run = None

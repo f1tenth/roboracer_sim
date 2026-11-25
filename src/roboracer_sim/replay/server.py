@@ -284,6 +284,76 @@ def create_app(
             raise not_found("custom map", track_id)
         return bundle
 
+    @app.get("/api/maps/{track_id}/friction")
+    async def friction_zones(track_id: str) -> dict[str, Any]:
+        """The friction zones of a custom map (rectangles with tyre friction)."""
+
+        import tomllib
+
+        from ..tracks.friction_zones import MAX_FRICTION, MIN_FRICTION, load_friction_zones
+
+        bundle = custom_bundle(track_id)
+        document = tomllib.loads((bundle / "manifest.toml").read_text(encoding="utf-8"))
+        return {
+            "track_id": track_id,
+            "zones": [zone.as_json() for zone in load_friction_zones(bundle)],
+            "friction_range": [MIN_FRICTION, MAX_FRICTION],
+            # The drivable mask's extent: centres of its first and last cells.
+            "bounds": {"x": document["bounds"]["x"], "y": document["bounds"]["y"]},
+        }
+
+    @app.get("/api/maps/{track_id}/drivable.png")
+    async def drivable_mask(track_id: str) -> Any:
+        """Where friction zones take effect: the map's on-track cells (white)."""
+
+        from fastapi import Response
+        from starlette.concurrency import run_in_threadpool
+
+        from ..tracks.friction_zones import drivable_mask_png, saved_path_points
+
+        bundle = custom_bundle(track_id)
+        paths = saved_path_points(paths_root, track_id)  # as saving now would use
+        png, _ = await run_in_threadpool(drivable_mask_png, bundle, paths)
+        return Response(png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    async def set_friction_zones(track_id: str, request: Any) -> dict[str, Any]:
+        """Replace a custom map's friction zones (``{"zones": [...]}``; [] clears).
+
+        The map gets a fresh map-preview run, returned as ``run_id``.
+        """
+
+        from starlette.concurrency import run_in_threadpool
+
+        from ..tracks.friction_zones import apply_friction_zones, saved_path_points
+        from .preview import record_map_preview
+
+        bundle = custom_bundle(track_id)
+        try:
+            body = await request.json()  # type: ignore[attr-defined]
+            zones = body["zones"]
+            if not isinstance(zones, list):
+                raise TypeError
+        except (ValueError, KeyError, TypeError):
+            raise HTTPException(
+                status_code=422,
+                detail='expected {"zones": [{"x0", "y0", "x1", "y1", "friction"}, ...]}',
+            ) from None
+
+        def edit() -> tuple[dict[str, int], str]:
+            # Zones also reach the ground along the map's saved waypoint paths.
+            paths = saved_path_points(paths_root, track_id)
+            result = apply_friction_zones(bundle, zones, paths)
+            return result, record_map_preview(bundle, replay_store.root)
+
+        try:
+            result, run_id = await run_in_threadpool(edit)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+        return {"track_id": track_id, **result, "run_id": run_id}
+
+    set_friction_zones.__annotations__["request"] = Request
+    app.put("/api/maps/{track_id}/friction")(set_friction_zones)
+
     @app.get("/api/maps/{track_id}/export")
     async def export_custom_map(track_id: str) -> Any:
         """The custom map, with all edits, as a reloadable .zip download."""

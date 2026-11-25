@@ -2,6 +2,7 @@ import type {
   ImportJob,
   ImportOptions,
   CustomMap,
+  FrictionZone,
   ReplayChunk,
   SavedPath,
   ReplayDepthChunk,
@@ -189,6 +190,34 @@ export class ReplayAPI {
     const result = (await response.json().catch(() => ({}))) as { run_id?: string; detail?: string };
     if (!response.ok || !result.run_id) {
       throw new Error(result.detail ?? `Erase failed (${response.status})`);
+    }
+    return result.run_id;
+  }
+
+  /** A custom map's friction zones (map-metre rectangles with tyre friction) and its bounds. */
+  frictionZones(trackID: string): Promise<{
+    zones: FrictionZone[];
+    bounds?: { x: [number, number]; y: [number, number] };
+  }> {
+    return this.request(`/maps/${encodeURIComponent(trackID)}/friction`);
+  }
+
+  /** Where zones take effect on a custom map: white for on-track cells, north up. */
+  drivableMaskURL(trackID: string): string {
+    return `${this.baseURL}/maps/${encodeURIComponent(trackID)}/drivable.png?t=${Date.now()}`;
+  }
+
+  /** Replace a custom map's friction zones; returns the edited map's new preview run. */
+  async setFrictionZones(trackID: string, zones: FrictionZone[]): Promise<string> {
+    const response = await fetch(`${this.baseURL}/maps/${encodeURIComponent(trackID)}/friction`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ zones }),
+    });
+    const result = (await response.json().catch(() => ({}))) as { run_id?: string; detail?: unknown };
+    if (!response.ok || !result.run_id) {
+      const detail = typeof result.detail === "string" ? result.detail : undefined;
+      throw new Error(detail ?? `Saving friction zones failed (${response.status})`);
     }
     return result.run_id;
   }

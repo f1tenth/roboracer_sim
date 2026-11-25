@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#0a0d0c" />
     <meta name="description" content="Local 3D playback and metrics for RoboRacer simulation rollouts" />
     <title>RoboRacer Replay</title>
-    <script type="module" crossorigin src="/static/assets/index-CUFvbnJp.js"></script>
+    <script type="module" crossorigin src="/static/assets/index-BbpDKZnq.js"></script>
   </head>
   <body>
     <header class="topbar">
@@ -21,6 +21,8 @@
         <button id="erase-open" class="quiet-button" type="button" hidden title="Erase unwanted bumps or debris from this custom map">Edit Map</button>
         <button id="export-map" class="quiet-button" type="button" hidden title="Download this custom map, with your edits, as a .zip you can load again with + Add Custom Map">Export Map</button>
         <button id="add-map" class="accent-button" type="button" hidden title="Turn an .obj mesh into a custom map">+ Add Custom Map</button>
+        <button id="live-record" class="quiet-button live-only" type="button" hidden title="Save this drive as a replay run you can watch later">● Record drive</button>
+        <button id="live-waypoints" class="accent-button live-only" type="button" hidden title="Save the driven trajectory as waypoints (x, y, z, speed) in a CSV for the controller examples">Record waypoints</button>
       </div>
       <div class="connection-status" role="status" aria-live="polite">
         <span id="status-light" class="status-light"></span><span id="status-text">Connecting</span>
@@ -50,13 +52,28 @@
           <footer><button id="path-reset" type="button" class="quiet-button" title="Start again from the run's centre line">Reset</button><button id="path-done" type="button" class="accent-button">Done</button></footer>
         </aside>
         <aside id="erase-panel" class="path-panel erase-panel" hidden aria-label="Edit map">
-          <header><div><p>MAP EDITOR</p><h2>Erase bumps</h2></div><button id="erase-close" type="button" class="quiet-button small" aria-label="Close">✕</button></header>
-          <p class="path-help">Click or drag on the map to mark scan debris, poles, or bumps. <strong>Apply</strong> flattens them to the floor around them and repaints them.</p>
-          <label class="field"><span>Brush radius <output id="erase-radius-value"></output></span><input id="erase-radius" type="range" min="0.1" max="2" step="0.05" value="0.4" /></label>
-          <p class="path-stats"><strong id="erase-count">0</strong> marks</p>
-          <div class="erase-actions"><button id="erase-undo" type="button" class="quiet-button" title="Ctrl+Z">Undo</button><button id="erase-clear" type="button" class="quiet-button">Clear</button></div>
-          <p id="erase-status" class="import-status" role="status" aria-live="polite"></p>
-          <footer><button id="erase-apply" type="button" class="accent-button" disabled>Apply</button></footer>
+          <header><div><p>MAP EDITOR</p><h2 id="map-edit-title">Erase bumps</h2></div><button id="erase-close" type="button" class="quiet-button small" aria-label="Close">✕</button></header>
+          <div class="map-edit-tabs" role="tablist" aria-label="Map editing tool">
+            <button id="map-edit-tab-erase" type="button" role="tab" aria-selected="true" class="active">Erase bumps</button>
+            <button id="map-edit-tab-friction" type="button" role="tab" aria-selected="false">Friction zones</button>
+          </div>
+          <div id="erase-section" class="map-edit-section">
+            <p class="path-help">Click or drag on the map to mark scan debris, poles, or bumps. <strong>Apply</strong> flattens them to the floor around them and repaints them.</p>
+            <label class="field"><span>Brush radius <output id="erase-radius-value"></output></span><input id="erase-radius" type="range" min="0.1" max="2" step="0.05" value="0.4" /></label>
+            <p class="path-stats"><strong id="erase-count">0</strong> marks</p>
+            <div class="erase-actions"><button id="erase-undo" type="button" class="quiet-button" title="Ctrl+Z">Undo</button><button id="erase-clear" type="button" class="quiet-button">Clear</button></div>
+            <p id="erase-status" class="import-status" role="status" aria-live="polite"></p>
+            <footer><button id="erase-apply" type="button" class="accent-button" disabled>Apply</button></footer>
+          </div>
+          <div id="friction-section" class="map-edit-section" hidden>
+            <p class="path-help">Drag a rectangle to give that part its own grip; click a zone to select it. Zones change the track and the ground along your saved waypoint paths (as wide as the track); walls never. The tint shows exactly where. <span class="friction-ramp" aria-hidden="true"></span> low → high grip.</p>
+            <label class="field"><span>Friction μ for new zones (and the selected one)</span><input id="friction-value" type="number" min="0.05" max="3" step="0.05" value="0.5" /></label>
+            <p class="path-stats"><strong id="friction-count">0</strong> zones · ordinary track is μ 1.0</p>
+            <ul id="friction-list" class="friction-list" aria-label="Friction zones"></ul>
+            <div class="erase-actions"><button id="friction-undo" type="button" class="quiet-button" title="Ctrl+Z">Undo</button><button id="friction-clear" type="button" class="quiet-button">Clear all</button></div>
+            <p id="friction-status" class="import-status" role="status" aria-live="polite"></p>
+            <footer><button id="friction-apply" type="button" class="accent-button" disabled>Save zones</button></footer>
+          </div>
         </aside>
         <div class="engineer" aria-label="Race engineer">
           <span class="engineer-icon" title="Your race engineer" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 14v-2a8 8 0 0 1 16 0v2"/><rect x="2.5" y="13" width="4" height="6" rx="1.6" fill="currentColor" stroke="none"/><rect x="17.5" y="13" width="4" height="6" rx="1.6" fill="currentColor" stroke="none"/><path d="M4.5 19c0 2 1.6 3 4 3h2.5"/><rect x="11" y="20.6" width="3.6" height="2.4" rx="1.2" fill="currentColor" stroke="none"/></svg></span>
@@ -64,24 +81,44 @@
         </div>
         <div class="view-toolbar" aria-label="Scene controls">
           <label>Camera<select id="camera-mode"><option value="chase">Chase · interactive</option><option value="driver">Driver</option><option value="zed">ZED camera · 16 cm</option><option value="orbit">Orbit</option><option value="top">Top-down</option></select></label>
-          <label title="How much of the car's driven path to draw behind it, as a share of the whole run (0 = off)">Trail<input id="trail-length" type="range" min="0" max="100" value="35" /></label>
+          <label title="How much of the car's driven path to draw behind it, as a share of the whole run (0 = off)">Trail<input id="trail-length" type="range" autocomplete="off" min="0" max="100" value="35" /></label>
           <details class="overlay-menu">
             <summary>Overlays</summary>
             <div>
-              <label><input id="toggle-reference" type="checkbox" checked /> Reference line</label>
-              <label title="The path the policy followed, such as a saved raceline"><input id="toggle-followed" type="checkbox" checked /> <span class="followed-swatch" aria-hidden="true"></span>Followed path</label>
-              <label><input id="toggle-checkpoints" type="checkbox" checked /> Checkpoints</label>
-              <label><input id="toggle-surface" type="checkbox" /> Surface</label>
-              <label><input id="toggle-frustum" type="checkbox" /> Sensor frustum</label>
+              <label><input id="toggle-reference" type="checkbox" autocomplete="off" checked /> Reference line</label>
+              <label title="The path the policy followed, such as a saved raceline"><input id="toggle-followed" type="checkbox" autocomplete="off" checked /> <span class="followed-swatch" aria-hidden="true"></span>Followed path</label>
+              <label><input id="toggle-checkpoints" type="checkbox" autocomplete="off" checked /> Checkpoints</label>
+              <label><input id="toggle-surface" type="checkbox" autocomplete="off" /> Surface</label>
+              <label><input id="toggle-frustum" type="checkbox" autocomplete="off" /> Sensor frustum</label>
+              <label title="The 2-D lidar's returns, when the run recorded a lidar"><input id="toggle-lidar" type="checkbox" autocomplete="off" checked /> LiDAR scan</label>
             </div>
           </details>
           <label class="switch" title="Draw the ground with high-resolution imagery (aerial photo or scan texture) instead of one colour per terrain cell">
-            <input id="toggle-photo" type="checkbox" role="switch" checked />
+            <input id="toggle-photo" type="checkbox" autocomplete="off" role="switch" checked />
             <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
             Photorealistic terrain
           </label>
         </div>
         <div id="event-banner" class="event-banner" aria-live="polite" hidden></div>
+        <div id="live-countdown" class="live-countdown" aria-live="assertive" hidden></div>
+        <!-- The car chips sit above the live controls in one column, so a
+             wrapping control bar pushes them up rather than covering them. -->
+        <div class="overlay-stack">
+        <div id="agents-bar" class="agents-bar" aria-label="Cars in this race: click one to follow it" hidden></div>
+        <div id="live-hud" class="live-hud" aria-label="Live keyboard teleop" hidden>
+          <span class="live-badge">● LIVE</span>
+          <span class="live-keys" id="live-keys">
+            <kbd data-control="forward">W ↑</kbd><kbd data-control="reverse">S ↓</kbd><kbd data-control="left">A ←</kbd><kbd data-control="right">D →</kbd><kbd data-control="brake">Space</kbd><kbd>R</kbd>
+          </span>
+          <small id="live-help">accelerate · brake/reverse · steer · brake hard · restart · double-click the car to place it</small>
+          <span class="live-play" id="live-play" hidden>
+            <button id="live-pause" type="button" title="Pause or resume the run (Space)">⏸ Pause</button>
+            <label title="Simulated time per real second; max runs as fast as the machine can">Speed<select id="live-rate" autocomplete="off"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option><option value="max">∞ max</option></select></label>
+            <output id="live-achieved" title="Real-time factor the sim is actually achieving">—</output>
+            <small>R restart · double-click the car to place it</small>
+          </span>
+        </div>
+        </div>
         <div class="playback-dock">
           <div class="transport" aria-label="Playback controls">
             <button id="restart" type="button" title="Restart" aria-label="Restart">↺</button>
@@ -92,7 +129,7 @@
             <input id="timeline" type="range" min="0" max="0" value="0" aria-label="Replay timeline" />
             <output id="time-total">00:00.00</output>
             <label class="speed-control"><span class="sr-only">Playback speed</span><select id="playback-speed" aria-label="Playback speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
-            <label class="loop-control"><input id="loop-toggle" type="checkbox" /> Loop</label>
+            <label class="loop-control"><input id="loop-toggle" type="checkbox" autocomplete="off" /> Loop</label>
           </div>
           <div class="timeline-meta"><span id="playback-state">AUTOPLAY · 1× REAL TIME</span><span id="frame-counter">FRAME — / —</span></div>
         </div>
@@ -132,6 +169,14 @@
             </div>
           </div>
           <p id="depth-error" class="depth-error" role="status" aria-live="polite" hidden></p>
+        </section>
+        <section id="lidar-panel" class="depth-panel lidar-panel" aria-labelledby="lidar-title" hidden>
+          <div class="depth-title">
+            <div><span id="lidar-title">2-D LiDAR — laser scan</span><small id="lidar-meta">F1TENTH SCAN MODEL</small></div>
+            <label class="lidar-zoom"><span class="sr-only">View range</span><select id="lidar-range" aria-label="LiDAR view range"><option value="3">3 m</option><option value="6" selected>6 m</option><option value="12">12 m</option><option value="30">30 m</option></select></label>
+          </div>
+          <div class="lidar-frame"><canvas id="lidar-canvas" width="480" height="360" aria-label="Laser scan around the car, forward up"></canvas></div>
+          <p class="lidar-stats"><span id="lidar-hits">—</span><span id="lidar-nearest">—</span></p>
         </section>
         <section class="chart-panel"><div class="chart-title"><span>Speed</span><small>m/s</small></div><div id="speed-chart" class="chart"></div></section>
         <section class="chart-panel elevation-panel" aria-labelledby="elevation-title">

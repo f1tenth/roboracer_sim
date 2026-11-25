@@ -41,7 +41,8 @@ def test_frontend_exposes_all_requested_controls() -> None:
     assert required_ids <= found
     assert '<option value="1" selected>1×</option>' in html
     assert '<input id="loop-toggle" type="checkbox"' in html
-    assert '<input id="toggle-surface" type="checkbox" />' in html
+    # Off by default, and not restored by the browser on reload.
+    assert '<input id="toggle-surface" type="checkbox" autocomplete="off" />' in html
     assert "https://" not in html
     assert "importmap" not in html
 

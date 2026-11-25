@@ -29,7 +29,14 @@ from roboracer_sim import (
     VehicleConfig,
     make,
 )
-from roboracer_sim.tracks import ReferenceLine, TrackSpec, load_track, project_to_reference
+from roboracer_sim.lidar import add_lidar_arguments, lidar_config_from_args
+from roboracer_sim.replay.depth_camera import DepthCameraConfig
+from roboracer_sim.tracks import (
+    ReferenceLine,
+    TrackSpec,
+    load_track,
+    project_to_reference,
+)
 from roboracer_sim.training import evaluate_policy
 
 
@@ -116,23 +123,63 @@ def _smooth_plateau(
     return height * np.minimum(ramp_in, ramp_out)
 
 
+def trim_to_one_lap(table: np.ndarray, closing_distance: float = 1.0) -> np.ndarray:
+    """Cut a recorded drive where it first comes back past its start.
+
+    Waypoints recorded by driving rarely stop exactly at the start line; a
+    drive that runs on past it would otherwise be closed with a chord straight
+    across the track. Paths that never return near their start are unchanged.
+    """
+
+    xy = table[:, :2]
+    travelled = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xy, axis=0), axis=1))]
+    if len(table) < 10 or travelled[-1] <= 0:
+        return table
+    gap = np.linalg.norm(xy - xy[0], axis=1)
+    # Only look after the car has gone well away from the start.
+    away = np.flatnonzero(gap > 3.0 * closing_distance)
+    if not len(away):
+        return table
+    later = np.arange(away[0], len(table))
+    returning = later[gap[later] < closing_distance]
+    if not len(returning):
+        return table
+    # The closest point of that first return closes the lap.
+    first = returning[0]
+    end = first
+    while end + 1 < len(table) and gap[end + 1] <= gap[end] and gap[end + 1] < closing_distance:
+        end += 1
+    return table[:end]
+
+
 def saved_path_reference(track: TrackSpec, path: str) -> ReferenceLine:
     """A path saved in the viewer's path editor, as the controller's route.
 
     ``path`` is a saved name for this track (see ``roboracer_sim.replay.paths``)
-    or a CSV of closed-loop ``x,y[,z]`` waypoints. The waypoints are joined by
-    straight segments, as drawn in the editor, and densified to 0.15 m. Heights
-    come from the terrain; widths and target speeds from the nearest point of
+    or a CSV of closed-loop ``x,y[,z[,speed]]`` waypoints. The waypoints are
+    joined by straight segments, as drawn in the editor, and densified to
+    0.15 m. Heights come from the terrain and widths from the nearest point of
     the track's own reference line, which still defines laps and rewards.
+    Target speeds come from the CSV's fourth column when it has one (waypoints
+    recorded with ``roboracer-teleop`` do), else from the reference line.
     """
 
-    from roboracer_sim.replay.paths import default_path_root, load_path
+    from roboracer_sim.replay.paths import _track_folder, default_path_root, path_name
 
     candidate = Path(path).expanduser()
-    if candidate.suffix.lower() == ".csv" and candidate.is_file():
-        waypoints = np.loadtxt(candidate, delimiter=",", comments="#", ndmin=2)[:, :2]
-    else:
-        waypoints = np.asarray(load_path(default_path_root(), track.track_id, path))[:, :2]
+    if not (candidate.suffix.lower() == ".csv" and candidate.is_file()):
+        candidate = (
+            _track_folder(default_path_root(), track.track_id) / f"{path_name(path)}.csv"
+        )
+        if not candidate.is_file():
+            saved = sorted(item.stem for item in candidate.parent.glob("*.csv"))
+            hint = f"saved paths: {', '.join(saved)}" if saved else "none are saved yet"
+            raise FileNotFoundError(
+                f"no saved path {path!r} for {track.track_id} ({hint}; save one in "
+                "the viewer's path editor or pass a CSV file)"
+            )
+    table = trim_to_one_lap(np.loadtxt(candidate, delimiter=",", comments="#", ndmin=2))
+    waypoints = table[:, :2]
     closed = np.vstack((waypoints, waypoints[:1]))
     distance = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(closed, axis=0), axis=1))]
     samples = np.arange(0.0, distance[-1], 0.15)
@@ -142,11 +189,18 @@ def saved_path_reference(track: TrackSpec, path: str) -> ReferenceLine:
         np.linalg.norm(xy[:, None, :] - np.asarray(reference.points)[None, :, :2], axis=2),
         axis=1,
     )
+    if table.shape[1] >= 4:
+        recorded = np.r_[table[:, 3], table[:1, 3]]
+        # A recording starts from rest; the route still needs a positive speed
+        # everywhere (the controller's own minimum speed applies on top).
+        target_speeds = np.maximum(np.interp(samples, distance, recorded), 0.1)
+    else:
+        target_speeds = np.asarray(reference.target_speeds)[nearest]
     points = np.column_stack((xy, track.sample_height(xy))).astype(np.float32)
     return ReferenceLine(
         points=points,
         widths=np.asarray(reference.widths)[nearest],
-        target_speeds=np.asarray(reference.target_speeds)[nearest],
+        target_speeds=np.asarray(target_speeds, dtype=np.float32),
     )
 
 
@@ -278,77 +332,33 @@ def _planned_phase(
     return float((start + fraction * (end - start)) % 1.0)
 
 
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--track", default="rock_garden_v2")
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--max-steps", type=int)
-    parser.add_argument("--duration-seconds", type=float, default=120.0)
-    parser.add_argument(
-        "--path",
-        help="follow a raceline/centre line saved in the viewer (its name, or a CSV file)",
-    )
-    parser.add_argument(
-        "--replay-root",
-        type=Path,
-        default=Path("artifacts/tailnet_web_report_rollouts"),
-    )
-    parser.add_argument("--minimum-speed", type=float, default=0.8)
-    parser.add_argument("--maximum-speed", type=float, default=8.0)
-    parser.add_argument("--obstacle-speed", type=float, default=2.2)
-    parser.add_argument("--authored-speed-scale", type=float, default=0.75)
-    parser.add_argument("--maximum-lateral-acceleration", type=float, default=1.6)
-    parser.add_argument("--traction-recovery-speed", type=float, default=3.0)
-    parser.add_argument("--traction-recovery-threshold", type=float, default=0.08)
-    parser.add_argument("--traction-recovery-steering-scale", type=float, default=0.25)
-    parser.add_argument("--base-lookahead", type=float, default=0.60)
-    parser.add_argument("--speed-lookahead-gain", type=float, default=0.25)
-    parser.add_argument("--maximum-lookahead", type=float, default=1.25)
-    args = parser.parse_args(argv)
+def make_policy(
+    environment: Any,
+    controller: PurePursuitConfig,
+    path: str | None = None,
+    lane: float = 0.0,
+) -> tuple[Any, Any, np.ndarray]:
+    """The pure-pursuit policy for ``environment``.
 
-    controller = PurePursuitConfig(
-        base_lookahead=args.base_lookahead,
-        speed_lookahead_gain=args.speed_lookahead_gain,
-        maximum_lookahead=args.maximum_lookahead,
-        minimum_speed=args.minimum_speed,
-        maximum_speed=args.maximum_speed,
-        obstacle_speed=args.obstacle_speed,
-        authored_speed_scale=args.authored_speed_scale,
-        maximum_lateral_acceleration=args.maximum_lateral_acceleration,
-        traction_recovery_speed=args.traction_recovery_speed,
-        traction_recovery_threshold=args.traction_recovery_threshold,
-        traction_recovery_steering_scale=args.traction_recovery_steering_scale,
-    )
-    vehicle = VehicleConfig(
-        minimum_target_speed=0.0,
-        maximum_target_speed=args.maximum_speed,
-        spawn_xy_noise=0.0,
-        spawn_yaw_noise=0.0,
-    )
-    # A path saved with edited checkpoints also moves the lap checkpoints.
-    track: Any = args.track
-    if args.path is not None and not args.path.lower().endswith(".csv"):
-        from roboracer_sim.replay.paths import default_path_root, load_checkpoints
-        from roboracer_sim.tracks.loader import with_checkpoints
+    Returns ``policy(params, observation, state)`` giving a physical action
+    (the environment must use ``ActionConfig(mode="physical")``), the
+    followed reference line, and its lateral offsets from the track's line.
+    ``lane`` shifts the followed line sideways (metres, + to the left), so
+    several cars can run side by side.
+    """
 
-        spec = load_track(args.track)
-        fractions = load_checkpoints(default_path_root(), spec.track_id, args.path)
-        if fractions:
-            track = with_checkpoints(spec, fractions)
-            print(f"using {len(fractions)} checkpoints saved with {args.path}")
-    environment = make(
-        EnvConfig(
-            backend="mjx",
-            vehicle=vehicle,
-            track=TrackConfig(track=track),
-            reset=ResetConfig(mode="authored", authored_spawn_index=0),
-            observation=ObservationConfig(mode="state"),
-            action=ActionConfig(mode="physical"),
-            reward=RewardConfig.traversability_focused(),
-            episode=EpisodeConfig(duration_seconds=args.duration_seconds),
+    route, route_phase, route_offset = planned_reference(environment.track_spec, path)
+    if lane:
+        xy = np.asarray(route.points[:, :2], dtype=np.float64) + lane * np.asarray(
+            route.lateral_axes[:, :2], dtype=np.float64
         )
-    )
-    route, route_phase, route_offset = planned_reference(environment.track_spec, args.path)
+        track = environment.track_spec
+        route = ReferenceLine(
+            points=np.column_stack((xy, track.sample_height(xy))).astype(np.float32),
+            widths=route.widths,
+            target_speeds=route.target_speeds,
+        )
+        route_offset = route_offset + lane
 
     def policy(_: Any, _observation: jax.Array, state: Any) -> jax.Array:
         qpos = np.asarray(jax.device_get(state.data.qpos), dtype=np.float64)
@@ -396,6 +406,152 @@ def main(argv: list[str] | None = None) -> None:
             action = action.at[1].set(controller.traction_recovery_speed)
         return action
 
+    return policy, route, route_offset
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--track", default="rock_garden_v2")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--max-steps", type=int)
+    parser.add_argument(
+        "--duration-seconds",
+        type=float,
+        help="episode length (default 120 s; with --live, one hour before it restarts)",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="watch the run live in the viewer instead of recording a replay",
+    )
+    parser.add_argument(
+        "--rate",
+        default="1",
+        help="live play speed: real-time factor (0.25, 1, 4, ...) or 'max' (default 1)",
+    )
+    parser.add_argument("--port", type=int, default=8766, help="live viewer port")
+    parser.add_argument(
+        "--record",
+        action="store_true",
+        help="with --live: record the run from the start (or use the Record button)",
+    )
+    parser.add_argument(
+        "--device",
+        choices=("cpu", "gpu"),
+        default="cpu",
+        help="with --live: where the physics runs (cpu keeps a steady pace beside the viewer)",
+    )
+    parser.add_argument("--no-browser", action="store_true", help="with --live: no browser")
+    parser.add_argument(
+        "--path",
+        help="follow a raceline/centre line saved in the viewer (its name, or a CSV file)",
+    )
+    parser.add_argument(
+        "--replay-root",
+        type=Path,
+        default=Path("artifacts/tailnet_web_report_rollouts"),
+    )
+    parser.add_argument(
+        "--no-depth",
+        action="store_true",
+        help="do not record the ZED camera's depth image for the viewer's depth panel",
+    )
+    parser.add_argument("--minimum-speed", type=float, default=0.8)
+    parser.add_argument("--maximum-speed", type=float, default=8.0)
+    parser.add_argument("--obstacle-speed", type=float, default=2.2)
+    parser.add_argument("--authored-speed-scale", type=float, default=0.75)
+    parser.add_argument("--maximum-lateral-acceleration", type=float, default=1.6)
+    parser.add_argument("--traction-recovery-speed", type=float, default=3.0)
+    parser.add_argument("--traction-recovery-threshold", type=float, default=0.08)
+    parser.add_argument("--traction-recovery-steering-scale", type=float, default=0.25)
+    parser.add_argument("--base-lookahead", type=float, default=0.60)
+    parser.add_argument("--speed-lookahead-gain", type=float, default=0.25)
+    parser.add_argument("--maximum-lookahead", type=float, default=1.25)
+    add_lidar_arguments(parser)
+    args = parser.parse_args(argv)
+    from roboracer_sim.replay.teleop import resolve_track
+
+    try:
+        # Repository circuits (assets/tracks) by name too, as in teleop.
+        args.track = resolve_track(args.track)
+    except (KeyError, FileNotFoundError, ValueError) as error:
+        parser.error(str(error))
+    if args.duration_seconds is None:
+        args.duration_seconds = 3600.0 if args.live else 120.0
+    if args.live:
+        import os
+
+        os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+        if args.device == "cpu":
+            # One car steps about as fast on the CPU, which the browser's
+            # splat rendering does not slow down.
+            jax.config.update("jax_platforms", "cpu")
+
+    controller = PurePursuitConfig(
+        base_lookahead=args.base_lookahead,
+        speed_lookahead_gain=args.speed_lookahead_gain,
+        maximum_lookahead=args.maximum_lookahead,
+        minimum_speed=args.minimum_speed,
+        maximum_speed=args.maximum_speed,
+        obstacle_speed=args.obstacle_speed,
+        authored_speed_scale=args.authored_speed_scale,
+        maximum_lateral_acceleration=args.maximum_lateral_acceleration,
+        traction_recovery_speed=args.traction_recovery_speed,
+        traction_recovery_threshold=args.traction_recovery_threshold,
+        traction_recovery_steering_scale=args.traction_recovery_steering_scale,
+    )
+    vehicle = VehicleConfig(
+        minimum_target_speed=0.0,
+        maximum_target_speed=args.maximum_speed,
+        spawn_xy_noise=0.0,
+        spawn_yaw_noise=0.0,
+    )
+    # A path saved with edited checkpoints also moves the lap checkpoints.
+    track: Any = args.track
+    if args.path is not None and not args.path.lower().endswith(".csv"):
+        from roboracer_sim.replay.paths import default_path_root, load_checkpoints
+        from roboracer_sim.tracks.loader import with_checkpoints
+
+        spec = load_track(args.track)
+        fractions = load_checkpoints(default_path_root(), spec.track_id, args.path)
+        if fractions:
+            track = with_checkpoints(spec, fractions)
+            print(f"using {len(fractions)} checkpoints saved with {args.path}")
+    environment = make(
+        EnvConfig(
+            backend="mjx",
+            vehicle=vehicle,
+            track=TrackConfig(track=track),
+            reset=ResetConfig(mode="authored", authored_spawn_index=0),
+            observation=ObservationConfig(mode="state"),
+            action=ActionConfig(mode="physical"),
+            reward=RewardConfig.traversability_focused(),
+            episode=EpisodeConfig(duration_seconds=args.duration_seconds),
+            lidar=lidar_config_from_args(args),
+        )
+    )
+    policy, route, route_offset = make_policy(environment, controller, args.path)
+
+    if args.live:
+        from roboracer_sim.replay.teleop import TeleopSession, parse_rate, serve_live
+
+        try:
+            rate = parse_rate(args.rate)
+        except ValueError as error:
+            parser.error(str(error))
+        session = TeleopSession(
+            env=environment,
+            policy=policy,
+            policy_name=f"pure pursuit{f' on {args.path}' if args.path else ''}",
+            rate=rate,
+            replay_root=args.replay_root,
+            record=args.record,
+            seed=args.seed,
+            depth=not args.no_depth,
+        )
+        serve_live(session, port=args.port, open_browser=not args.no_browser)
+        return
+
     result = evaluate_policy(
         environment,
         None,
@@ -425,6 +581,7 @@ def main(argv: list[str] | None = None) -> None:
             "training_data": False,
         },
         policy_uses_state=True,
+        depth_camera=None if args.no_depth else DepthCameraConfig(),
     )
     print(
         json.dumps(

@@ -1,0 +1,98 @@
+"""Several cars in one physics world: they collide and keep their own race state."""
+
+from __future__ import annotations
+
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+
+@pytest.fixture(scope="module")
+def world():
+    from roboracer_sim import ActionConfig, EnvConfig, EpisodeConfig, TrackConfig, make
+    from roboracer_sim.multi import MultiCarWorld
+
+    env = make(
+        EnvConfig(
+            backend="mjx",
+            track=TrackConfig(track="flat_debug"),
+            action=ActionConfig(mode="physical"),
+            episode=EpisodeConfig(duration_seconds=3600, offroad_grace_seconds=3600),
+        )
+    )
+    return MultiCarWorld([env, env])
+
+
+def test_cars_start_apart_on_the_ground(world) -> None:
+    world.reset()
+    positions = [np.asarray(state.data.qpos)[:3] for state in world.states]
+    assert np.linalg.norm(positions[0][:2] - positions[1][:2]) > 0.5
+    for position in positions:
+        track = world.envs[0].track_spec
+        ground = float(np.asarray(track.sample_height(position[None, :2])).reshape(-1)[0])
+        assert 0.0 < position[2] - ground < 0.08
+
+
+def test_driving_into_another_car_is_a_physical_contact(world) -> None:
+    world.reset()
+    x, y, yaw = world.slots[0]
+    world.place(1, x, y, yaw)
+    world.place(0, x - math.cos(yaw), y - math.sin(yaw), yaw)
+    contact = False
+    for _ in range(120):
+        results = world.step([np.array([0.0, 3.0], np.float32), np.zeros(2, np.float32)])
+        contact |= results[0].car_contact and results[1].car_contact
+    assert contact
+    ahead = np.asarray(world.states[0].data.qpos)[:2]
+    other = np.asarray(world.states[1].data.qpos)[:2]
+    # Car 0 did not pass through car 1: it is still behind (or beside) it.
+    assert np.dot(other - ahead, (math.cos(yaw), math.sin(yaw))) > 0.2
+    # A bump is not a crash by default: both keep racing.
+    assert not any(bool(np.asarray(state.done)) for state in world.states)
+
+
+def test_race_frames_hold_every_car() -> None:
+    from roboracer_sim.replay.race import race_frame
+
+    frames = [
+        {"position": np.array((i, 0, 0), np.float32), "speed": np.float32(i)} for i in range(3)
+    ]
+    frame = race_frame(frames)
+    assert frame["position"].tolist() == [0, 0, 0]
+    assert frame["agents_position"].shape == (3, 3)
+    assert frame["agents_speed"].tolist() == [0, 1, 2]
+
+
+def test_race_agent_specs() -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+    from race import parse_agent
+
+    assert parse_agent("pp") == ("pure_pursuit", {})
+    assert parse_agent("pure_pursuit:speed=6,lane=-0.3") == (
+        "pure_pursuit",
+        {"speed": "6", "lane": "-0.3"},
+    )
+    assert parse_agent("python:my.module:make") == ("python", {"target": "my.module:make"})
+    with pytest.raises(ValueError):
+        parse_agent("rocket")
+
+
+def test_grid_order_puts_a_car_at_the_back_in_its_own_lane(world) -> None:
+    from roboracer_sim.multi import grid_slots
+
+    env = world.envs[0]
+    pole_first = grid_slots(env, 3, lanes=[0.0, 0.0, 0.0])
+    back_first = grid_slots(env, 3, lanes=[0.0, 0.0, 0.0], order=[1, 2, 0])
+    # Same lane, so one car per row: car 0 now takes the last row.
+    assert back_first[1] == pole_first[0] and back_first[2] == pole_first[1]
+    assert back_first[0] == pole_first[2]
+    lanes = grid_slots(env, 2, lanes=[0.3, -0.3], order=[1, 0])
+    default = grid_slots(env, 2, lanes=[0.3, -0.3])
+    assert lanes == default  # side by side: the order changes nothing
+    with pytest.raises(ValueError):
+        grid_slots(env, 2, order=[0, 0])

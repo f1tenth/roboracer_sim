@@ -1,10 +1,14 @@
 import "./styles.css";
 
+import { agentFields, agentsFromConfig, focusFrame, type AgentInfo } from "./agents";
 import { ReplayAPI } from "./api";
 import { DepthViewport } from "./depth";
 import { ElevationProfile } from "./elevation";
 import { RaceEngineer } from "./engineer";
 import { EraseTool } from "./erase";
+import { FrictionTool } from "./friction";
+import { drawScan, lidarLayout, type LidarLayout } from "./lidar";
+import { LiveDrive, type LiveEvent, type LiveRate } from "./live";
 import { MapImportDialog } from "./mapimport";
 import { PathEditor } from "./patheditor";
 import { latestPerTrack } from "./runs";
@@ -40,6 +44,7 @@ const elements = {
   toggleCheckpoints: required<HTMLInputElement>("toggle-checkpoints"),
   toggleSurface: required<HTMLInputElement>("toggle-surface"),
   toggleFrustum: required<HTMLInputElement>("toggle-frustum"),
+  toggleLidar: required<HTMLInputElement>("toggle-lidar"),
   toggleFollowed: required<HTMLInputElement>("toggle-followed"),
   togglePhoto: required<HTMLInputElement>("toggle-photo"),
   elevationChart: required<HTMLCanvasElement>("elevation-chart"),
@@ -93,6 +98,10 @@ const elements = {
 
 const api = new ReplayAPI();
 const scene = new ReplayScene(required<HTMLCanvasElement>("viewport"));
+// `?debug=1` exposes the scene for measuring motion in automated checks.
+if (new URLSearchParams(location.search).get("debug") === "1") {
+  (window as unknown as { __roboracer?: unknown }).__roboracer = { scene };
+}
 const player = new ReplayPlayer(api, scene);
 const depthViewport = new DepthViewport(
   elements.depthViewport,
@@ -128,6 +137,8 @@ function storedPhotoPreference(): boolean {
 }
 elements.togglePhoto.checked = storedPhotoPreference();
 scene.setPhotoTerrain(elements.togglePhoto.checked);
+
+const liveMode = new URLSearchParams(location.search).get("live") === "1";
 
 function setStatus(text: string, state: "ready" | "error" | "" = "ready"): void {
   elements.statusText.textContent = text;
@@ -207,7 +218,54 @@ function updateRewardComponents(frame: ReplayFrame): void {
   elements.rewardComponents.replaceChildren(...rows);
 }
 
+/** The sidebar's lidar plot, for runs that recorded a 2-D lidar. */
+const lidarPanel = (() => {
+  const panel = required<HTMLElement>("lidar-panel");
+  const canvas = required<HTMLCanvasElement>("lidar-canvas");
+  const range = required<HTMLSelectElement>("lidar-range");
+  const meta = required<HTMLElement>("lidar-meta");
+  const hits = required<HTMLElement>("lidar-hits");
+  const nearest = required<HTMLElement>("lidar-nearest");
+  let layout: LidarLayout | null = null;
+  let last: ReplayFrame | null = null;
+  let pending = 0;
+  const draw = (): void => {
+    pending = 0;
+    if (!layout) return;
+    const result = drawScan(canvas, last, layout, Number(range.value) || 6);
+    const any = Number.isFinite(result.nearest);
+    hits.textContent = any ? `${result.hits} returns in view` : "no scan in this frame";
+    nearest.textContent = any ? `nearest ${result.nearest.toFixed(2)} m` : "—";
+  };
+  // Frames arrive up to 50 a second in live play: draw once per screen frame.
+  const schedule = (): void => {
+    if (!pending) pending = requestAnimationFrame(draw);
+  };
+  range.addEventListener("change", () => {
+    range.blur();
+    draw();
+  });
+  return {
+    configure(config: unknown): void {
+      layout = lidarLayout(config);
+      panel.hidden = !layout;
+      last = null;
+      if (layout) {
+        const degrees = Math.round(((layout.numBeams - 1) * layout.angleIncrement * 180) / Math.PI);
+        meta.textContent = `${layout.preset === "sick_tim5xx" ? "SICK TIM5XX VIEW" : "F1TENTH SCAN MODEL"} · ${layout.numBeams} BEAMS · ${degrees}° · ${layout.maxRange} M`;
+        draw();
+      }
+    },
+    update(frame: ReplayFrame): void {
+      if (!layout || frame.lidar_scan === last?.lidar_scan) return;
+      last = frame;
+      schedule();
+    },
+  };
+})();
+
 function updateTelemetry({ frame, frameIndex, time }: PlayerFrameDetail): void {
+  lidarPanel.update(frame);
   const lap = scalar(frame.lap_count);
   elements.metricSpeed.textContent = speed(frame)?.toFixed(2) ?? "—";
   elements.metricProgress.textContent = fixed(frame.progress, 3);
@@ -217,6 +275,7 @@ function updateTelemetry({ frame, frameIndex, time }: PlayerFrameDetail): void {
     position && position[0] !== null && position[1] !== null
       ? [position[0] ?? 0, position[1] ?? 0]
       : null,
+    position?.[2] ?? null,
   );
   elements.metricLap.textContent = lap === null ? "—" : String(Math.trunc(lap));
   elements.metricCurrentLap.textContent = formatClock(scalar(frame.current_lap_time));
@@ -340,9 +399,13 @@ async function selectRun(runID: string): Promise<void> {
   elements.rolloutSelect.disabled = true;
   try {
     await player.load(runID);
-    history.replaceState(null, "", `?run=${encodeURIComponent(runID)}`);
+    history.replaceState(
+      null,
+      "",
+      `?run=${encodeURIComponent(runID)}${liveMode ? "&live=1" : ""}`,
+    );
     elements.downloadRun.disabled = false;
-    setStatus("Local replay", "ready");
+    setStatus(liveMode ? "Live · keyboard teleop" : "Local replay", "ready");
   } catch (error: unknown) {
     console.error(error);
     setStatus("Replay unavailable", "error");
@@ -410,6 +473,25 @@ player.addEventListener("loaded", () => pathEditor.close());
 
 // Custom maps (editable on a local server) by track ID.
 let customMapIDs = new Set<string>();
+const showEditedMap = (runID: string): void => {
+  history.replaceState(null, "", `?run=${encodeURIComponent(runID)}`);
+  void refreshRuns();
+};
+const frictionTool = new FrictionTool(
+  api,
+  scene,
+  {
+    section: required<HTMLElement>("friction-section"),
+    value: required<HTMLInputElement>("friction-value"),
+    list: required<HTMLElement>("friction-list"),
+    count: required<HTMLElement>("friction-count"),
+    undo: required<HTMLButtonElement>("friction-undo"),
+    clear: required<HTMLButtonElement>("friction-clear"),
+    apply: required<HTMLButtonElement>("friction-apply"),
+    status: required<HTMLElement>("friction-status"),
+  },
+  showEditedMap,
+);
 const eraseTool = new EraseTool(
   api,
   scene,
@@ -425,15 +507,22 @@ const eraseTool = new EraseTool(
     close: required<HTMLButtonElement>("erase-close"),
     status: required<HTMLElement>("erase-status"),
   },
-  (runID) => {
-    history.replaceState(null, "", `?run=${encodeURIComponent(runID)}`);
-    void refreshRuns();
-  },
+  showEditedMap,
   () => {
     player.pause();
     pathEditor.close();
   },
+  {
+    title: required<HTMLElement>("map-edit-title"),
+    eraseTab: required<HTMLButtonElement>("map-edit-tab-erase"),
+    frictionTab: required<HTMLButtonElement>("map-edit-tab-friction"),
+    eraseSection: required<HTMLElement>("erase-section"),
+    frictionSection: required<HTMLElement>("friction-section"),
+    friction: frictionTool,
+  },
 );
+// A reloaded map (after saving an edit, say) brings the open editor back onto it.
+scene.onGroundReady = () => eraseTool.groundReady();
 const exportMap = required<HTMLButtonElement>("export-map");
 exportMap.addEventListener("click", () => {
   const trackID = player.manifest?.track.id;
@@ -505,6 +594,9 @@ player.addEventListener("loaded", (event) => {
   elements.trackKicker.textContent = `${detail.manifest.track.id} · ${detail.manifest.track.version}`;
   elements.runTitle.textContent = `${detail.manifest.run_id} — ${detail.summary.termination_reason}`;
   depthViewport.configure(detail.manifest, api);
+  lidarPanel.configure(detail.manifest.config);
+  scene.setAgents(agentsFromConfig(detail.manifest.config));
+  agentsBar.configure(scene.agents);
   updatePlayerState({ playing: player.playing, speed: player.speed, loop: player.loop });
   const overlays = [
     [elements.toggleReference, "reference"],
@@ -517,13 +609,73 @@ player.addEventListener("loaded", (event) => {
   for (const [input, overlay] of overlays) scene.setOverlay(overlay, input.checked);
 });
 const engineer = new RaceEngineer(required<HTMLElement>("engineer-bubble"));
+
+/** Races: a chip per car (colour, name, lap, speed); click one to follow it. */
+const agentsBar = (() => {
+  const bar = required<HTMLElement>("agents-bar");
+  let chips: HTMLButtonElement[] = [];
+  let lastUpdate = 0;
+  const highlight = (): void => {
+    chips.forEach((chip, index) => chip.classList.toggle("focused", index === scene.focus));
+  };
+  return {
+    /** Called on switching car; live races also tell the sim (its depth image). */
+    onFollow: null as ((index: number) => void) | null,
+    configure(agents: AgentInfo[] | null): void {
+      bar.replaceChildren();
+      chips = [];
+      bar.hidden = !agents;
+      if (!agents) return;
+      chips = agents.map((agent, index) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.style.setProperty("--agent-colour", agent.colour);
+        chip.title = `Follow ${agent.name} (${agent.kind})`;
+        const dot = document.createElement("span");
+        dot.className = "dot";
+        const name = document.createElement("span");
+        name.textContent = agent.name;
+        const stats = document.createElement("span");
+        stats.className = "stats";
+        chip.append(dot, name, stats);
+        chip.addEventListener("click", () => {
+          chip.blur();
+          scene.setFocus(index);
+          highlight();
+          this.onFollow?.(index);
+          engineer.say(`Following ${agent.name}.`);
+        });
+        bar.append(chip);
+        return chip;
+      });
+      highlight();
+    },
+    /** Lap and speed on each chip, a few times a second. */
+    update(frame: ReplayFrame): void {
+      const now = performance.now();
+      if (!chips.length || now - lastUpdate < 200) return;
+      lastUpdate = now;
+      chips.forEach((chip, index) => {
+        const fields = agentFields(frame, index);
+        const lap = typeof fields.lap_count === "number" ? fields.lap_count : 0;
+        const speed = typeof fields.speed === "number" ? fields.speed : 0;
+        const stats = chip.querySelector<HTMLElement>(".stats");
+        if (stats) stats.textContent = `lap ${lap} · ${Math.abs(speed).toFixed(1)} m/s`;
+      });
+      highlight();
+    },
+  };
+})();
 player.addEventListener("loaded", () => {
   engineer.reset();
   engineer.welcome();
 });
 player.addEventListener("frame", (event) => {
-  const detail = (event as CustomEvent<PlayerFrameDetail>).detail;
+  const raw = (event as CustomEvent<PlayerFrameDetail>).detail;
+  // Races: the telemetry and engineer follow the car being followed.
+  const detail = { ...raw, frame: focusFrame(raw.frame, scene.focus) };
   updateTelemetry(detail);
+  agentsBar.update(raw.frame);
   void depthViewport.update(detail.frameIndex);
   if (!scene.isPreview) engineer.observe(detail.frame, detail.frameIndex, player.playing);
 });
@@ -569,6 +721,7 @@ const overlayBindings = [
   [elements.toggleCheckpoints, "checkpoints"],
   [elements.toggleSurface, "surface"],
   [elements.toggleFrustum, "frustum"],
+  [elements.toggleLidar, "lidar"],
 ] as const;
 for (const [input, overlay] of overlayBindings) {
   input.addEventListener("change", () => scene.setOverlay(overlay, input.checked));
@@ -606,6 +759,238 @@ document.addEventListener("keydown", (event) => {
   if (event.code === "ArrowLeft") { event.preventDefault(); player.step(-1); }
   if (event.code === "ArrowRight") { event.preventDefault(); player.step(1); }
 });
+// Live keyboard teleop (`roboracer-teleop`): the page loads the live run's
+// track and car, then the car follows frames streamed from the running sim.
+if (liveMode) {
+  document.body.classList.add("live-mode");
+  elements.cameraMode.value = "chase";
+  const recordButton = required<HTMLButtonElement>("live-record");
+  const waypointButton = required<HTMLButtonElement>("live-waypoints");
+  const countdown = required<HTMLElement>("live-countdown");
+  const badge = document.querySelector<HTMLElement>(".live-badge");
+  recordButton.hidden = false;
+  waypointButton.hidden = false;
+  let drive: LiveDrive | null = null;
+  let recording = false;
+  let waypoints = false;
+  let counting = 0;
+
+  const showRecording = (): void => {
+    recordButton.classList.toggle("recording", recording);
+    recordButton.textContent = recording ? "■ Stop recording" : "● Record drive";
+    waypointButton.classList.toggle("recording", waypoints);
+    waypointButton.textContent = waypoints
+      ? "■ Stop waypoint record"
+      : counting
+        ? "Starting…"
+        : "Record waypoints";
+    waypointButton.disabled = counting > 0;
+    badge?.classList.toggle("recording", recording || waypoints);
+  };
+
+  recordButton.addEventListener("click", () => {
+    recordButton.blur();
+    drive?.command(recording ? "record_stop" : "record_start");
+  });
+  waypointButton.addEventListener("click", () => {
+    waypointButton.blur();
+    if (!drive || counting) return;
+    if (waypoints) {
+      drive.command("waypoints_stop");
+      return;
+    }
+    engineer.say("All trajectory waypoints will be recorded now, with your speed at each one.");
+    counting = 3;
+    showRecording();
+    const tick = (): void => {
+      countdown.hidden = false;
+      countdown.textContent = counting > 0 ? String(counting) : "GO";
+      countdown.classList.remove("tick");
+      void countdown.offsetWidth; // restart the animation
+      countdown.classList.add("tick");
+      if (counting === 0) {
+        drive?.command("waypoints_start");
+        window.setTimeout(() => { countdown.hidden = true; }, 700);
+        showRecording();
+        return;
+      }
+      counting -= 1;
+      window.setTimeout(tick, 1000);
+    };
+    tick();
+  });
+
+  const describe = (event: LiveEvent): string | null => {
+    const reason = String(event.reason ?? "").replaceAll("_", " ");
+    switch (event.event) {
+      case "ended":
+        return event.name !== undefined
+          ? `${String(event.name)}: run ended (${reason}). Back to the grid.`
+          : `Drive ended (${reason}). Back to the start line.`;
+      case "record_started":
+        return "Recording this drive.";
+      case "record_saved":
+        return `Drive saved as ${String(event.run_id)} (${String(event.seconds)} s). Open it from the rollout list in roboracer-viewer.`;
+      case "record_saving":
+        return null;
+      case "record_discarded":
+        return "Recording stopped under a second in, so nothing was saved.";
+      case "waypoints_started":
+        return `Recording waypoints every ${String(event.spacing)} m. Press Stop waypoint record when done.`;
+      case "waypoints_saved":
+        return `Saved ${String(event.waypoints)} waypoints (${String(event.length_m)} m) as "${String(event.name)}" to ${String(event.file)}. Use it with run_pure_pursuit.py --path ${String(event.name)}.`;
+      case "waypoints_discarded":
+        return `Waypoints not saved: ${String(event.reason)}.`;
+      case "placed": {
+        // Yaw against the track: 0° points along it (forward), and by the
+        // right-hand rule about the up axis, positive turns left
+        // (counter-clockwise seen from above), negative turns right.
+        // Same measure as the readout shown while aiming, so the two agree.
+        const local = scene.trackRelativeYaw(Number(event.x), Number(event.y), Number(event.yaw));
+        const relative = local !== null
+          ? (local * 180) / Math.PI
+          : Number(event.track_relative_deg ?? Number.NaN);
+        const where = `x ${Number(event.x).toFixed(2)} m, y ${Number(event.y).toFixed(2)} m`;
+        if (!Number.isFinite(relative)) return `Placed at ${where}.`;
+        const yaw = Math.round(relative);
+        const sense = yaw === 0 ? "pointing along the track" : yaw > 0 ? "turned left" : "turned right";
+        const who = event.name !== undefined ? `${String(event.name)} placed` : "Car placed";
+        return `${who} at ${where}, yaw ${yaw > 0 ? "+" : ""}${yaw}° (${sense}; 0° = forward along the track, + = counter-clockwise).`;
+      }
+      case "error":
+        return `Something went wrong (${String(event.command)}): ${String(event.reason)}`;
+      default:
+        return null;
+    }
+  };
+
+  let started = false;
+  const playControls = required<HTMLElement>("live-play");
+  const pauseButton = required<HTMLButtonElement>("live-pause");
+  const rateSelect = required<HTMLSelectElement>("live-rate");
+  const achievedOutput = required<HTMLOutputElement>("live-achieved");
+  const showPlayback = (rate: LiveRate, paused: boolean, achieved: number): void => {
+    pauseButton.textContent = paused ? "▶ Resume" : "⏸ Pause";
+    pauseButton.classList.toggle("paused", paused);
+    const value = String(rate);
+    if (rateSelect.value !== value && document.activeElement !== rateSelect) {
+      if (![...rateSelect.options].some((option) => option.value === value)) {
+        rateSelect.add(new Option(`${value}×`, value));
+      }
+      rateSelect.value = value;
+    }
+    achievedOutput.textContent = paused
+      ? "paused"
+      : achieved > 0
+        ? `running ${achieved >= 10 ? achieved.toFixed(0) : achieved.toFixed(2)}× real time`
+        : "—";
+  };
+  player.addEventListener("loaded", async () => {
+    if (started || !player.manifest) return;
+    started = true;
+    const timestep = player.manifest.timestep;
+    // Live play of a policy, or keyboard teleop.
+    const info = await fetch("/api/live")
+      .then((response) => (response.ok ? response.json() : {}))
+      .catch(() => ({})) as {
+        mode?: string;
+        policy?: string;
+        rate?: LiveRate;
+        paused?: boolean;
+        agents?: AgentInfo[] | null;
+      };
+    const race = info.mode === "race";
+    const youDrive = race && (info.agents ?? []).some((agent) => agent.keyboard);
+    // A policy drives every car: keys only pause and restart.
+    const policyMode = info.mode === "policy" || (race && !youDrive);
+    if (race) {
+      // Follow your own car if you drive one.
+      const yours = (info.agents ?? []).findIndex((agent) => agent.keyboard);
+      if (yours > 0) {
+        scene.setFocus(yours);
+        agentsBar.configure(scene.agents);
+      }
+      agentsBar.onFollow = (index) => drive?.follow(index);
+    }
+    if (policyMode || race) {
+      waypointButton.textContent = "Record waypoints";
+      recordButton.textContent = "● Record run";
+      playControls.hidden = false;
+      showPlayback(info.rate ?? 1, info.paused === true, 0);
+    }
+    if (policyMode) {
+      required<HTMLElement>("live-keys").hidden = true;
+      required<HTMLElement>("live-help").hidden = true;
+    }
+    if (race) {
+      const count = info.agents?.length ?? 0;
+      engineer.say(
+        youDrive
+          ? `Race: you and ${count - 1} other car${count > 2 ? "s" : ""}. Drive with WASD; click a car below to follow it.`
+          : `Race: ${count} cars. Click a car below to follow it; Space pauses.`,
+      );
+    } else if (policyMode) {
+      engineer.say(`Live play: ${info.policy ?? "the policy"} is driving. Space pauses; pick a speed below.`);
+    }
+    drive = new LiveDrive(scene, required<HTMLElement>("live-hud"), timestep, {
+      frame(raw, index) {
+        const timestep = player.manifest?.timestep ?? 0.02;
+        const frame = focusFrame(raw, scene.focus);
+        updateTelemetry({ frame, frameIndex: index, time: index * timestep });
+        agentsBar.update(raw);
+        if (!scene.isPreview) engineer.observe(frame, index, true);
+      },
+      depth(values) {
+        depthViewport.showValues(values);
+      },
+      event(event) {
+        const text = describe(event);
+        if (text) engineer.say(text);
+      },
+      recording(nowRecording, nowWaypoints) {
+        recording = nowRecording;
+        waypoints = nowWaypoints;
+        if (nowWaypoints) counting = 0;
+        showRecording();
+      },
+      status(text, state) {
+        const label = race
+          ? `Live · race of ${info.agents?.length ?? 0} cars`
+          : `Live · ${info.policy ?? "policy"}`;
+        setStatus((policyMode || race) && state === "ready" ? label : text, state);
+      },
+      playback(rate, paused, achieved) {
+        if (policyMode) showPlayback(rate, paused, achieved);
+      },
+    }, policyMode ? "policy" : "teleop");
+    if (policyMode && info.rate !== undefined) drive.setRate(info.rate);
+    const playDrive = drive;
+    pauseButton.addEventListener("click", () => {
+      pauseButton.blur();
+      playDrive.setPaused(!playDrive.isPaused);
+      showPlayback(rateSelect.value === "max" ? "max" : Number(rateSelect.value), playDrive.isPaused, 0);
+    });
+    rateSelect.addEventListener("change", () => {
+      const rate: LiveRate = rateSelect.value === "max" ? "max" : Number(rateSelect.value);
+      playDrive.setRate(rate);
+      rateSelect.blur();
+    });
+    drive.start();
+    const liveDrive = drive;
+    scene.startPlacement(
+      (x, y, yaw, agent) => liveDrive.place(x, y, yaw, scene.agents ? agent : undefined),
+      (active) => {
+        liveDrive.setPlacing(active);
+        if (active) {
+          engineer.say("Car picked up. Click where it should go, or press and drag to aim it. Esc cancels.");
+        }
+      },
+    );
+    showRecording();
+  });
+  window.addEventListener("beforeunload", () => drive?.stop());
+}
+
 window.addEventListener("beforeunload", () => {
   player.dispose();
   scene.dispose();

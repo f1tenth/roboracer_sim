@@ -82,3 +82,29 @@ def test_generic_track_uses_its_authored_reference(
     np.testing.assert_allclose(offset, 0.0)
     assert phase[0] == pytest.approx(0.0)
     assert np.all(np.diff(phase) >= 0.0)
+
+
+def test_recorded_waypoints_trim_to_one_lap_and_keep_positive_speeds(
+    example: dict[str, object], tmp_path: Path
+) -> None:
+    trim = example["trim_to_one_lap"]
+    reference_for = example["saved_path_reference"]
+    # A 10 m-radius circle driven 1.15 times, starting from rest.
+    angles = np.linspace(0.0, 2.3 * np.pi, 300)
+    speeds = np.minimum(angles, 2.0)
+    table = np.column_stack(
+        (10 * np.cos(angles), 10 * np.sin(angles), np.zeros_like(angles), speeds)
+    )
+    trimmed = trim(table)
+    lap = np.linalg.norm(np.diff(trimmed[:, :2], axis=0), axis=1).sum()
+    assert lap == pytest.approx(2 * np.pi * 10, rel=0.02)
+    assert np.linalg.norm(trimmed[-1, :2] - trimmed[0, :2]) < 1.0
+    open_path = table[:100]  # never returns to its start: unchanged
+    assert trim(open_path) is open_path
+
+    csv = tmp_path / "lap.csv"
+    np.savetxt(csv, table, delimiter=",", header="x_m,y_m,z_m,speed_mps")
+    reference = reference_for(load_track("flat_debug"), str(csv))
+    speeds_out = np.asarray(reference.target_speeds)
+    assert speeds_out.min() > 0.0  # the standing start does not zero the route
+    assert speeds_out.max() == pytest.approx(2.0, abs=1e-3)

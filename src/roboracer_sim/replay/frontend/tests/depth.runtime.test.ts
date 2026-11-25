@@ -76,6 +76,31 @@ describe("depth replay rendering", () => {
     expect(depthLayout(manifest("legacy", false))).toBeNull();
   });
 
+  it("uses a depth camera recorded beside a state policy", () => {
+    const recorded = manifest("zed-run");
+    recorded.fields = { depth: { dtype: "<f2", shape: [72, 128] } };
+    recorded.config.sensor_observation = {
+      camera: "zed",
+      width: 128,
+      height: 72,
+      stored_representation: "policy_normalized_linear",
+      source_depth_min: 0.1,
+      source_depth_max: 10,
+    };
+    // The environment itself observes state with a different default camera.
+    recorded.config.environment = {
+      observation: { camera: "first_person", mode: "state", width: 128, height: 128 },
+    };
+    expect(depthLayout(recorded)).toEqual({
+      width: 128,
+      height: 72,
+      depthMin: 0.1,
+      depthMax: 10,
+      camera: "zed",
+      policyFrameStack: null,
+    });
+  });
+
   it("maps exact normalized depth through a fixed near-warm, far-cool Turbo scale", () => {
     expect(turboDepthColor(0)).toEqual([144, 13, 0]);
     expect(turboDepthColor(0.5)).toEqual([150, 250, 80]);

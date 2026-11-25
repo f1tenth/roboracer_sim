@@ -35,8 +35,15 @@ class VehicleReplaySnapshot:
 
 
 def _configured_observation(config: Mapping[str, Any]) -> Mapping[str, Any]:
-    """Return the serialized observation config, if a replay recorded one."""
+    """Return the serialized observation config, if a replay recorded one.
 
+    A recorded depth camera (``sensor_observation``) is the camera the replay
+    actually shows, so it takes precedence over the environment's own.
+    """
+
+    sensor = config.get("sensor_observation")
+    if isinstance(sensor, Mapping) and isinstance(sensor.get("camera"), str):
+        return sensor
     direct = config.get("observation")
     if isinstance(direct, Mapping):
         return direct

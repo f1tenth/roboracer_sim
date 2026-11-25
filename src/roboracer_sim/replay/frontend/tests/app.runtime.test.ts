@@ -99,7 +99,16 @@ vi.mock("../src/scene", () => ({
     stopPathEdit = vi.fn();
     startErase = vi.fn().mockReturnValue(null);
     stopErase = vi.fn();
+    startFriction = vi.fn().mockReturnValue(null);
+    stopFriction = vi.fn();
+    onGroundReady: (() => void) | null = null;
     isPreview = false;
+    agents: unknown[] | null = null;
+    focus = 0;
+    setAgents = vi.fn((agents: unknown[] | null) => {
+      this.agents = agents;
+    });
+    setFocus = vi.fn();
     reference: number[][] | null = null;
     onReferenceDoubleClick: (() => void) | null = null;
     onReferenceLine: ((points: number[][] | null) => void) | null = null;

@@ -588,13 +588,81 @@ class EpisodeConfig:
     offroad_grace_seconds: float = 2.0
     rollover_up_z: float = 0.35
     minimum_progress_speed: float = 0.05
+    # Terrain rising more than this within one heightfield cell is a wall
+    # (scanned walls, posts). A tyre striking it head-on is a collision, like
+    # the chassis: on the 1/10 car the front tyres stand ahead of the body.
+    # Climbable steps and boulders (the rock gardens reach 0.48 m) are not.
+    wall_height: float = 0.5
 
     def __post_init__(self) -> None:
         _positive("duration_seconds", self.duration_seconds)
+        _positive("wall_height", self.wall_height)
         _positive("offroad_grace_seconds", self.offroad_grace_seconds)
         if not math.isfinite(self.rollover_up_z) or not 0 < self.rollover_up_z < 1:
             raise ValueError("rollover_up_z must lie strictly between zero and one")
         _nonnegative("minimum_progress_speed", self.minimum_progress_speed)
+
+
+LidarPreset = Literal["f1tenth", "sick_tim5xx"]
+
+
+@dataclass(frozen=True, slots=True)
+class LidarConfig:
+    """A planar 2-D laser scanner, simulated exactly as the F1TENTH gym does.
+
+    Off by default. The model is ``f1tenth_gym``'s ``ScanSimulator2D``: beams
+    ray-marched over a Euclidean distance transform of an occupancy map, beam
+    angles from ``-fov/2`` to ``+fov/2`` in ``num_beams - 1`` equal steps,
+    looked up in a ``theta_dis``-entry sine/cosine table, ranges capped at
+    ``max_range``, then Gaussian noise of ``std_dev`` metres (unclipped). In
+    races the scan is also cut short by the other cars' footprints, as the gym
+    does. Here the occupancy map comes from the terrain: a cell is an obstacle
+    when it rises more than ``obstacle_height`` above its lowest neighbour.
+
+    The ``f1tenth`` preset keeps the gym's defaults (1080 beams over 4.7 rad,
+    30 m, 0.01 m noise). ``sick_tim5xx`` switches to the SICK TiM5xx field of
+    view of 270 degrees (the -135..+135 degree span of SICK's ``sick_scan_xd``
+    driver); set ``num_beams``, ``max_range``, or ``std_dev`` to match a
+    particular unit's datasheet.
+    """
+
+    enabled: bool = False
+    preset: LidarPreset = "f1tenth"
+    num_beams: int = 1080
+    fov: float = 4.7
+    max_range: float = 30.0
+    std_dev: float = 0.01
+    eps: float = 0.0001
+    theta_dis: int = 2000
+    # Mounting point in the chassis frame (m): forward of and above its origin.
+    mount_x: float = 0.15
+    mount_z: float = 0.12
+    obstacle_height: float = 0.1
+    # Also append the scan (ranges / max_range) to the state observation.
+    in_observation: bool = False
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        if self.preset not in {"f1tenth", "sick_tim5xx"}:
+            raise ValueError(f"unsupported lidar preset: {self.preset!r}")
+        if self.preset == "sick_tim5xx" and self.fov == 4.7:
+            object.__setattr__(self, "fov", 1.5 * math.pi)
+        _integer("num_beams", self.num_beams, minimum=2)
+        _integer("theta_dis", self.theta_dis, minimum=8)
+        _integer("seed", self.seed, minimum=0)
+        if not math.isfinite(self.fov) or not 0 < self.fov <= 2 * math.pi:
+            raise ValueError("fov must lie in (0, 2*pi] radians")
+        _positive("max_range", self.max_range)
+        _nonnegative("std_dev", self.std_dev)
+        _positive("eps", self.eps)
+        _positive("obstacle_height", self.obstacle_height)
+        for name in ("mount_x", "mount_z"):
+            if not math.isfinite(getattr(self, name)):
+                raise ValueError(f"{name} must be finite")
+
+    @property
+    def angle_increment(self) -> float:
+        return self.fov / (self.num_beams - 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -663,6 +731,7 @@ class EnvConfig:
     action: ActionConfig = field(default_factory=ActionConfig)
     reward: RewardConfig = field(default_factory=RewardConfig)
     episode: EpisodeConfig = field(default_factory=EpisodeConfig)
+    lidar: LidarConfig = field(default_factory=LidarConfig)
     replay: ReplayConfig = field(default_factory=ReplayConfig)
     warp_execution: WarpExecutionConfig = field(default_factory=WarpExecutionConfig)
     warp_batch_size: int = 1
@@ -676,6 +745,8 @@ class EnvConfig:
             raise ValueError("state observations use the MJX backend")
         if self.observation.mode != "state" and resolved != "warp":
             raise ValueError("image observations require the Warp backend")
+        if self.lidar.enabled and resolved != "mjx":
+            raise ValueError("the lidar is simulated with the MJX backend")
 
     @property
     def resolved_backend(self) -> Literal["mjx", "warp"]:

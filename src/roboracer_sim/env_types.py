@@ -124,6 +124,11 @@ class StepInfo:
     lap_valid: chex.Array = True
     lap_invalidated: chex.Array = False
     lap_offroad_exposure: chex.Array = 0.0
+    # The 2-D lidar's ranges (metres, ``num_beams``) when ``EnvConfig.lidar``
+    # is enabled; empty when it is off.
+    lidar_scan: chex.Array = None
+    # Where that scan was taken: world ``(x, y, heading, z)`` of the lidar.
+    lidar_pose: chex.Array = None
 
 
 @struct.dataclass

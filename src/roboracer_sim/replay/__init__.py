@@ -1,5 +1,6 @@
 """Rollout persistence and local web replay for :mod:`roboracer_sim`."""
 
+from .depth_camera import DepthCamera, DepthCameraConfig, open_depth_camera
 from .schema import (
     SCHEMA_VERSION,
     AssetDescriptor,
@@ -34,6 +35,8 @@ __all__ = [
     "DEFAULT_PORT",
     "AssetDescriptor",
     "ChunkDescriptor",
+    "DepthCamera",
+    "DepthCameraConfig",
     "ReplaySchemaError",
     "ReplayStoreError",
     "RolloutManifest",
@@ -46,6 +49,7 @@ __all__ = [
     "VehicleReplaySnapshot",
     "create_app",
     "default_rollout_root",
+    "open_depth_camera",
     "serve",
     "snapshot_track_assets",
     "snapshot_vehicle_asset",

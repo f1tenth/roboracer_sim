@@ -18,3 +18,22 @@ def _isolated_user_tracks(tmp_path_factory: pytest.TempPathFactory, monkeypatch)
     monkeypatch.setenv(
         "ROBORACER_SIM_USER_TRACK_DIR", str(tmp_path_factory.mktemp("user_tracks"))
     )
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _release_compiled_programs():
+    """Free each test file's compiled JAX programs when it finishes.
+
+    Every compiled program keeps memory mappings; one process running the
+    whole suite would otherwise approach the kernel's per-process limit
+    (``vm.max_map_count``, 65530 by default), at which XLA aborts mid-compile.
+    """
+
+    yield
+    import sys
+
+    if "jax" in sys.modules:
+        import gc
+
+        sys.modules["jax"].clear_caches()
+        gc.collect()
