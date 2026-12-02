@@ -105,6 +105,31 @@ def race_frame(frames: Sequence[dict[str, Any]], primary: int = 0) -> dict[str, 
     return combined
 
 
+def _live_view(frame: dict[str, Any], focus: int) -> dict[str, Any]:
+    """A race frame for the live page: only the followed car's lidar scan.
+
+    The page draws one car's scan (the followed one); every car's scan in
+    every message (about 30 kB at 50 Hz with four cars) only costs bandwidth
+    and parsing. Recordings keep them all.
+    """
+
+    scans = frame.get("agents_lidar_scan")
+    if scans is None:
+        return frame
+    # The scan and the pose it was taken from travel together (the page's
+    # focus can switch a frame before the server's).
+    view = {
+        name: value
+        for name, value in frame.items()
+        if name not in ("agents_lidar_scan", "agents_lidar_pose")
+    }
+    view["lidar_scan"] = np.asarray(scans)[focus]
+    poses = frame.get("agents_lidar_pose")
+    if poses is not None:
+        view["lidar_pose"] = np.asarray(poses)[focus]
+    return view
+
+
 class RaceSession(TeleopSession):
     """Live multi-agent racing: every car in one physics world, one page."""
 
@@ -224,8 +249,8 @@ class RaceSession(TeleopSession):
         for index in range(len(self.agents)):
             if index == focus:
                 continue
-            car = np.asarray(self._jax.device_get(self.world.states[index].data.qpos))
-            others.append((car[:3], car[3:7]))
+            # Its joints too, so its wheels steer, bounce, and spin in view.
+            others.append(np.asarray(self._jax.device_get(self.world.states[index].data.qpos)))
         if camera_here:
             with DepthCamera(self.env.model_mujoco, config, others=len(others)) as camera:
                 frame["depth"] = camera.render(qpos, others)
@@ -416,7 +441,7 @@ class RaceSession(TeleopSession):
                         followed["position"], self._speeds[self.focus], self._waypoint_clock
                     )
                 if publish:
-                    payload = frame_json(frame)
+                    payload = frame_json(_live_view(frame, self.focus))
                     payload["focus"] = self.focus
                     last_published = now
             sim_time += self.timestep

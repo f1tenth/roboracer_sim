@@ -573,6 +573,12 @@ wall); a car whose run ends restarts on the nearest free grid slot. Recorded
 races replay every car in `roboracer-viewer`, with the same chips to follow
 any of them (the depth image is car 1's).
 
+Physics for all cars runs in MuJoCo's C engine; each car's laps, reward, and
+lidar run in JAX from the C world's own kinematics and contacts. A 4-car race
+steps in about 4 ms per 20 ms control interval on a desktop CPU (about 3×
+real time at ∞ max, 2.4× with lidar), with results identical to re-running
+MJX's collision detection per car.
+
 From Python, `roboracer_sim.multi.MultiCarWorld(envs)` steps the shared world
 (`reset()`, `step(actions)`, `place(car, x, y, yaw)`), and
 `roboracer_sim.replay.race.RaceSession` serves it live.
@@ -585,8 +591,19 @@ A planar laser scanner, simulated exactly as the
 transform of an occupancy map; beams run from -fov/2 to +fov/2 in
 `num_beams - 1` equal steps through the gym's 2000-entry angle table; ranges
 are capped at the maximum range; and N(0, 0.01 m) noise is added, unclipped.
-In races, as in the gym, each scan is also cut short by the other cars'
-footprints. The occupancy map is the track's terrain: a cell is an obstacle
+One refinement is on by default: the gym's march stops wherever it lands
+inside a wall cell, up to a cell deep, which scatters a straight wall into a
+ripple a cell wide; here each beam ends where it entered that cell, so walls
+read as their faces (`--lidar-gym-exact`, or `LidarConfig(surface_hits=False)`,
+reproduces the gym beam for beam).
+Walls come from the map's terrain cells (8 cm on imported maps), so a
+scanned wall that runs slightly off the grid, or has a one-cell bump, shows a
+one-cell step in the scan, exactly where the car's physics meets it too.
+In races each scan is also cut short by the other cars: by default where the
+beam meets the car's own meshes at the scanner's height (MuJoCo's native
+`mj_multiRay` against each car's posed parts), so a car reads as its outline at
+that height rather than a rectangle; with `--lidar-gym-exact`, by the gym's
+footprint rectangles. The occupancy map is the track's terrain: a cell is an obstacle
 when it rises more than `obstacle_height` (0.1 m) above its neighbours, so
 walls, barriers, and posts show up, and the scan follows the car over hills.
 It is off unless you ask for it:
@@ -609,6 +626,20 @@ Recorded runs keep every frame's `lidar_scan` (metres) and `lidar_pose`
 `EnvConfig(lidar=LidarConfig(enabled=True))` puts each step's scan in
 `info.lidar_scan`; `in_observation=True` also appends it (divided by the
 maximum range) to the state observation for training.
+
+Why not MuJoCo's own ray casting? Its native options were measured on the same
+maps (hallway, per scan or image):
+
+| | here | MuJoCo native |
+| --- | --- | --- |
+| lidar | 0.3 ms, distance-transform march (JAX) | 300 ms `mj_multiRay` on the terrain, 3 ms on the walls alone (2.7 ms as one BVH mesh), 540 ms `mjx.ray`, 0.2 ms MuJoCo Warp on the GPU |
+| depth | 0.4 ms, MuJoCo's OpenGL depth render | 430 ms, a `rangefinder` sensor on the camera |
+
+The native depth matches the rendered image to within 1 cm on 99.9% of pixels,
+and the refined lidar matches native rays on the walls to within 2 cm on most
+beams, so the faster paths stay. In races the depth image shows the other cars
+as the car itself, every part posed from that car's joints (wheels steer,
+bounce, and spin), not as boxes.
 
 There is no localization: controllers read the car's exact pose from the
 physics. The lidar and depth camera are there for policies, or for your own

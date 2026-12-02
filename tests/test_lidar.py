@@ -157,7 +157,7 @@ def _gym_scan(heights: np.ndarray, pose, config: LidarConfig) -> np.ndarray:
 
 @pytest.mark.parametrize("pose", [(3.0, 4.0, 0.0), (9.1, 2.3, 2.4), (1.2, 6.5, -1.1)])
 def test_scan_matches_the_gym_beam_for_beam(pose) -> None:
-    config = LidarConfig(enabled=True, std_dev=0.0)
+    config = LidarConfig(enabled=True, std_dev=0.0, surface_hits=False)
     heights = _room()
     tables = build_lidar_tables(heights, np.zeros(2), np.array([RES, RES]), config)
     ours = np.asarray(jax.jit(lambda x, y, h: lidar_scan(tables, config, x, y, h, None))(*pose))
@@ -187,6 +187,32 @@ def test_known_ranges_and_noise() -> None:
     noisy = LidarConfig(enabled=True, std_dev=0.01)
     a = np.asarray(lidar_scan(tables, noisy, 3.0, 4.0, 0.0, jax.random.PRNGKey(1)))
     assert 0.007 < float(np.std(a - scan)) < 0.013  # N(0, 0.01), unclipped
+
+
+def test_surface_hits_put_a_straight_wall_on_its_face() -> None:
+    """The gym's march stops up to a cell inside the wall; surface hits do not."""
+
+    heights = _room()
+    pose = (3.0, 4.0, 0.3)
+    face = 160 * RES - 2 * RES - RES / 2  # inner face of the +y wall (rows 158-159)
+    spread = {}
+    for surface in (False, True):
+        config = LidarConfig(enabled=True, std_dev=0.0, surface_hits=surface)
+        tables = build_lidar_tables(heights, np.zeros(2), np.array([RES, RES]), config)
+        scan = np.asarray(lidar_scan(tables, config, *pose, None))
+        # The beams' real directions: the gym's angle table entries.
+        bins = config.theta_dis
+        first = np.fmod(bins * (pose[2] - config.fov / 2) / (2 * np.pi), bins) % bins
+        step = bins * config.angle_increment / (2 * np.pi)
+        index = np.fmod(first + np.arange(config.num_beams) * step, bins).astype(int)
+        angles = np.linspace(0.0, 2 * np.pi, bins)[index]
+        hit_y = pose[1] + scan * np.sin(angles)
+        hit_x = pose[0] + scan * np.cos(angles)
+        on_wall = (hit_y > face - 0.2) & (hit_x > 0.5) & (hit_x < 7.0)  # left of the pillar
+        assert on_wall.sum() > 100
+        spread[surface] = np.abs(hit_y[on_wall] - face)
+    assert spread[False].max() > 0.02  # the ripple: up to a cell (5 cm) deep
+    assert spread[True].max() < 1e-3  # on the face, to float precision
 
 
 def test_open_ground_reads_max_range_and_presets() -> None:
@@ -258,7 +284,8 @@ def test_the_env_scans_only_when_the_lidar_is_on() -> None:
 def test_in_a_race_the_car_behind_sees_the_car_ahead() -> None:
     from roboracer_sim.multi import MultiCarWorld
 
-    lidar = LidarConfig(enabled=True, std_dev=0.0)
+    # The gym's way: the leader as its footprint rectangle.
+    lidar = LidarConfig(enabled=True, std_dev=0.0, surface_hits=False)
     env = _env(lidar)
     world = MultiCarWorld([env, env], lanes=[0.0, 0.0])  # one lane: car 1 right behind car 0
     world.reset()
@@ -279,3 +306,31 @@ def test_in_a_race_the_car_behind_sees_the_car_ahead() -> None:
     assert np.isfinite(expected) and 0.2 < expected < 1.5
     assert behind[middle] == pytest.approx(expected, abs=0.02)
     assert ahead[middle] == pytest.approx(lidar.max_range)  # the leader sees open track
+
+
+def test_in_a_race_the_lidar_sees_the_other_car_as_the_car_itself() -> None:
+    from roboracer_sim.multi import MultiCarWorld
+
+    def blocked_by_car(surface: bool) -> tuple[np.ndarray, np.ndarray]:
+        lidar = LidarConfig(enabled=True, std_dev=0.0, surface_hits=surface)
+        env = _env(lidar)
+        world = MultiCarWorld([env, env], lanes=[0.0, 0.0])
+        world.reset()
+        steps = world.step([np.zeros(2, np.float32), np.zeros(2, np.float32)])
+        return np.asarray(steps[1].info.lidar_scan), np.asarray(steps[0].info.lidar_scan)
+
+    footprint, _ = blocked_by_car(False)
+    shape, leader = blocked_by_car(True)
+    far = LidarConfig().max_range - 1e-3
+    # flat_debug is open ground: every return here is the other car.
+    assert (leader >= far).all()  # the leader sees nothing behind it in its view
+    footprint_hits, shape_hits = footprint < far, shape < far
+    # At the scanner's height (15 cm) the beam crosses the leader's upper body,
+    # not the full rectangle: fewer beams, none nearer than the rectangle.
+    assert 3 < shape_hits.sum() < footprint_hits.sum()
+    assert np.all(
+        shape_hits <= footprint_hits | (np.abs(np.arange(shape.size) - shape.size // 2) < 200)
+    )
+    assert shape[shape_hits].min() >= footprint[footprint_hits].min() - 0.02
+    # Not a flat line: the returns vary with the car's outline.
+    assert np.ptp(shape[shape_hits]) > 0.02

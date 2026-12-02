@@ -372,7 +372,8 @@ def lidar_manifest(config: Any) -> dict[str, Any]:
         return {}
     return {
         "lidar": {
-            "model": "f1tenth_gym ScanSimulator2D",
+            "model": "f1tenth_gym ScanSimulator2D"
+            + (" (surface hits)" if getattr(lidar, "surface_hits", False) else ""),
             "preset": lidar.preset,
             "num_beams": lidar.num_beams,
             "fov": lidar.fov,

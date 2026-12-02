@@ -23,6 +23,11 @@ returns ``max_range`` (the gym reads an arbitrary corner cell there). The scan
 originates at the scanner's mounting point on the chassis, using the car's
 heading, like the gym's ``scan_pose`` with ``lidar_dist``; its 3-D position
 follows the car over hills and banking.
+
+One refinement, on by default (``LidarConfig.surface_hits``): the gym's march
+stops wherever it lands inside an obstacle cell, up to a cell deep, so a
+straight wall comes back as a ripple a cell wide. Each beam instead ends where
+it entered that cell. ``surface_hits=False`` is the gym beam for beam.
 """
 
 from __future__ import annotations
@@ -164,7 +169,44 @@ def lidar_scan(
             return px, py, step, total + step, count + 1
 
         initial = (x, y, start, start, jnp.int32(0))
-        _, _, _, total, _ = jax.lax.while_loop(keep_going, march, initial)
+        px, py, step, total, _ = jax.lax.while_loop(keep_going, march, initial)
+        if config.surface_hits:
+            # The march stopped inside an obstacle cell, anywhere up to a cell
+            # deep (and at a shallow angle sometimes a cell further on): end
+            # the beam where it entered that cell's square (the slab test),
+            # then step back along it while the cell just before is an
+            # obstacle too, so a wall reads as its face, not a ripple.
+            half_x, half_y = 0.5 * tables.cell_xy[0], 0.5 * tables.cell_xy[1]
+
+            def entry_into_cell_at(t: jax.Array) -> tuple[jax.Array, jax.Array]:
+                qx, qy = x + t * c, y + t * s
+                column = jnp.rint((qx - tables.origin_xy[0]) / tables.cell_xy[0])
+                row = jnp.rint((qy - tables.origin_xy[1]) / tables.cell_xy[1])
+                centre_x = tables.origin_xy[0] + column * tables.cell_xy[0]
+                centre_y = tables.origin_xy[1] + row * tables.cell_xy[1]
+
+                def near_face(origin, direction, centre, half):
+                    safe = jnp.where(jnp.abs(direction) < 1e-12, 1e-12, direction)
+                    return jnp.minimum(
+                        (centre - half - origin) / safe, (centre + half - origin) / safe
+                    )
+
+                enter = jnp.maximum(
+                    near_face(x, c, centre_x, half_x), near_face(y, s, centre_y, half_y)
+                )
+                return enter, nearest(qx, qy) <= 0.0
+
+            nudge = 1e-4 * jnp.minimum(tables.cell_xy[0], tables.cell_xy[1])
+
+            def back_up(_: int, t: jax.Array) -> jax.Array:
+                # Is the cell just before distance t an obstacle? Then enter it there.
+                enter, blocked = entry_into_cell_at(jnp.maximum(t - nudge, 0.0))
+                return jnp.where(blocked & (t > 0.0), jnp.clip(enter, 0.0, t), t)
+
+            hit = (step <= eps) & (total <= max_range)
+            landed, _ = entry_into_cell_at(total)
+            refined = jax.lax.fori_loop(0, 3, back_up, jnp.clip(landed, 0.0, total))
+            total = jnp.where(hit, refined, total)
         return jnp.minimum(total, max_range)
 
     ranges = jax.vmap(trace_ray)(sines, cosines)
@@ -206,30 +248,33 @@ def ray_cast_cars(
     """
 
     scan = np.asarray(scan, dtype=np.float64).copy()
+    if not footprints:
+        return scan
     origin = np.asarray(pose[:2], dtype=np.float64)
     theta = float(pose[2]) + np.asarray(angles, dtype=np.float64)
     normal = np.column_stack((np.cos(theta + np.pi / 2.0), np.sin(theta + np.pi / 2.0)))
-    for vertices in footprints:
-        looped = np.vstack((vertices, vertices[:1]))
-        for va, vb in zip(looped[:-1], looped[1:], strict=True):
-            v1 = origin - va
-            v2 = vb - va
-            denom = normal @ v2
-            with np.errstate(divide="ignore", invalid="ignore"):
-                d1 = (v2[0] * v1[1] - v2[1] * v1[0]) / denom
-                d2 = (normal @ v1) / denom
-            crossing = (np.abs(denom) > 0.0) & (d1 >= 0.0) & (d2 >= 0.0) & (d2 <= 1.0)
-            distance = np.where(crossing, d1, np.inf)
-            # A beam running along the edge itself: the nearer corner.
-            collinear = (np.abs(denom) == 0.0) & (
-                abs(float((vb - va)[0] * (va - origin)[1] - (vb - va)[1] * (va - origin)[0]))
-                < 1e-8
-            )
-            if np.any(collinear):
-                corner = min(np.linalg.norm(va - origin), np.linalg.norm(vb - origin))
-                distance = np.where(collinear, corner, distance)
-            scan = np.minimum(scan, distance)
-    return scan
+    # Every edge of every footprint at once: (edges, 2) start corners and
+    # directions, against (beams, 2) normals.
+    corners = np.asarray(footprints, dtype=np.float64)  # (cars, 4, 2)
+    va = corners.reshape(-1, 2)
+    vb = np.roll(corners, -1, axis=1).reshape(-1, 2)
+    v1 = origin - va
+    v2 = vb - va
+    denom = normal @ v2.T  # (beams, edges)
+    cross = v2[:, 0] * v1[:, 1] - v2[:, 1] * v1[:, 0]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d1 = cross / denom
+        d2 = (normal @ v1.T) / denom
+    crossing = (np.abs(denom) > 0.0) & (d1 >= 0.0) & (d2 >= 0.0) & (d2 <= 1.0)
+    distance = np.where(crossing, d1, np.inf)
+    # A beam running along an edge itself: the nearer corner.
+    collinear = (np.abs(denom) == 0.0) & (np.abs(cross) < 1e-8)
+    if np.any(collinear):
+        corner = np.minimum(
+            np.linalg.norm(va - origin, axis=1), np.linalg.norm(vb - origin, axis=1)
+        )
+        distance = np.where(collinear, corner, distance)
+    return np.minimum(scan, distance.min(axis=1))
 
 
 def vehicle_footprint(model: Any, chassis_body: int) -> tuple[float, float, float, float]:
@@ -280,6 +325,11 @@ def add_lidar_arguments(parser: Any) -> None:
     group.add_argument("--lidar-beams", type=int, help="number of beams (default 1080)")
     group.add_argument("--lidar-range", type=float, help="maximum range in metres (default 30)")
     group.add_argument("--lidar-noise", type=float, help="range noise std in metres (0.01)")
+    group.add_argument(
+        "--lidar-gym-exact",
+        action="store_true",
+        help="end beams anywhere inside the wall cell, exactly as the gym (cell-wide ripple)",
+    )
 
 
 def lidar_config_from_args(args: Any) -> LidarConfig:
@@ -288,6 +338,8 @@ def lidar_config_from_args(args: Any) -> LidarConfig:
     if not getattr(args, "lidar", False):
         return LidarConfig()
     settings: dict[str, Any] = {"enabled": True, "preset": args.lidar_preset}
+    if getattr(args, "lidar_gym_exact", False):
+        settings["surface_hits"] = False
     for flag, name in (
         ("lidar_beams", "num_beams"),
         ("lidar_range", "max_range"),

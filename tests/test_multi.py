@@ -96,3 +96,43 @@ def test_grid_order_puts_a_car_at_the_back_in_its_own_lane(world) -> None:
     assert lanes == default  # side by side: the order changes nothing
     with pytest.raises(ValueError):
         grid_slots(env, 2, order=[0, 0])
+
+
+def test_a_reset_at_a_grid_slot_is_reused_and_identical(world) -> None:
+    world.reset()
+    for _ in range(5):
+        world.step([np.array([0.0, 2.0], np.float32), np.zeros(2, np.float32)])
+    world.reset_car(0)  # back to a grid slot: its stored settle, not a new one
+    qpos = np.asarray(world.states[0].data.qpos)
+    used = [
+        key
+        for key, (_, state) in world._settled.items()
+        if np.array_equal(np.asarray(state.data.qpos), qpos)
+    ]
+    assert used
+    _, x, y, yaw = used[0]
+    reset_at = world._compiled[id(world.envs[0])][3]
+    _, fresh = reset_at(np.asarray((x, y), np.float32), np.float32(yaw))
+    for name in ("qpos", "qvel"):
+        np.testing.assert_array_equal(
+            np.asarray(getattr(world.states[0].data, name)),
+            np.asarray(getattr(fresh.data, name)),
+        )
+
+
+def test_live_race_frames_carry_only_the_followed_cars_scan() -> None:
+    from roboracer_sim.replay.race import _live_view, race_frame
+
+    frames = [
+        {
+            "position": np.array((i, 0, 0), np.float32),
+            "lidar_scan": np.full(4, float(i), np.float32),
+            "lidar_pose": np.array((i, 0, 0, 0), np.float32),
+        }
+        for i in range(3)
+    ]
+    view = _live_view(race_frame(frames), 2)
+    assert "agents_lidar_scan" not in view and "agents_lidar_pose" not in view
+    assert view["lidar_scan"].tolist() == [2.0] * 4
+    assert view["lidar_pose"][0] == 2.0
+    assert view["agents_position"].shape == (3, 3)  # every car still drawn

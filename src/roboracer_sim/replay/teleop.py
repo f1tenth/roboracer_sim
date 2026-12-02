@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import gc
 import math
 import shutil
 import tempfile
@@ -1068,11 +1069,24 @@ def serve_live(
     import uvicorn
 
     session.prepare()
+    # Everything made so far (compiled programs, models, tables) lives as long
+    # as the session: freeze it out of the garbage collector, whose full passes
+    # over it otherwise stall the sim for 100-350 ms now and then (a visible
+    # hitch). Done here, before the sim, the server, and the page start.
+    gc.collect()
+    gc.freeze()
     url = f"http://{host}:{port}/?run={session.live_run_id}&live=1"
-    if session.mode == "policy":
+    agents = getattr(session, "agent_info", None) or []
+    someone_drives = any(agent.get("keyboard") for agent in agents)
+    if session.mode == "policy" or (session.mode == "race" and not someone_drives):
         how = (
             "Pause/resume and the speed (0.25x to 8x, or max) are in the page; "
-            "Space pauses, R restarts, double-click the car to place it."
+            "Space pauses, R restarts, double-click a car to place it."
+        )
+    elif session.mode == "race":
+        how = (
+            "Click the 3-D view, then drive your car: W/↑ accelerate, S/↓ brake/reverse, "
+            "A/D or ←/→ steer, Space brake, R restart; pause and speed are in the page."
         )
     else:
         how = (

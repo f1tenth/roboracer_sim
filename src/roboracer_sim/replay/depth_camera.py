@@ -25,6 +25,8 @@ from typing import Any
 
 import numpy as np
 
+from ..car_shapes import car_part_bodies, car_parts
+
 __all__ = ["DepthCamera", "DepthCameraConfig", "open_depth_camera"]
 
 
@@ -166,48 +168,19 @@ def depth_scene(model: Any, *, wall_rise: float = 0.15, others: int = 0) -> Any:
             )
     eye = world.add_body(name="eye", mocap=True)
     eye.add_camera(name="eye")
-    # Other cars sharing the world: solid car-sized boxes moved to their poses.
-    center, half = _car_box(model)
-    for index in range(others):
-        car = world.add_body(name=f"other{index}", mocap=True, pos=[0.0, 0.0, -1000.0])
-        car.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=list(half), pos=list(center))
+    # Other cars sharing the world, as the car itself: one mocap body per car
+    # part (chassis, uprights, wheels) carrying that part's own meshes, posed
+    # every frame from that car's joints (DepthCamera.render).
+    if others:
+        parts = car_parts(model, spec)
+        for index in range(others):
+            for body, geoms in parts:
+                part = world.add_body(
+                    name=f"other{index}_part{body}", mocap=True, pos=[0.0, 0.0, -1000.0]
+                )
+                for geom in geoms:
+                    part.add_geom(**geom)
     return spec.compile()
-
-
-def _car_box(model: Any) -> tuple[np.ndarray, np.ndarray]:
-    """The car's collision footprint in its chassis frame: centre and half sizes."""
-
-    import mujoco
-
-    chassis = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "chassis"))
-    data = mujoco.MjData(model)
-    mujoco.mj_forward(model, data)
-    origin = data.xpos[chassis]
-    rotation = data.xmat[chassis].reshape(3, 3)
-    low, high = np.full(3, np.inf), np.full(3, -np.inf)
-    for geom in range(model.ngeom):
-        if model.body_rootid[model.geom_bodyid[geom]] != chassis:
-            continue
-        if not (model.geom_contype[geom] or model.geom_conaffinity[geom]):
-            continue
-        local = rotation.T @ (data.geom_xpos[geom] - origin)
-        size = np.asarray(model.geom_size[geom], dtype=np.float64)
-        kind = int(model.geom_type[geom])
-        if kind == int(mujoco.mjtGeom.mjGEOM_BOX):
-            extent = size
-        elif kind == int(mujoco.mjtGeom.mjGEOM_CYLINDER):
-            extent = np.array((size[0], size[0], size[1]))  # radius, radius, half length
-        elif kind == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
-            extent = np.array((size[0], size[0], size[1] + size[0]))
-        else:
-            extent = np.full(3, float(model.geom_rbound[geom]))
-        orientation = rotation.T @ data.geom_xmat[geom].reshape(3, 3)
-        reach_xyz = np.abs(orientation @ np.diag(extent)).sum(axis=1)
-        low = np.minimum(low, local - reach_xyz)
-        high = np.maximum(high, local + reach_xyz)
-    if not np.isfinite(low).all():
-        return np.zeros(3), np.array((0.25, 0.12, 0.08))
-    return 0.5 * (low + high), 0.5 * (high - low)
 
 
 def _add_columns(
@@ -281,9 +254,15 @@ class DepthCamera:
         self._model = model
         self._data = mujoco.MjData(model)
         self._scene = depth_scene(model, others=others)
+        self._parts = car_part_bodies(model) if others else []
         self._others = [
-            int(self._scene.body(f"other{index}").mocapid[0]) for index in range(others)
+            [
+                int(self._scene.body(f"other{index}_part{body}").mocapid[0])
+                for body in self._parts
+            ]
+            for index in range(others)
         ]
+        self._other_data = mujoco.MjData(model)
         self._eye = int(self._scene.body("eye").mocapid[0])
         self._scene.cam_fovy[0] = float(model.cam_fovy[camera])
         self._scene_data = mujoco.MjData(self._scene)
@@ -298,8 +277,10 @@ class DepthCamera:
 
         Values are metric depth along the optical axis divided by
         ``depth_max``; nothing within range (sky, open space) reads 1.
-        ``others`` gives other cars' chassis poses (position, wxyz quaternion)
-        when several share the world.
+        ``others`` gives the other cars sharing the world, each as its joint
+        positions (this model's ``qpos`` layout: steering, suspension, and
+        wheels as they are) or as a chassis pose ``(position, wxyz quaternion)``
+        with the joints at rest.
         """
 
         mujoco = self._mujoco
@@ -314,13 +295,21 @@ class DepthCamera:
         mujoco.mju_mat2Quat(self._quaternion, self._data.cam_xmat[self._camera])
         self._scene_data.mocap_pos[self._eye] = self._data.cam_xpos[self._camera]
         self._scene_data.mocap_quat[self._eye] = self._quaternion
-        for slot, mocap in enumerate(self._others):
-            if slot < len(others):
-                position, orientation = others[slot]
-                self._scene_data.mocap_pos[mocap] = np.asarray(position, dtype=np.float64)
-                self._scene_data.mocap_quat[mocap] = np.asarray(orientation, dtype=np.float64)
+        for slot, mocaps in enumerate(self._others):
+            if slot >= len(others):
+                self._scene_data.mocap_pos[mocaps] = (0.0, 0.0, -1000.0)
+                continue
+            other = others[slot]
+            if isinstance(other, tuple) and len(other) == 2:
+                position, orientation = other
+                car = np.array(self._model.qpos0, dtype=np.float64)
+                car[:3], car[3:7] = position, orientation  # the free joint
             else:
-                self._scene_data.mocap_pos[mocap] = (0.0, 0.0, -1000.0)
+                car = np.asarray(other, dtype=np.float64).reshape(-1)
+            self._other_data.qpos[:] = car
+            mujoco.mj_kinematics(self._model, self._other_data)
+            self._scene_data.mocap_pos[mocaps] = self._other_data.xpos[self._parts]
+            self._scene_data.mocap_quat[mocaps] = self._other_data.xquat[self._parts]
         mujoco.mj_kinematics(self._scene, self._scene_data)
         mujoco.mj_camlight(self._scene, self._scene_data)
         self._renderer.update_scene(self._scene_data, camera=0)

@@ -1040,6 +1040,7 @@ class MjxRacingEnv:
         data: Any,
         preexisting_unrecoverable: jax.Array,
         extra_collision: jax.Array | bool = False,
+        collision: jax.Array | None = None,
     ) -> tuple[jax.Array, EnvState, jax.Array, jax.Array, StepInfo]:
         """Finish a control interval from the data physics produced.
 
@@ -1047,6 +1048,9 @@ class MjxRacingEnv:
         reward, and observation. ``data`` must hold this car's kinematics and
         contacts (``mjx.forward`` of its state). ``extra_collision`` adds
         strikes found elsewhere, such as against other cars in a shared world.
+        ``collision``, when given, replaces the strike test on ``data``'s
+        contacts (a shared C world tests its own contacts with the same rule,
+        and then ``data`` needs only ``qpos``, ``qvel``, and body poses).
         """
 
         action = jnp.asarray(action, dtype=jnp.float32)
@@ -1099,7 +1103,10 @@ class MjxRacingEnv:
             state.offroad_time + self.control_timestep,
             jnp.asarray(0.0, dtype=jnp.float32),
         )
-        collision = self._collision(data) | jnp.asarray(extra_collision, dtype=jnp.bool_)
+        struck = (
+            self._collision(data) if collision is None else jnp.asarray(collision, jnp.bool_)
+        )
+        collision = struck | jnp.asarray(extra_collision, dtype=jnp.bool_)
         rollover = (
             jnp.dot(rotation[:, 2], projection.up_axis) < self.config.episode.rollover_up_z
         )

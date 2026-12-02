@@ -624,6 +624,12 @@ class LidarConfig:
     view of 270 degrees (the -135..+135 degree span of SICK's ``sick_scan_xd``
     driver); set ``num_beams``, ``max_range``, or ``std_dev`` to match a
     particular unit's datasheet.
+
+    ``surface_hits`` (on by default) ends each beam where it enters the
+    obstacle cell it marched into, so returns lie on the walls' faces. The
+    gym's march stops wherever it lands inside that cell, up to a cell deep,
+    which scatters a straight wall into a ripple a cell wide; set it to
+    ``False`` to reproduce the gym beam for beam.
     """
 
     enabled: bool = False
@@ -638,6 +644,9 @@ class LidarConfig:
     mount_x: float = 0.15
     mount_z: float = 0.12
     obstacle_height: float = 0.1
+    # End beams on the face of the obstacle cell they enter (False: the gym's
+    # march exactly, which stops anywhere inside that cell).
+    surface_hits: bool = True
     # Also append the scan (ranges / max_range) to the state observation.
     in_observation: bool = False
     seed: int = 0

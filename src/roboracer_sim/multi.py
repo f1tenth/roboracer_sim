@@ -249,26 +249,60 @@ class MultiCarWorld:
         ]
 
         # Per environment (cars may share one): the control split and the
-        # per-car bookkeeping after physics, compiled once each.
+        # per-car bookkeeping after physics, compiled once each. Controls
+        # return only what the C world needs (not the whole physics model,
+        # heightfield included). The bookkeeping runs MJX's kinematics (body
+        # poses, and qpos with its quaternion normalised exactly as before)
+        # but takes the strike flag from the C world's own contacts instead
+        # of re-running MJX's collision detection, the costly part.
         self._compiled: dict[int, tuple[Any, Any, Any, Any]] = {}
         for env in self.envs:
             if id(env) in self._compiled:
                 continue
 
-            def finish(state, action, qpos, qvel, repaired, extra, env=env):
-                data = state.data.replace(qpos=qpos, qvel=qvel)
-                data = mjx.forward(env.model, data)
-                return env.step_from_physics(state, action, data, repaired, extra)
+            def controls(state, action, env=env):
+                data, physics_model, repaired = env.control_inputs(state, action)
+                wheels = env.model_ids.wheel_collision_geoms
+                return (
+                    data.ctrl,
+                    data.xfrc_applied,
+                    physics_model.geom_friction[wheels, 0],
+                    repaired,
+                )
+
+            def finish(state, action, qpos, qvel, repaired, struck, extra, env=env):
+                data = mjx.kinematics(env.model, state.data.replace(qpos=qpos, qvel=qvel))
+                return env.step_from_physics(
+                    state, action, data, repaired, extra, collision=struck
+                )
 
             self._compiled[id(env)] = (
-                jax.jit(env.control_inputs),
+                jax.jit(controls),
                 jax.jit(finish),
                 jax.jit(env.reset),
                 jax.jit(env.reset_at),
             )
+        # The strike rule of MjxRacingEnv._collision, for each car's contacts
+        # in the shared world: its chassis touching the track, or a tyre
+        # pressing sideways (|normal z| < 0.5) on a wall cell.
+        self._strike_rules = []
+        for index, env in enumerate(self.envs):
+            geoms = self._geoms[index]
+            self._strike_rules.append(
+                (
+                    int(geoms[env.model_ids.chassis_collision_geom]),
+                    geoms[np.asarray(env.model_ids.wheel_collision_geoms)],
+                    np.asarray(env._heightfield_origin_xy, dtype=np.float64),
+                    np.maximum(np.asarray(env._heightfield_cell_size_xy, np.float64), 1e-8),
+                    np.asarray(env._wall_cells, dtype=bool),
+                )
+            )
         # Footprints (length, width, centre x, centre y) for the lidar's view
         # of other cars, measured from each car's collision geometry.
+        # and, for lidars with surface hits, copies of the cars themselves for
+        # their beams to meet (MuJoCo ray casting against the cars' meshes).
         self._footprints = []
+        self._car_shapes = None
         if any(env.config.lidar.enabled for env in self.envs):
             from .lidar import vehicle_footprint
 
@@ -276,7 +310,15 @@ class MultiCarWorld:
                 vehicle_footprint(env.model_mujoco, env.model_ids.chassis_body)
                 for env in self.envs
             ]
+            if any(env.config.lidar.surface_hits for env in self.envs):
+                from .car_shapes import CarShapes
+
+                self._car_shapes = CarShapes(
+                    first.model_mujoco, self.count, height=first.config.lidar.mount_z
+                )
         self.states: list[Any] = [None] * self.count
+        # Settled resets at grid slots, by (env, x, y, yaw): see place().
+        self._settled: dict[tuple[int, float, float, float], Any] = {}
         self.observations: list[Any] = [None] * self.count
         self.slots = grid_slots(first, self.count, lanes=lanes, order=grid_order)
         # Extra slots further back, for cars reset while their own is taken.
@@ -291,11 +333,23 @@ class MultiCarWorld:
         self.data.qpos[self._qpos[index]] = qpos
         self.data.qvel[self._dof[index]] = qvel
 
-    def place(self, index: int, x: float, y: float, yaw: float) -> Any:
-        """Put car ``index`` at ``(x, y)`` heading ``yaw``, at rest. Returns its observation."""
+    def place(self, index: int, x: float, y: float, yaw: float, *, reuse: bool = False) -> Any:
+        """Put car ``index`` at ``(x, y)`` heading ``yaw``, at rest. Returns its observation.
 
-        reset_at = self._compiled[id(self.envs[index])][3]
-        observation, state = reset_at(np.asarray((x, y), np.float32), np.float32(yaw))
+        ``reuse`` keeps the settled result for that exact pose (grid slots):
+        a reset is deterministic, so a later one there is the same state
+        without settling the car again (tens of milliseconds of MJX physics).
+        """
+
+        env = self.envs[index]
+        key = (id(env), float(x), float(y), float(yaw))
+        cached = self._settled.get(key) if reuse else None
+        if cached is None:
+            reset_at = self._compiled[id(env)][3]
+            cached = reset_at(np.asarray((x, y), np.float32), np.float32(yaw))
+            if reuse:
+                self._settled[key] = cached
+        observation, state = cached
         self.states[index], self.observations[index] = state, observation
         self._write_car(index, state)
         self._mujoco.mj_forward(self.model, self.data)
@@ -315,8 +369,8 @@ class MultiCarWorld:
         ]
         for slot in (self.slots[index], *self._spare_slots):
             if all(np.hypot(*(np.asarray(slot[:2]) - car)) >= clearance for car in others):
-                return self.place(index, *slot)
-        return self.place(index, *self.slots[index])
+                return self.place(index, *slot, reuse=True)
+        return self.place(index, *self.slots[index], reuse=True)
 
     def reset(self) -> list[Any]:
         """Every car on its grid slot; returns their observations."""
@@ -324,7 +378,7 @@ class MultiCarWorld:
         self.data = self._mujoco.MjData(self.model)
         self.states = [None] * self.count
         for index in range(self.count):
-            self.place(index, *self.slots[index])
+            self.place(index, *self.slots[index], reuse=True)
         return list(self.observations)
 
     # -- stepping ---------------------------------------------------------------
@@ -337,14 +391,9 @@ class MultiCarWorld:
             raise ValueError(f"give {self.count} actions, one per car")
         repaired = []
         for index, (env, action) in enumerate(zip(self.envs, actions, strict=True)):
-            control_inputs = self._compiled[id(env)][0]
-            controlled, physics_model, flag = control_inputs(self.states[index], action)
-            ctrl, xfrc, friction = self._jax.device_get(
-                (
-                    controlled.ctrl,
-                    controlled.xfrc_applied,
-                    physics_model.geom_friction[env.model_ids.wheel_collision_geoms, 0],
-                )
+            controls = self._compiled[id(env)][0]
+            ctrl, xfrc, friction, flag = self._jax.device_get(
+                controls(self.states[index], action)
             )
             data.ctrl[self._ctrl[index]] = ctrl
             bodies = self._bodies[index]
@@ -357,6 +406,12 @@ class MultiCarWorld:
         for _ in range(decimation):
             mujoco.mj_step(model, data)
             struck |= self._car_strikes()
+        # mj_step leaves contacts from before its last integration: find them
+        # for the final state (as mjx.forward did per car). This changes
+        # nothing the next mj_step uses.
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_collision(model, data)
+        strikes = self._terrain_strikes()
         results = []
         for index, (env, action) in enumerate(zip(self.envs, actions, strict=True)):
             finish = self._compiled[id(env)][1]
@@ -367,6 +422,7 @@ class MultiCarWorld:
                 np.asarray(data.qpos[self._qpos[index]], np.float32),
                 np.asarray(data.qvel[self._dof[index]], np.float32),
                 repaired[index],
+                np.bool_(strikes[index]),
                 np.bool_(extra),
             )
             self.states[index], self.observations[index] = state, observation
@@ -385,11 +441,21 @@ class MultiCarWorld:
         return results
 
     def _lidar_sees_cars(self, results: list[CarStep]) -> list[CarStep]:
-        """Each lidar's beams stop at the other cars' footprints (the gym's ray_cast)."""
+        """Each lidar's beams stop at the other cars: their real shape at the
+        scanner's height, or (``surface_hits=False``) the gym's footprint
+        rectangles (its ``ray_cast``)."""
 
         import jax.numpy as jnp
 
         from .lidar import car_vertices, ray_cast_cars, scan_angles
+
+        shapes = self._car_shapes
+        centres = []
+        for index in range(self.count):
+            centres.append(self.data.qpos[self._qpos[index][:2]])
+            if shapes is not None:
+                bodies = self._bodies[index][shapes.part_bodies]
+                shapes.pose(index, self.data.xpos[bodies], self.data.xquat[bodies])
 
         footprints = []
         for index in range(self.count):
@@ -408,9 +474,21 @@ class MultiCarWorld:
             if not scan.size:
                 patched.append(result)
                 continue
-            pose = np.asarray(result.info.lidar_pose, dtype=np.float64)[:3]
-            others = [footprints[k] for k in range(self.count) if k != index]
-            seen = ray_cast_cars(pose, scan, scan_angles(lidar), others).astype(np.float32)
+            pose = np.asarray(result.info.lidar_pose, dtype=np.float64)
+            if lidar.surface_hits and shapes is not None:
+                seen = shapes.cast(
+                    index,
+                    (pose[0], pose[1], pose[3]),
+                    pose[2] + scan_angles(lidar),
+                    scan,
+                    centres,
+                    lidar.max_range,
+                ).astype(np.float32)
+            else:
+                others = [footprints[k] for k in range(self.count) if k != index]
+                seen = ray_cast_cars(pose[:3], scan, scan_angles(lidar), others).astype(
+                    np.float32
+                )
             info = result.info.replace(lidar_scan=jnp.asarray(seen))
             observation = result.observation
             if lidar.in_observation:
@@ -419,6 +497,35 @@ class MultiCarWorld:
                 self.observations[index] = observation
             patched.append(dataclasses.replace(result, info=info, observation=observation))
         return patched
+
+    def _terrain_strikes(self) -> np.ndarray:
+        """Cars striking the track (MjxRacingEnv._collision's rule) in the current contacts."""
+
+        hit = np.zeros(self.count, dtype=bool)
+        count = self.data.ncon
+        if count == 0:
+            return hit
+        contact = self.data.contact
+        geom1 = np.asarray(contact.geom1[:count])
+        geom2 = np.asarray(contact.geom2[:count])
+        # Against the track only: car-to-car touches are judged separately.
+        active = np.asarray(contact.dist[:count]) < 0.0
+        active &= (self._geom_car[geom1] < 0) | (self._geom_car[geom2] < 0)
+        if not active.any():
+            return hit
+        normal_z = np.asarray(contact.frame[:count, 2])
+        position = np.asarray(contact.pos[:count, :2])
+        for index, (chassis, wheels, origin, cell, walls) in enumerate(self._strike_rules):
+            chassis_strike = (geom1 == chassis) | (geom2 == chassis)
+            wheel = np.isin(geom1, wheels) | np.isin(geom2, wheels)
+            grid = np.rint((position - origin) / cell).astype(np.int64)
+            rows, columns = walls.shape
+            on_wall = walls[
+                np.clip(grid[:, 1], 0, rows - 1), np.clip(grid[:, 0], 0, columns - 1)
+            ]
+            wall_strike = wheel & (np.abs(normal_z) < 0.5) & on_wall
+            hit[index] = bool(np.any(active & (chassis_strike | wall_strike)))
+        return hit
 
     def _car_strikes(self) -> np.ndarray:
         """Cars touching another car (penetrating contact) after this substep."""

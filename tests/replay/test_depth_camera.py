@@ -52,3 +52,39 @@ def test_zed_sees_the_floor_ahead_and_not_the_car() -> None:
     assert np.median(bottom) < 1.0
     # Floor distance grows towards the horizon.
     assert np.median(depth[-10]) > np.median(bottom)
+
+
+def test_other_cars_appear_as_the_car_itself_not_a_box() -> None:
+    import mujoco
+
+    from roboracer_sim.model import load_mujoco_model
+    from roboracer_sim.replay.depth_camera import DepthCamera
+    from roboracer_sim.tracks import load_track
+
+    model = load_mujoco_model(track=load_track("flat_debug"))
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    try:
+        camera = DepthCamera(model, DepthCameraConfig(), others=1)
+    except Exception as error:  # noqa: BLE001 - no OpenGL here
+        pytest.skip(f"no OpenGL context for offscreen rendering here: {error}")
+    ahead = np.array(data.qpos, dtype=np.float64)
+    w, x, y, z = ahead[3:7]
+    heading = np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
+    ahead[:2] += 1.2 * np.array((np.cos(heading), np.sin(heading)))  # 1.2 m in front
+    with camera:
+        alone = camera.render(data.qpos).astype(np.float32) * 10.0
+        with_car = camera.render(data.qpos, [ahead]).astype(np.float32) * 10.0
+        # The joints matter: a steered car's front wheels turn in view.
+        steered = ahead.copy()
+        steered[7:] += 0.3
+        turned = camera.render(data.qpos, [steered]).astype(np.float32) * 10.0
+    car = with_car < alone - 0.05  # pixels the other car hides
+    assert 100 < car.sum() < 0.5 * car.size
+    assert np.median(with_car[car]) == pytest.approx(1.2, abs=0.5)
+    rows, columns = np.nonzero(car)
+    box = car[rows.min() : rows.max() + 1, columns.min() : columns.max() + 1]
+    # A car's silhouette has gaps (between wheels, around the frame) that a
+    # box would fill.
+    assert box.mean() < 0.85
+    assert np.any(np.abs(turned - with_car) > 0.01)
