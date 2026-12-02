@@ -238,6 +238,10 @@ def custom_maps(track_root: Path | None, store: Any) -> list[dict[str, Any]]:
     root = Path(track_root) if track_root is not None else user_track_dir()
     if not root.is_dir():
         return []
+    # Newest run per track in one pass over the store (not one pass per map).
+    latest_runs: dict[str, Any] = {}
+    for run in store.list_runs():
+        latest_runs.setdefault(run.manifest.track.id, run)
     maps = []
     for bundle in root.iterdir():
         manifest = bundle / "manifest.toml"
@@ -251,7 +255,7 @@ def custom_maps(track_root: Path | None, store: Any) -> list[dict[str, Any]]:
             continue
         closed = np.vstack((points, points[:1]))
         track_id = str(document.get("id", bundle.name))
-        latest = store.latest(track_id=track_id)
+        latest = latest_runs.get(track_id)
         maps.append(
             {
                 "track_id": track_id,

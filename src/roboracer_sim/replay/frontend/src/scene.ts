@@ -757,6 +757,8 @@ export class ReplayScene {
   private sparkRenderer: THREE.Object3D | null = null;
   /** Ceiling splats, shown only from the ground-level ZED camera. */
   private splatCeiling: THREE.Object3D | null = null;
+  /** The ceiling splats to load when the Driver view is first used. */
+  private pendingCeiling: { url: string; asset: string; generation: number } | null = null;
   /** The run's checkpoints as lap fractions along the reference line. */
   private checkpointFractionsValue: number[] = [];
   /** Car position the top-down view last followed; null re-centres it. */
@@ -1054,11 +1056,14 @@ export class ReplayScene {
     if (viewer.splat_asset) {
       const splatAsset = viewer.splat_asset;
       const ceilingAsset = viewer.splat_ceiling_asset;
+      // The ceiling (often larger than the rest of the capture) shows only
+      // from the Driver view: fetch it the first time that view is used.
+      this.pendingCeiling = ceilingAsset
+        ? { url: assetURL(ceilingAsset), asset: ceilingAsset, generation }
+        : null;
       void (async () => {
         await this.loadSplatView(assetURL(splatAsset), splatAsset, generation, false);
-        if (ceilingAsset) {
-          await this.loadSplatView(assetURL(ceilingAsset), ceilingAsset, generation, true);
-        }
+        this.loadCeilingIfNeeded();
       })().catch((error: unknown) => {
         console.warn("Could not load the Gaussian-splat view", error);
       });
@@ -1418,6 +1423,7 @@ export class ReplayScene {
     // The car would fill the ZED view; the real camera does not see it.
     this.vehicle.visible = this.cameraMode !== "zed";
     this.applySplatVisibility();
+    this.loadCeilingIfNeeded();
     this.orbit.enableRotate = this.cameraMode !== "top";
     this.orbit.maxDistance = this.cameraMode === "top" ? 300 : 30;
     this.topAnchor = null;
@@ -1726,6 +1732,18 @@ export class ReplayScene {
     else this.splatView = holder;
     this.scene.add(holder);
     this.applySplatVisibility();
+  }
+
+  /** Load the ceiling splats once the Driver view needs them (see configure). */
+  private loadCeilingIfNeeded(): void {
+    const pending = this.pendingCeiling;
+    if (!pending || this.cameraMode !== "zed" || !this.splatView) return;
+    if (pending.generation !== this.assetGeneration) return;
+    this.pendingCeiling = null;
+    const { url, asset, generation } = pending;
+    void this.loadSplatView(url, asset, generation, true).catch((error: unknown) => {
+      console.warn("Could not load the ceiling splats", error);
+    });
   }
 
   private applySplatVisibility(): void {

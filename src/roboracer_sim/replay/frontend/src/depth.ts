@@ -113,6 +113,22 @@ export function turboDepthColor(normalizedDepth: number): readonly [number, numb
   ];
 }
 
+// Turbo colours by colour position, packed 0xRRGGBB: depth images repeat a
+// few hundred quantised values over thousands of pixels, so each colour is
+// worked out once (exactly as turboDepthColor would) instead of per pixel.
+const turboCache = new Map<number, number>();
+
+function turboPacked(position: number): number {
+  let packed = turboCache.get(position);
+  if (packed === undefined) {
+    const [red, green, blue] = turboDepthColor(position);
+    packed = (red << 16) | (green << 8) | blue;
+    if (turboCache.size > 65536) turboCache.clear();
+    turboCache.set(position, packed);
+  }
+  return packed;
+}
+
 /** Expand exact normalized actor depth into Turbo-colored RGBA pixels. */
 export function depthPixels(
   values: Float32Array,
@@ -131,10 +147,10 @@ export function depthPixels(
     const policyDepth = values[source] ?? 1;
     const metricDepth = Number.isFinite(policyDepth) ? policyDepth * maximum : maximum;
     const colorPosition = (metricDepth - minimum) / span;
-    const [red, green, blue] = turboDepthColor(colorPosition);
-    pixels[target] = red;
-    pixels[target + 1] = green;
-    pixels[target + 2] = blue;
+    const packed = turboPacked(colorPosition);
+    pixels[target] = packed >> 16;
+    pixels[target + 1] = (packed >> 8) & 255;
+    pixels[target + 2] = packed & 255;
     pixels[target + 3] = 255;
   }
   return pixels;
