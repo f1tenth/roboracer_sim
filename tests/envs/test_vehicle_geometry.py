@@ -4,7 +4,12 @@ import numpy as np
 import pytest
 
 from roboracer_sim.config import VehicleConfig
-from roboracer_sim.model import MODEL_NAMES, load_mujoco_model, resolve_model_ids
+from roboracer_sim.model import (
+    MODEL_NAMES,
+    load_mujoco_model,
+    resolve_model_ids,
+    suspension_mount_height,
+)
 
 mujoco = pytest.importorskip("mujoco", reason="MuJoCo is not installed")
 
@@ -35,9 +40,7 @@ def test_nondefault_vehicle_geometry_reaches_the_compiled_model() -> None:
             (-0.5 * config.wheelbase, -0.5 * config.track_width),
         ]
     )
-    expected_suspension_z = config.body_scale * 0.0488 + (
-        config.wheel_radius - config.body_scale * 0.10
-    )
+    expected_suspension_z = suspension_mount_height(config.wheel_radius, config.body_scale)
 
     np.testing.assert_allclose(model.body_pos[suspension_ids, :2], expected_offsets)
     np.testing.assert_allclose(model.body_pos[suspension_ids, 2], expected_suspension_z)
@@ -62,65 +65,43 @@ def test_nondefault_vehicle_geometry_reaches_the_compiled_model() -> None:
         config.wheel_radius,
     )
     assert np.all(model.geom_type[visual_ids] == mujoco.mjtGeom.mjGEOM_MESH)
-    visual_mesh_ids = model.geom_dataid[visual_ids]
-    assert len(set(np.asarray(visual_mesh_ids).tolist())) == 1
-    np.testing.assert_allclose(
-        model.mesh_scale[int(visual_mesh_ids[0])],
-        (config.wheel_radius / 0.10, config.body_scale, config.wheel_radius / 0.10),
-    )
+    # Left wheels share the left tyre, right wheels the right one, each sized
+    # radially to the configured radius (authored in mm for 0.048 m).
+    visual_mesh_ids = np.asarray(model.geom_dataid[visual_ids])
+    assert visual_mesh_ids[0] == visual_mesh_ids[2] != visual_mesh_ids[1] == visual_mesh_ids[3]
+    radial = config.wheel_radius / 0.048
+    for mesh_id in visual_mesh_ids[:2]:
+        np.testing.assert_allclose(
+            model.mesh_scale[int(mesh_id)],
+            (0.001 * radial, 0.001 * config.body_scale, 0.001 * radial),
+        )
 
-    inertia_scale = (config.wheel_radius / 0.10) ** 2
-    expected_wheel_inertia = np.asarray((0.0015, 0.00225, 0.0015)) * inertia_scale
+    inertia_scale = radial**2
+    expected_wheel_inertia = np.asarray((7.60083e-05, 0.0001152, 7.60083e-05)) * inertia_scale
     np.testing.assert_allclose(
         model.body_inertia[np.asarray(ids.wheel_bodies)],
         np.tile(expected_wheel_inertia, (4, 1)),
+        rtol=1e-6,
     )
 
 
-def test_authored_left_wheel_visual_faces_outward_without_rotating_physics() -> None:
+def test_wheel_visuals_face_outward_without_rotating_physics() -> None:
     model = load_mujoco_model()
     ids = resolve_model_ids(model)
-
-    def geom_id(name: str) -> int:
-        result = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
-        assert result >= 0
-        return result
-
-    def rotation(quaternion: np.ndarray) -> np.ndarray:
-        result = np.empty(9, dtype=np.float64)
-        mujoco.mju_quat2Mat(result, np.asarray(quaternion, dtype=np.float64))
-        return result.reshape(3, 3)
-
-    half_turn_z = np.diag((-1.0, -1.0, 1.0))
-    for left_name, right_name in (
-        ("wheel_fl_visual", "wheel_fr_visual"),
-        ("wheel_bl_visual", "wheel_br_visual"),
+    mujoco_data = mujoco.MjData(model)
+    mujoco.mj_forward(model, mujoco_data)
+    # Each tyre's mesh lies on the outer side of its wheel's hub: its centre is
+    # outboard (away from the car's centre line) of the wheel joint.
+    for name, wheel, sign in (
+        ("wheel_fl_visual", "wheel_fl", 1.0),
+        ("wheel_fr_visual", "wheel_fr", -1.0),
+        ("wheel_bl_visual", "wheel_bl", 1.0),
+        ("wheel_br_visual", "wheel_br", -1.0),
     ):
-        left_id = geom_id(left_name)
-        right_id = geom_id(right_name)
-        left_rotation = rotation(model.geom_quat[left_id])
-        right_rotation = rotation(model.geom_quat[right_id])
-        np.testing.assert_allclose(left_rotation @ right_rotation.T, half_turn_z, atol=1e-7)
-        np.testing.assert_allclose(
-            model.geom_pos[left_id],
-            half_turn_z @ model.geom_pos[right_id],
-            atol=1e-7,
-        )
-
-        # wheel.stl's authored outer face points toward source -Y.  The right
-        # mount leaves that direction at vehicle -Y; the left visual-only
-        # half-turn maps the same face to vehicle +Y.
-        source_outer = right_rotation.T @ np.asarray((0.0, -1.0, 0.0))
-        np.testing.assert_allclose(
-            right_rotation @ source_outer,
-            (0.0, -1.0, 0.0),
-            atol=1e-12,
-        )
-        np.testing.assert_allclose(
-            left_rotation @ source_outer,
-            (0.0, 1.0, 0.0),
-            atol=1e-12,
-        )
+        geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
+        body = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, wheel)
+        offset = mujoco_data.geom_xpos[geom, 1] - mujoco_data.xpos[body, 1]
+        assert sign * offset >= -1e-3, (name, offset)
 
     collision_ids = np.asarray(ids.wheel_collision_geoms)
     np.testing.assert_allclose(model.geom_pos[collision_ids], 0.0)

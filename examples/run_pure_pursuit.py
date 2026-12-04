@@ -44,7 +44,7 @@ from roboracer_sim.training import evaluate_policy
 class PurePursuitConfig:
     """Geometry and conservative pace parameters for the baseline."""
 
-    wheelbase: float = 0.3302  # VehicleConfig default (1/10 car)
+    wheelbase: float = 0.325  # VehicleConfig default (the RoboRacer car)
     steering_limit: float = 0.38
     base_lookahead: float = 0.60
     speed_lookahead_gain: float = 0.25
@@ -332,6 +332,11 @@ def _planned_phase(
     return float((start + fraction * (end - start)) % 1.0)
 
 
+# Farther than this (m) from the path near its last place, the car was reset
+# or moved: find its place on the whole path again.
+_ROUTE_RELOCATE_DISTANCE = 1.0
+
+
 def make_policy(
     environment: Any,
     controller: PurePursuitConfig,
@@ -360,18 +365,43 @@ def make_policy(
         )
         route_offset = route_offset + lane
 
+    # The environment tracks the car along the track's own reference line; a
+    # saved path has other points (and maybe another shape), so the policy
+    # tracks its own place on the path instead of borrowing that index.
+    own_route = path is not None
+    route_segment: list[int | None] = [None]
+    window = environment.config.track.projection_window
+
+    def locate(position: np.ndarray, heading: np.ndarray, state: Any) -> Any:
+        if not own_route:
+            return project_to_reference(
+                route,
+                position,
+                previous_segment=int(np.asarray(jax.device_get(state.reference_index))),
+                window=window,
+                heading=heading,
+            )
+        projection = None
+        if route_segment[0] is not None:
+            projection = project_to_reference(
+                route,
+                position,
+                previous_segment=route_segment[0],
+                window=window,
+                heading=heading,
+            )
+        if projection is None or projection.distance > _ROUTE_RELOCATE_DISTANCE:
+            # First step, a reset, or the car was placed elsewhere: search it all.
+            projection = project_to_reference(route, position, heading=heading)
+        route_segment[0] = projection.segment_index
+        return projection
+
     def policy(_: Any, _observation: jax.Array, state: Any) -> jax.Array:
         qpos = np.asarray(jax.device_get(state.data.qpos), dtype=np.float64)
         qvel = np.asarray(jax.device_get(state.data.qvel), dtype=np.float64)
         rotation = _quaternion_to_matrix_wxyz(qpos[3:7])
         body_speed = float((rotation.T @ qvel[:3])[0])
-        projection = project_to_reference(
-            route,
-            qpos[:3],
-            previous_segment=int(np.asarray(jax.device_get(state.reference_index))),
-            window=environment.config.track.projection_window,
-            heading=rotation[:, 0],
-        )
+        projection = locate(qpos[:3], rotation[:, 0], state)
         lookahead = float(
             np.clip(
                 controller.base_lookahead
@@ -448,6 +478,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--path",
         help="follow a raceline/centre line saved in the viewer (its name, or a CSV file)",
+    )
+    parser.add_argument(
+        "--allow-offroad",
+        action="store_true",
+        help="keep driving off the track (by default 2 s off-track ends the run)",
     )
     parser.add_argument(
         "--replay-root",
@@ -529,7 +564,14 @@ def main(argv: list[str] | None = None) -> None:
             observation=ObservationConfig(mode="state"),
             action=ActionConfig(mode="physical"),
             reward=RewardConfig.traversability_focused(),
-            episode=EpisodeConfig(duration_seconds=args.duration_seconds),
+            episode=EpisodeConfig(
+                duration_seconds=args.duration_seconds,
+                # --allow-offroad: never end the run for driving off the track
+                # (teleop and races already work this way).
+                offroad_grace_seconds=(
+                    max(24 * 3600.0, args.duration_seconds + 1.0) if args.allow_offroad else 2.0
+                ),
+            ),
             lidar=lidar_config_from_args(args),
         )
     )

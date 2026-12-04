@@ -27,6 +27,29 @@ export function respaceLoop(points: ReadonlyArray<THREE.Vector3>, count: number)
   return curve.getSpacedPoints(n).slice(0, n);
 }
 
+/**
+ * A flat colour drawn over everything. Gaussian splats render in the
+ * transparent pass, after opaque meshes, so an opaque handle would be painted
+ * over by the splat ground; a transparent material with a high render order
+ * is drawn after the splats instead.
+ */
+export function overlayMaterial(color: string): THREE.MeshBasicMaterial {
+  return new THREE.MeshBasicMaterial({
+    color,
+    depthTest: false,
+    depthWrite: false,
+    transparent: true,
+    toneMapped: false,
+  });
+}
+
+/**
+ * How far above the waypoint's current height the ground under the pointer
+ * may be (m). Higher is a wall, post, or tree in the scan: waypoints stay on
+ * the ground instead of jumping onto it.
+ */
+export const MAX_WAYPOINT_STEP = 0.35;
+
 export interface PathLayerHost {
   scene: THREE.Scene;
   camera: THREE.Camera;
@@ -48,17 +71,10 @@ export class PathEditLayer {
   private readonly line: THREE.LineLoop;
   private readonly handles = new THREE.Group();
   private readonly handleGeometry = new THREE.SphereGeometry(1, 16, 12);
-  // Not tone-mapped, so the handles stay crisp against photo terrain.
-  private readonly handleMaterial = new THREE.MeshBasicMaterial({
-    color: "#ffb84a",
-    depthTest: false,
-    toneMapped: false,
-  });
-  private readonly activeMaterial = new THREE.MeshBasicMaterial({
-    color: "#c6ff3d",
-    depthTest: false,
-    toneMapped: false,
-  });
+  // Not tone-mapped, so the handles stay crisp against photo terrain, and
+  // drawn as overlays (see `overlayMaterial`) so splats never cover them.
+  private readonly handleMaterial = overlayMaterial("#ffb84a");
+  private readonly activeMaterial = overlayMaterial("#c6ff3d");
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointer = new THREE.Vector2();
   private dragging = -1;
@@ -69,6 +85,14 @@ export class PathEditLayer {
   lastDoubleClickChange = -Infinity;
   /** Waypoints before each drag, delete, or insert, for undo. */
   private readonly history: THREE.Vector3[][] = [];
+  /** Drawing a new line: each click on the ground adds the next waypoint. */
+  private drawingValue = false;
+  /** Where a click that may add a waypoint started (client pixels). */
+  private pressAt: { x: number; y: number } | null = null;
+  /** Ground height to use where the pointer misses the terrain. */
+  private readonly baseHeight: number;
+  /** Short messages for the user, e.g. why a click added nothing. */
+  onNotice: ((text: string) => void) | null = null;
 
   constructor(
     private readonly host: PathLayerHost,
@@ -76,6 +100,7 @@ export class PathEditLayer {
     private readonly onChange: (points: number[][]) => void,
   ) {
     this.points = mujocoPoints.map((point) => mujocoPositionToThree(point));
+    this.baseHeight = this.points[0]?.y ?? 0;
     this.line = new THREE.LineLoop(
       new THREE.BufferGeometry(),
       new THREE.LineBasicMaterial({
@@ -107,6 +132,32 @@ export class PathEditLayer {
 
   mujocoPoints(): number[][] {
     return this.points.map(threeToMujoco);
+  }
+
+  get drawing(): boolean {
+    return this.drawingValue;
+  }
+
+  /**
+   * Start a new line from scratch: the waypoints are cleared (Ctrl+Z brings
+   * them back) and each click on the ground adds the next one, in driving
+   * order. The loop closes from the last waypoint back to the first.
+   */
+  startDrawing(): void {
+    this.remember();
+    this.points = [];
+    this.dragging = -1;
+    this.hovered = -1;
+    this.drawingValue = true;
+    this.host.canvas.style.cursor = "crosshair";
+    this.rebuild();
+  }
+
+  finishDrawing(): void {
+    this.drawingValue = false;
+    this.pressAt = null;
+    this.host.canvas.style.cursor = "";
+    this.rebuild();
   }
 
   get canUndo(): boolean {
@@ -204,12 +255,15 @@ export class PathEditLayer {
     return hit ? (hit.object.userData.index as number) : -1;
   }
 
-  /** Where the pointer meets the terrain, or the waypoint's height plane. */
+  /**
+   * Where the pointer meets the terrain, or the waypoint's height plane; null
+   * over a wall or obstacle (more than `MAX_WAYPOINT_STEP` above `height`).
+   */
   private groundPoint(height: number): THREE.Vector3 | null {
     const terrain = this.host.terrain();
     if (terrain) {
       const hit = this.raycaster.intersectObject(terrain, true)[0];
-      if (hit) return hit.point.clone();
+      if (hit) return hit.point.y > height + MAX_WAYPOINT_STEP ? null : hit.point.clone();
     }
     const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -height);
     return this.raycaster.ray.intersectPlane(plane, new THREE.Vector3());
@@ -218,7 +272,11 @@ export class PathEditLayer {
   private readonly handlePointerDown = (event: PointerEvent): void => {
     if (event.button !== 0) return;
     const index = this.handleAt(event);
-    if (index < 0) return;
+    if (index < 0) {
+      // Drawing: a click (not a camera drag) adds a waypoint on release.
+      if (this.drawingValue) this.pressAt = { x: event.clientX, y: event.clientY };
+      return;
+    }
     event.preventDefault();
     event.stopImmediatePropagation();
     this.remember();
@@ -250,7 +308,14 @@ export class PathEditLayer {
   };
 
   private readonly handlePointerUp = (event: PointerEvent): void => {
-    if (this.dragging < 0) return;
+    if (this.dragging < 0) {
+      const press = this.pressAt;
+      this.pressAt = null;
+      if (this.drawingValue && press && Math.hypot(event.clientX - press.x, event.clientY - press.y) < 6) {
+        this.addAtPointer(event);
+      }
+      return;
+    }
     this.dragging = -1;
     this.host.controls.enabled = this.controlsWereEnabled;
     this.host.canvas.releasePointerCapture?.(event.pointerId);
@@ -258,11 +323,27 @@ export class PathEditLayer {
     this.rebuild();
   };
 
+  /** Append a waypoint where the pointer meets the ground (drawing). */
+  private addAtPointer(event: MouseEvent): void {
+    this.setPointer(event);
+    const point = this.groundPoint(this.points.at(-1)?.y ?? this.baseHeight);
+    if (!point) {
+      this.onNotice?.("That is a wall or obstacle: put waypoints on the ground.");
+      return;
+    }
+    const last = this.points.at(-1);
+    if (last && last.distanceTo(point) < 0.03) return; // the second click of a double-click
+    this.remember();
+    this.points.push(point);
+    this.rebuild();
+  }
+
   private readonly handleDoubleClick = (event: MouseEvent): void => {
     event.stopImmediatePropagation();
     const index = this.handleAt(event);
     if (index >= 0) {
-      if (this.points.length > 3) {
+      // A finished loop keeps at least 3 waypoints; a line being drawn may lose any.
+      if (this.points.length > 3 || this.drawingValue) {
         this.remember();
         this.lastDoubleClickChange = performance.now();
         this.points.splice(index, 1);
@@ -271,7 +352,9 @@ export class PathEditLayer {
       }
       return;
     }
-    // Double-clicking the path between waypoints inserts a new one there.
+    // Double-clicking the path between waypoints inserts a new one there
+    // (not while drawing: there, clicks add waypoints at the end).
+    if (this.drawingValue || this.points.length < 2) return;
     this.raycaster.params.Line = { threshold: Math.max(0.1, this.radius) };
     const hit = this.raycaster.intersectObject(this.line, false)[0];
     if (!hit || hit.index === undefined) return;
@@ -296,16 +379,8 @@ export class CheckpointEditLayer {
   private readonly distance: number[];
   private readonly group = new THREE.Group();
   private readonly bar = new THREE.BoxGeometry(1, 0.05, 0.12);
-  private readonly material = new THREE.MeshBasicMaterial({
-    color: "#ffd23d",
-    depthTest: false,
-    toneMapped: false,
-  });
-  private readonly activeMaterial = new THREE.MeshBasicMaterial({
-    color: "#c6ff3d",
-    depthTest: false,
-    toneMapped: false,
-  });
+  private readonly material = overlayMaterial("#ffd23d");
+  private readonly activeMaterial = overlayMaterial("#c6ff3d");
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointer = new THREE.Vector2();
   private dragging = -1;

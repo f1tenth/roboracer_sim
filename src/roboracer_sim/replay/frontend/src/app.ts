@@ -461,6 +461,7 @@ const pathEditor = new PathEditor(
     savedList: required<HTMLUListElement>("path-saved-list"),
     reset: required<HTMLButtonElement>("path-reset"),
     done: required<HTMLButtonElement>("path-done"),
+    draw: required<HTMLButtonElement>("path-draw"),
   },
   // Editing pauses playback so the car stays put.
   () => player.pause(),

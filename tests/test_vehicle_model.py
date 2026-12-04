@@ -114,25 +114,30 @@ def test_generated_scene_has_repaired_vehicle_invariants() -> None:
         assert geom.get("contype") is None
         assert geom.get("conaffinity") is None
 
-    for name in MODEL_NAMES.wheel_visual_geoms:
+    # Each wheel draws the car's own tyre for its side (with rim and hub).
+    for name, side in zip(
+        MODEL_NAMES.wheel_visual_geoms, ("left", "right", "left", "right"), strict=True
+    ):
         geom = root.find(f".//geom[@name='{name}']")
         assert geom is not None and geom.get("type") == "mesh"
-        assert geom.get("mesh") == MODEL_NAMES.wheel_visual_mesh
+        assert geom.get("mesh") == f"detail_wheel_{side}_tire"
         assert geom.get("size") is None
-    for name in ("wheel_fl_visual", "wheel_bl_visual"):
-        assert root.find(f".//geom[@name='{name}']").get("quat") == "0 0 0 1"
-    for name in ("wheel_fr_visual", "wheel_br_visual"):
-        assert root.find(f".//geom[@name='{name}']").get("quat") is None
-    wheel_mesh = root.find(f"./asset/mesh[@name='{MODEL_NAMES.wheel_visual_mesh}']")
-    assert wheel_mesh is not None
-    assert wheel_mesh.get("file") == "wheel.stl"
-    # Default 1/10 car: the authored 0.10 m wheel scaled radially to the
-    # configured radius and across its width by the body scale.
+    # Default car: the wheel meshes (authored in mm for a 0.048 m tyre) are
+    # scaled radially to the configured radius and across by the body scale.
     defaults = VehicleConfig()
-    radial = defaults.wheel_radius / 0.10
-    scale = tuple(float(value) for value in wheel_mesh.get("scale", "").split())
-    assert scale == pytest.approx((radial, defaults.body_scale, radial))
-    half_width = 0.05 * defaults.body_scale
+    radial = defaults.wheel_radius / 0.048
+    for mesh_name in (
+        "detail_wheel_left_tire",
+        "detail_wheel_right_rim",
+        "detail_wheelhub_FL_0",
+    ):
+        wheel_mesh = root.find(f"./asset/mesh[@name='{mesh_name}']")
+        assert wheel_mesh is not None and wheel_mesh.get("file") == f"car/{mesh_name}.stl"
+        scale = tuple(float(value) for value in wheel_mesh.get("scale", "").split())
+        assert scale == pytest.approx(
+            (0.001 * radial, 0.001 * defaults.body_scale, 0.001 * radial)
+        )
+    half_width = 0.0235 * defaults.body_scale
     for name in MODEL_NAMES.wheel_collision_geoms:
         geom = root.find(f".//geom[@name='{name}']")
         assert geom is not None and geom.get("type") == "capsule"
@@ -152,7 +157,7 @@ def test_generated_scene_has_repaired_vehicle_invariants() -> None:
     suspension_default = root.find("./default/default[@class='vehicle_suspension']/joint")
     assert suspension_classes == {"vehicle_suspension"}
     assert suspension_default is not None
-    assert suspension_default.get("range") == "-0.025 0.025"
+    assert suspension_default.get("range") == "-0.03 0.025"  # the car's own travel
 
 
 def test_scene_accepts_track_spec_protocol_and_uses_its_spawn() -> None:

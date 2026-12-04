@@ -1102,7 +1102,7 @@ def corridor_loop(
     edge = ndimage.distance_transform_edt(drive) * terrain.cell
     # Half the car's width over the tyres, plus a small margin to each wall.
     vehicle = VehicleConfig()
-    body = 0.5 * vehicle.track_width + 0.05 * vehicle.body_scale + 0.05
+    body = 0.5 * vehicle.track_width + 0.0235 * vehicle.body_scale + 0.05
 
     def clearance_at(points: np.ndarray) -> np.ndarray:
         coords = (

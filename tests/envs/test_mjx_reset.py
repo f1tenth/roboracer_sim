@@ -167,9 +167,9 @@ def test_road_reset_rejects_corridor_narrower_than_vehicle_footprint() -> None:
     track = load_track("flat_debug")
     narrow_reference = replace(
         track.reference_line,
-        # This corridor can fit the 0.151 m zero-heading half-track plus the
+        # This corridor can fit the 0.113 m zero-heading half-track plus the
         # 0.05 m margin, but not the wheelbase contribution at +/-0.3 rad.
-        widths=np.full_like(track.reference_line.widths, 0.22),
+        widths=np.full_like(track.reference_line.widths, 0.19),
     )
     narrow_track = replace(track, reference_line=narrow_reference)
 
@@ -177,7 +177,7 @@ def test_road_reset_rejects_corridor_narrower_than_vehicle_footprint() -> None:
         ValueError,
         match=(
             r"road_randomized reset cannot fit the configured vehicle footprint: "
-            r"reference 0 left half-width 0.22 m must exceed 0.243\d* m"
+            r"reference 0 left half-width 0.19 m must exceed 0.205\d* m"
         ),
     ):
         MjxRacingEnv(

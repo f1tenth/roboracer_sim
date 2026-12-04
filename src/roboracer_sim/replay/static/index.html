@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#0a0d0c" />
     <meta name="description" content="Local 3D playback and metrics for RoboRacer simulation rollouts" />
     <title>RoboRacer Replay</title>
-    <script type="module" crossorigin src="/static/assets/index-_YtEJuyz.js"></script>
+    <script type="module" crossorigin src="/static/assets/index-52NEARuy.js"></script>
   </head>
   <body>
     <header class="topbar">
@@ -40,7 +40,8 @@
           <div class="field"><span>Waypoints across the path</span>
             <div class="path-count-row"><input id="path-count-range" type="range" min="4" max="400" step="1" aria-label="Number of waypoints" /><input id="path-count-input" type="number" min="3" max="2000" step="1" aria-label="Number of waypoints" /></div>
           </div>
-          <ul class="path-help"><li><b>Drag</b> a waypoint to move it</li><li><b>Double-click</b> a waypoint to delete it</li><li><b>Double-click</b> the path to add a waypoint</li><li><b>Ctrl+Z</b> undoes the last change</li><li>Checkpoints (yellow bars): <b>drag</b> to move, <b>double-click</b> to delete, <b>triple-click</b> the map to add</li></ul>
+          <button id="path-draw" type="button" class="quiet-button path-draw" title="Clear the line and click the ground to place new waypoints in driving order">Draw new line</button>
+          <ul class="path-help"><li><b>Draw new line</b>, then <b>click</b> the ground to place your own waypoints in driving order</li><li><b>Drag</b> a waypoint to move it</li><li><b>Double-click</b> a waypoint to delete it</li><li><b>Double-click</b> the path to add a waypoint</li><li><b>Ctrl+Z</b> undoes the last change</li><li>Checkpoints (yellow bars): <b>drag</b> to move, <b>double-click</b> to delete, <b>triple-click</b> the map to add</li></ul>
           <div class="path-save">
             <label class="field"><span>Save as</span><input id="path-name" type="text" maxlength="64" placeholder="e.g. fast_line" autocomplete="off" /></label>
             <label class="field"><span>Type</span><select id="path-kind"><option value="raceline">Raceline</option><option value="centerline">Centerline</option></select></label>

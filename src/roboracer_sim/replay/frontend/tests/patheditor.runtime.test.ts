@@ -156,6 +156,115 @@ describe("waypoint hit testing", () => {
 });
 
 
+describe("drawing a new line", () => {
+  it("clicks on the ground add waypoints in order; camera drags do not", () => {
+    const scene3 = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-20, 20, 20, -20, 0.1, 100);
+    camera.position.set(5, 50, -2);
+    camera.lookAt(5, 0, -2);
+    camera.updateMatrixWorld(true);
+    const canvas = document.createElement("canvas");
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400, right: 400, bottom: 400, x: 0, y: 0, toJSON: () => ({}) });
+    const layer = new PathEditLayer(
+      { scene: scene3, camera, canvas, controls: { enabled: true }, terrain: () => null },
+      rectangle(),
+      () => undefined,
+    );
+    const pixel = (x: number, y: number) => {
+      const projected = mujocoPositionToThree([x, y, 0]).project(camera);
+      return { clientX: ((projected.x + 1) / 2) * 400, clientY: ((1 - projected.y) / 2) * 400 };
+    };
+    const click = (x: number, y: number) => {
+      canvas.dispatchEvent(new PointerEvent("pointerdown", { ...pixel(x, y), button: 0, bubbles: true }));
+      canvas.dispatchEvent(new PointerEvent("pointerup", { ...pixel(x, y), button: 0, bubbles: true }));
+    };
+    layer.startDrawing();
+    expect(layer.count).toBe(0);
+    click(1, 1);
+    click(8, 1);
+    click(8, 1); // the second click of a double-click adds nothing
+    // A drag (camera orbit) adds nothing.
+    canvas.dispatchEvent(new PointerEvent("pointerdown", { ...pixel(2, 2), button: 0, bubbles: true }));
+    canvas.dispatchEvent(new PointerEvent("pointerup", { ...pixel(6, 6), button: 0, bubbles: true }));
+    click(5, 3);
+    layer.finishDrawing();
+    const points = layer.mujocoPoints();
+    expect(points).toHaveLength(3);
+    expect(points[0]![0]).toBeCloseTo(1, 1);
+    expect(points[1]![0]).toBeCloseTo(8, 1);
+    expect(points[2]![1]).toBeCloseTo(3, 1);
+    // Clicks no longer add points once drawing is finished; undo steps back.
+    click(2, 3);
+    expect(layer.count).toBe(3);
+    expect(layer.undo()).toBe(true);
+    expect(layer.count).toBe(2);
+    layer.dispose();
+  });
+
+  it("deletes waypoints by double-click while drawing and refuses walls", () => {
+    const scene3 = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-20, 20, 20, -20, 0.1, 100);
+    camera.position.set(5, 50, -2);
+    camera.lookAt(5, 0, -2);
+    camera.updateMatrixWorld(true);
+    // Ground at 0 with a 1 m tall post around MuJoCo (5, 5).
+    const terrain = new THREE.Group();
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(100, 100).rotateX(-Math.PI / 2));
+    const post = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    post.position.copy(mujocoPositionToThree([5, 5, 0.5]));
+    terrain.add(ground, post);
+    terrain.updateMatrixWorld(true);
+    const canvas = document.createElement("canvas");
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 400, height: 400, right: 400, bottom: 400, x: 0, y: 0, toJSON: () => ({}) });
+    const notices: string[] = [];
+    const layer = new PathEditLayer(
+      { scene: scene3, camera, canvas, controls: { enabled: true }, terrain: () => terrain },
+      rectangle(),
+      () => undefined,
+    );
+    layer.onNotice = (text) => notices.push(text);
+    const pixel = (x: number, y: number) => {
+      const projected = mujocoPositionToThree([x, y, 0]).project(camera);
+      return { clientX: ((projected.x + 1) / 2) * 400, clientY: ((1 - projected.y) / 2) * 400 };
+    };
+    const click = (x: number, y: number) => {
+      canvas.dispatchEvent(new PointerEvent("pointerdown", { ...pixel(x, y), button: 0, bubbles: true }));
+      canvas.dispatchEvent(new PointerEvent("pointerup", { ...pixel(x, y), button: 0, bubbles: true }));
+    };
+    layer.startDrawing();
+    click(1, 1);
+    click(5, 5); // on the post: refused
+    expect(layer.count).toBe(1);
+    expect(notices.at(-1)).toContain("wall");
+    click(8, 1);
+    click(4, 3);
+    expect(layer.mujocoPoints().every((point) => Math.abs(point[2]!) < 1e-6)).toBe(true);
+    canvas.dispatchEvent(new MouseEvent("dblclick", { ...pixel(8, 1), bubbles: true }));
+    expect(layer.count).toBe(2);
+    expect(layer.mujocoPoints()[1]![0]).toBeCloseTo(4, 1);
+    layer.dispose();
+  });
+
+  it("draws handles after Gaussian splats (transparent pass)", () => {
+    const scene3 = new THREE.Scene();
+    const layer = new PathEditLayer(
+      { scene: scene3, camera: new THREE.PerspectiveCamera(), canvas: document.createElement("canvas"), controls: { enabled: true }, terrain: () => null },
+      rectangle(),
+      () => undefined,
+    );
+    const handles: THREE.Mesh[] = [];
+    scene3.traverse((object) => { if (object instanceof THREE.Mesh) handles.push(object); });
+    expect(handles.length).toBeGreaterThan(0);
+    for (const handle of handles) {
+      const material = handle.material as THREE.MeshBasicMaterial;
+      expect(material.transparent).toBe(true);
+      expect(material.depthTest).toBe(false);
+      expect(handle.renderOrder).toBeGreaterThan(0);
+    }
+    layer.dispose();
+  });
+});
+
 describe("checkpoint editing", () => {
   function setup() {
     const scene3 = new THREE.Scene();

@@ -62,7 +62,7 @@ def test_terrain_depth_camera_is_stable_and_points_32_degrees_down() -> None:
     assert "terrain_depth" in MODEL_NAMES.cameras
     body_scale = VehicleConfig().body_scale
     assert tuple(float(value) for value in camera.get("pos", "").split()) == pytest.approx(
-        (0.26 * body_scale, 0.0, 0.36 * body_scale)
+        (0.1789 * body_scale, 0.0, 0.2476 * body_scale)
     )
     assert float(camera.get("fovy", "nan")) == pytest.approx(60.0)
     axes = np.asarray([float(value) for value in camera.get("xyaxes", "").split()])
@@ -74,7 +74,7 @@ def test_terrain_depth_camera_is_stable_and_points_32_degrees_down() -> None:
     # front axle, proving this camera observes a ground patch, not the horizon.
     origin = np.asarray([float(value) for value in camera.get("pos", "").split()])
     intersection = origin + (-origin[2] / viewing_direction[2]) * viewing_direction
-    assert intersection[0] == pytest.approx(0.8361 * body_scale, abs=1e-3)
+    assert intersection[0] == pytest.approx(0.5751 * body_scale, abs=1e-3)
     assert intersection[1] == pytest.approx(0.0, abs=1e-7)
     assert intersection[2] == pytest.approx(0.0, abs=1e-7)
 

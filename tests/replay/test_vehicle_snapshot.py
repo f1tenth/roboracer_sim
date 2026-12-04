@@ -180,7 +180,7 @@ def test_vehicle_glb_uses_authored_scaled_wheel_mesh_and_mujoco_pose() -> None:
     document, binary = _glb_parts(vehicle_glb_bytes(model))
     wheel_geom = _node_by_extra(document, "mujocoGeom", "wheel_fl_visual")
     exported_mesh = document["meshes"][wheel_geom["mesh"]]
-    assert exported_mesh["name"] == MODEL_NAMES.wheel_visual_mesh
+    assert exported_mesh["name"] == "detail_wheel_left_tire"
     assert wheel_geom["extras"]["geomType"] == "mesh"
     primitive = exported_mesh["primitives"][0]
     positions = _accessor_array(document, binary, primitive["attributes"]["POSITION"])
@@ -192,8 +192,10 @@ def test_vehicle_glb_uses_authored_scaled_wheel_mesh_and_mujoco_pose() -> None:
     compiled_positions = np.asarray(model.mesh_vert[start : start + count])
     np.testing.assert_allclose(positions.min(axis=0), compiled_positions.min(axis=0))
     np.testing.assert_allclose(positions.max(axis=0), compiled_positions.max(axis=0))
+    # Authored in mm for the 0.048 m tyre: scaled radially to the radius.
     body_scale = VehicleConfig().body_scale
-    np.testing.assert_allclose(model.mesh_scale[mesh_id], (1.25, body_scale, 1.25))
+    radial = 0.001 * radius / 0.048
+    np.testing.assert_allclose(model.mesh_scale[mesh_id], (radial, 0.001 * body_scale, radial))
     w, x, y, z = np.asarray(model.geom_quat[wheel_id])
     np.testing.assert_allclose(
         wheel_geom["rotation"],
@@ -204,26 +206,16 @@ def test_vehicle_glb_uses_authored_scaled_wheel_mesh_and_mujoco_pose() -> None:
     np.testing.assert_allclose(material["baseColorFactor"], model.geom_rgba[wheel_id])
 
 
-def test_vehicle_glb_preserves_visual_only_left_wheel_half_turn() -> None:
+def test_vehicle_glb_draws_each_side_with_its_own_tyre() -> None:
     document, _ = _glb_parts(vehicle_glb_bytes(load_mujoco_model()))
-    half_turn_z = np.diag((-1.0, -1.0, 1.0))
-
-    for left_name, right_name in (
-        ("wheel_fl_visual", "wheel_fr_visual"),
-        ("wheel_bl_visual", "wheel_br_visual"),
+    for name, side in (
+        ("wheel_fl_visual", "left"),
+        ("wheel_fr_visual", "right"),
+        ("wheel_bl_visual", "left"),
+        ("wheel_br_visual", "right"),
     ):
-        left = _node_by_extra(document, "mujocoGeom", left_name)
-        right = _node_by_extra(document, "mujocoGeom", right_name)
-        np.testing.assert_allclose(
-            _node_rotation(left) @ _node_rotation(right).T,
-            half_turn_z,
-            atol=1e-7,
-        )
-        np.testing.assert_allclose(
-            left["translation"],
-            half_turn_z @ np.asarray(right["translation"]),
-            atol=1e-7,
-        )
+        node = _node_by_extra(document, "mujocoGeom", name)
+        assert document["meshes"][node["mesh"]]["name"] == f"detail_wheel_{side}_tire"
 
 
 def test_vehicle_glb_excludes_collision_proxy_even_if_it_is_misgrouped() -> None:
@@ -308,7 +300,7 @@ def test_snapshot_vehicle_asset_records_selected_camera_geometry(tmp_path: Path)
 
     assert camera["name"] == "terrain_depth"
     body_scale = VehicleConfig().body_scale
-    assert camera["position"] == pytest.approx((0.26 * body_scale, 0.0, 0.36 * body_scale))
+    assert camera["position"] == pytest.approx((0.1789 * body_scale, 0.0, 0.2476 * body_scale))
     assert camera["fovy"] == pytest.approx(60.0)
     assert camera["near"] == pytest.approx(0.1)
     assert camera["far"] == pytest.approx(4.0)

@@ -20,6 +20,8 @@ export interface PathEditorElements {
   savedList: HTMLUListElement;
   reset: HTMLButtonElement;
   done: HTMLButtonElement;
+  /** Starts and finishes drawing a new line by clicking (optional). */
+  draw?: HTMLButtonElement;
 }
 
 /** Scene operations the editor needs (implemented by `ReplayScene`). */
@@ -64,6 +66,7 @@ export class PathEditor {
     elements.countRange.addEventListener("input", () => this.respace(Number(elements.countRange.value)));
     elements.countInput.addEventListener("change", () => this.respace(Number(elements.countInput.value)));
     elements.save.addEventListener("click", () => void this.save());
+    elements.draw?.addEventListener("click", () => this.toggleDrawing());
     scene.onCheckpointsChange = (fractions) => this.syncCheckpoints(fractions.length);
     // A triple-click adds a checkpoint; its first double-click may have added
     // or removed a waypoint, which is undone.
@@ -87,20 +90,48 @@ export class PathEditor {
     this.trackID = trackID;
     this.layer = this.scene.startPathEdit(null, (points) => this.changed(points));
     if (!this.layer) return false;
+    this.layer.onNotice = (text) => this.setStatus(text);
     this.onOpen();
     this.elements.panel.hidden = false;
     this.base = this.layer.mujocoPoints();
     this.respace(defaultWaypointCount(this.layer.length));
     this.setStatus("");
+    this.syncDrawButton();
     this.syncCheckpoints(this.scene.checkpointLayer?.fractions.length ?? 0);
     void this.refreshSaved();
     return true;
+  }
+
+  /** Start drawing a new line by clicking the ground, or finish it. */
+  toggleDrawing(): void {
+    if (!this.layer) return;
+    if (this.layer.drawing) {
+      this.layer.finishDrawing();
+      this.setStatus(
+        this.layer.count >= 3
+          ? `New line: ${this.layer.count} waypoints. Drag to adjust, then save it.`
+          : "A line needs at least 3 waypoints: Ctrl+Z brings the old one back.",
+      );
+    } else {
+      this.layer.startDrawing();
+      this.setStatus("Click the ground to place waypoints in driving order (drag still moves the camera). Double-click a waypoint or Ctrl+Z removes it.");
+    }
+    this.syncDrawButton();
+  }
+
+  private syncDrawButton(): void {
+    const button = this.elements.draw;
+    if (!button) return;
+    const drawing = this.layer?.drawing ?? false;
+    button.textContent = drawing ? "Finish drawing" : "Draw new line";
+    button.classList.toggle("recording", drawing);
   }
 
   close(): void {
     this.scene.stopPathEdit();
     this.layer = null;
     this.elements.panel.hidden = true;
+    this.syncDrawButton();
   }
 
   /** Undo the last waypoint drag, delete, or insert (Ctrl+Z). */
@@ -144,6 +175,8 @@ export class PathEditor {
   private resetToReference(): void {
     const reference = this.scene.reference;
     if (!this.layer || !reference) return;
+    if (this.layer.drawing) this.layer.finishDrawing();
+    this.syncDrawButton();
     this.base = reference;
     this.respace(defaultWaypointCount(this.layer.length));
     this.scene.checkpointLayer?.setFractions(this.scene.checkpointFractions ?? []);

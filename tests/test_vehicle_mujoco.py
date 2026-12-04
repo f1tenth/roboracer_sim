@@ -29,8 +29,9 @@ def test_generated_vehicle_compiles_and_resolves_all_stable_names() -> None:
     assert len(set(ids.suspension_joints)) == 4
     assert len(set(ids.wheel_joints)) == 4
     assert len(set(ids.wheel_collision_geoms)) == 4
-    assert model.body_mass[ids.chassis_body] == pytest.approx(5.0)
-    assert 7.0 < float(np.sum(model.body_mass)) < 8.0
+    # The RoboRacer car v2: 2.99 kg sprung, 3.63 kg in all.
+    assert model.body_mass[ids.chassis_body] == pytest.approx(2.99474)
+    assert 3.6 < float(np.sum(model.body_mass)) < 3.7
 
 
 def test_collision_proxies_and_visual_wheels_have_backend_safe_types() -> None:
@@ -42,7 +43,9 @@ def test_collision_proxies_and_visual_wheels_have_backend_safe_types() -> None:
         assert model.geom_group[geom_id] == 3
         assert model.geom_contype[geom_id] == 0
         assert model.geom_conaffinity[geom_id] == 1
-    for name in MODEL_NAMES.wheel_visual_geoms:
+    for name, side in zip(
+        MODEL_NAMES.wheel_visual_geoms, ("left", "right", "left", "right"), strict=True
+    ):
         geom_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, name)
         assert geom_id >= 0
         assert model.geom_type[geom_id] == mujoco.mjtGeom.mjGEOM_MESH
@@ -52,7 +55,7 @@ def test_collision_proxies_and_visual_wheels_have_backend_safe_types() -> None:
         mesh_id = int(model.geom_dataid[geom_id])
         assert (
             mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, mesh_id)
-            == MODEL_NAMES.wheel_visual_mesh
+            == f"detail_wheel_{side}_tire"
         )
 
 
@@ -86,10 +89,11 @@ def test_compiled_suspension_visuals_are_left_right_mirrors(
 
     left = mesh_bounds(left_body)
     right = mesh_bounds(right_body)
-    assert left.shape == right.shape == (5, 2, 3)
-    np.testing.assert_allclose(left[..., (0, 2)], right[..., (0, 2)], atol=1e-7)
-    np.testing.assert_allclose(left[:, 0, 1], -right[:, 1, 1], atol=1e-7)
-    np.testing.assert_allclose(left[:, 1, 1], -right[:, 0, 1], atol=1e-7)
+    assert left.shape == right.shape == (2, 2, 3)  # C-hub and its fittings
+    # The car's CAD meshes were decimated per side: mirrors to well under 1 mm.
+    np.testing.assert_allclose(left[..., (0, 2)], right[..., (0, 2)], atol=5e-4)
+    np.testing.assert_allclose(left[:, 0, 1], -right[:, 1, 1], atol=5e-4)
+    np.testing.assert_allclose(left[:, 1, 1], -right[:, 0, 1], atol=5e-4)
 
 
 def test_suspension_and_actuator_limits_are_symmetric_and_bounded() -> None:
@@ -97,10 +101,10 @@ def test_suspension_and_actuator_limits_are_symmetric_and_bounded() -> None:
     ids = resolve_model_ids(model)
 
     ranges = model.jnt_range[np.asarray(ids.suspension_joints)]
-    np.testing.assert_allclose(ranges, np.tile((-0.025, 0.025), (4, 1)))
+    np.testing.assert_allclose(ranges, np.tile((-0.03, 0.025), (4, 1)))  # the car's travel
     np.testing.assert_allclose(
         model.actuator_ctrlrange,
-        ((-0.38, 0.38), *[(-2.0, 5.0)] * 4),
+        ((-0.4189, 0.4189), *[(-2.0, 5.0)] * 4),
     )
     assert np.all(model.actuator_ctrllimited)
     assert np.all(model.actuator_forcelimited)
@@ -115,7 +119,7 @@ def test_native_model_settles_and_control_decimation_steps_finitely() -> None:
 
     previous_time = data.time
     step_mujoco_control(model, data, (9.0, 99.0), control_decimation=3)
-    np.testing.assert_allclose(data.ctrl, (0.38, 5.0, 5.0, 5.0, 5.0))
+    np.testing.assert_allclose(data.ctrl, (0.4189, 5.0, 5.0, 5.0, 5.0))
     assert data.time == pytest.approx(previous_time + 3 * model.opt.timestep)
     assert np.isfinite(data.qpos).all()
 
@@ -156,30 +160,27 @@ def test_steering_servo_tracks_and_produces_a_stable_turning_circle() -> None:
     mujoco.mj_step(model, data, nstep=250)
     previous_xy = data.qpos[:2].copy()
     travelled = 0.0
+    turned = 0.0  # unwrapped yaw: the car may circle more than half a turn
     data.ctrl[:] = (0.3, 1.0, 1.0, 1.0, 1.0)
     for _ in range(3_000):
         mujoco.mj_step(model, data)
         current_xy = data.qpos[:2].copy()
         travelled += float(np.linalg.norm(current_xy - previous_xy))
         previous_xy = current_xy
+        turned += float(data.qvel[5]) * model.opt.timestep
 
     command = float(data.qpos[model.jnt_qposadr[ids.steering_command_joint]])
     left, right = (float(data.qpos[model.jnt_qposadr[joint]]) for joint in ids.steering_joints)
     quaternion = data.qpos[3:7]
-    yaw = float(
-        np.arctan2(
-            2.0 * (quaternion[0] * quaternion[3] + quaternion[1] * quaternion[2]),
-            1.0 - 2.0 * (quaternion[2] ** 2 + quaternion[3] ** 2),
-        )
-    )
     rotation = np.empty(9, dtype=np.float64)
     mujoco.mju_quat2Mat(rotation, quaternion)
 
     assert command == pytest.approx(0.3, abs=0.025)
     assert left > command > right > 0.0
     assert travelled > 4.0
-    assert abs(yaw) > 2.0
-    assert 1.0 < travelled / abs(yaw) < 3.0
+    assert turned > 2.0
+    # Kinematic radius 0.325 / tan(0.3) = 1.05 m; tyre slip widens it a little.
+    assert 1.0 < travelled / turned < 1.4
     assert rotation.reshape(3, 3)[2, 2] > 0.98
 
 

@@ -83,6 +83,7 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .path-panel input[type="number"], .path-panel input[type="text"], .path-panel select { height: 31px; padding: 0 8px; width: 100%; }
 .path-help { margin: 0; padding: 9px 10px 9px 26px; display: grid; gap: 4px; color: #b6c0b8; font-size: 11px; background: #0c100d; border: 1px solid var(--line); border-radius: 6px; }
 .path-help b { color: var(--ink); }
+.path-draw { width: 100%; }
 .path-save { display: grid; gap: 9px; padding-top: 2px; border-top: 1px solid var(--line); padding-top: 12px; }
 .path-check { display: flex; align-items: center; gap: 7px; color: #b6c0b8; font-size: 11px; }
 .path-check input { accent-color: var(--acid); }

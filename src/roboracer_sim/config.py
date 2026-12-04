@@ -49,16 +49,16 @@ class VehicleConfig:
 
     physics_timestep: float = 0.002
     control_decimation: int = 10
-    steering_limit: float = 0.38
+    # The RoboRacer car (model v2, roboracer_car_v2): servo limit 0.4189 rad,
+    # 0.325 m wheelbase, 0.226 m track, 0.048 m tyres. ``body_scale`` scales
+    # every other chassis dimension (body, mounts, cameras, collision box).
+    steering_limit: float = 0.4189
     minimum_target_speed: float = -2.0
     maximum_target_speed: float = 5.0
-    # A 1/10-scale F1TENTH car: 0.33 m wheelbase, Traxxas-size wheels, and
-    # every other chassis dimension (body, mounts, cameras, collision box)
-    # scaled by ``body_scale`` from the 0.48 m-wheelbase authored template.
-    wheelbase: float = 0.3302
-    track_width: float = 0.3027
-    wheel_radius: float = 0.055
-    body_scale: float = 0.6879
+    wheelbase: float = 0.325
+    track_width: float = 0.226
+    wheel_radius: float = 0.048
+    body_scale: float = 1.0
     settling_steps: int = 100
     spawn_xy_noise: float = 0.05
     spawn_yaw_noise: float = 0.03
@@ -640,9 +640,10 @@ class LidarConfig:
     std_dev: float = 0.01
     eps: float = 0.0001
     theta_dis: int = 2000
-    # Mounting point in the chassis frame (m): forward of and above its origin.
-    mount_x: float = 0.15
-    mount_z: float = 0.12
+    # Mounting point in the chassis frame (m): forward of and above its origin
+    # (the car's ``lidar`` site, the f1tenth_gym_ros laser offset).
+    mount_x: float = 0.1125
+    mount_z: float = 0.092
     obstacle_height: float = 0.1
     # End beams on the face of the obstacle cell they enter (False: the gym's
     # march exactly, which stops anywhere inside that cell).

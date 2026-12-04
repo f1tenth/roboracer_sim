@@ -592,7 +592,7 @@ def car_half_diagonal() -> float:
 
     vehicle = VehicleConfig()
     half_length = 0.5 * vehicle.wheelbase + vehicle.wheel_radius
-    half_width = 0.5 * vehicle.track_width + 0.05 * vehicle.body_scale  # half tyre width
+    half_width = 0.5 * vehicle.track_width + 0.0235 * vehicle.body_scale  # half tyre width
     return float(np.hypot(half_length, half_width))
 
 
