@@ -1,5 +1,6 @@
 import * as THREE from "three";
 
+import { terrainHeightAt, terrainHit } from "./ground";
 import type { ReplayAPI } from "./api";
 import { threeToMujoco, type PathLayerHost } from "./pathlayer";
 import type { FrictionZone } from "./types";
@@ -327,8 +328,7 @@ export class FrictionLayer {
   }
 
   private groundHeight(terrain: THREE.Object3D, x: number, y: number): number {
-    this.raycaster.set(new THREE.Vector3(x, 1000, -y), new THREE.Vector3(0, -1, 0));
-    return this.raycaster.intersectObject(terrain, true)[0]?.point.y ?? 0;
+    return terrainHeightAt(terrain, x, y);
   }
 
   private hit(event: PointerEvent): THREE.Vector3 | null {
@@ -340,7 +340,7 @@ export class FrictionLayer {
       -((event.clientY - rect.top) / rect.height) * 2 + 1,
     );
     this.raycaster.setFromCamera(this.pointer, this.host.camera);
-    return this.raycaster.intersectObject(terrain, true)[0]?.point.clone() ?? null;
+    return terrainHit(terrain, this.raycaster.ray);
   }
 
   private setDraft(zone: FrictionZone | null): void {
@@ -401,14 +401,14 @@ function frictionTag(text: string, friction: number, selected: boolean): THREE.S
   const context = canvas.getContext("2d");
   if (context) {
     const [r, g, b] = frictionColour(friction);
-    context.fillStyle = "rgba(10, 14, 11, 0.82)";
+    context.fillStyle = "rgba(11, 12, 20, 0.82)";
     context.beginPath();
     context.roundRect?.(8, 14, 240, 68, 16);
     context.fill();
     context.lineWidth = selected ? 7 : 4;
     context.strokeStyle = `rgb(${r}, ${g}, ${b})`;
     context.stroke();
-    context.fillStyle = "#f2f5f0";
+    context.fillStyle = "#f3f4f8";
     context.font = "700 40px ui-monospace, monospace";
     context.textAlign = "center";
     context.textBaseline = "middle";

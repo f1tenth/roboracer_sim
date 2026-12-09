@@ -104,6 +104,8 @@ class TrackConfig:
     projection_reach_scale: float = 2.0
     projection_continuity_slack: float = 0.05
     maximum_progress_speed_scale: float = 3.0
+    # Load the trackside props saved for the map (roboracer_sim.props) with it.
+    props: bool = True
 
     def __post_init__(self) -> None:
         _integer("projection_window", self.projection_window, minimum=2)

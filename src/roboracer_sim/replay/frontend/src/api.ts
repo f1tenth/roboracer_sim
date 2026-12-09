@@ -3,6 +3,8 @@ import type {
   ImportOptions,
   CustomMap,
   FrictionZone,
+  PropCatalog,
+  PropPlacement,
   ReplayChunk,
   SavedPath,
   ReplayDepthChunk,
@@ -139,6 +141,57 @@ export class ReplayAPI {
     const result = (await response.json().catch(() => ({}))) as SavedPath & { detail?: string };
     if (!response.ok) throw new Error(result.detail ?? `Save failed (${response.status})`);
     return result;
+  }
+
+  /** The trackside prop library (names, sizes, collision boxes, mesh files). */
+  propsCatalog(): Promise<PropCatalog> {
+    return this.request("/props/catalog");
+  }
+
+  propMeshURL(propID: string): string {
+    return `${this.baseURL}/props/assets/${encodeURIComponent(propID)}.glb`;
+  }
+
+  propThumbnailURL(propID: string): string {
+    return `${this.baseURL}/props/assets/${encodeURIComponent(propID)}.png`;
+  }
+
+  /** The props placed on a map, and whether this server lets the page edit them. */
+  trackProps(trackID: string): Promise<{
+    props: PropPlacement[];
+    editable: boolean;
+    /** Spawn spots props keep clear of (MuJoCo x, y, radius in metres). */
+    keep_clear?: { x: number; y: number; radius: number }[];
+  }> {
+    return this.request(`/tracks/${encodeURIComponent(trackID)}/props`);
+  }
+
+  async saveTrackProps(trackID: string, props: PropPlacement[]): Promise<PropPlacement[]> {
+    const response = await fetch(`${this.baseURL}/tracks/${encodeURIComponent(trackID)}/props`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ props }),
+    });
+    const result = (await response.json().catch(() => ({}))) as {
+      props?: PropPlacement[];
+      detail?: string;
+    };
+    if (!response.ok) throw new Error(result.detail ?? `Saving props failed (${response.status})`);
+    return result.props ?? [];
+  }
+
+  /** Ask the live sim to rebuild its physics with the saved props. */
+  async applyTrackProps(trackID: string): Promise<{ status: string; detail: string }> {
+    const response = await fetch(
+      `${this.baseURL}/tracks/${encodeURIComponent(trackID)}/props/apply`,
+      { method: "POST", headers: { Accept: "application/json" } },
+    );
+    const result = (await response.json().catch(() => ({}))) as {
+      status?: string;
+      detail?: string;
+    };
+    if (!response.ok) throw new Error(result.detail ?? `Applying props failed (${response.status})`);
+    return { status: result.status ?? "", detail: result.detail ?? "" };
   }
 
   async listMaps(): Promise<CustomMap[]> {

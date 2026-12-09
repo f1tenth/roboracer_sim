@@ -500,6 +500,9 @@ class TrackSpec:
     asset_hashes: Mapping[str, str] = field(default_factory=dict)
     metadata: Mapping[str, Any] = field(default_factory=dict)
     content_hash: str = ""
+    # Placed trackside props (``roboracer_sim.props.PropPlacement``): static
+    # collision boxes in the scene, raised ground for lidar and wall strikes.
+    props: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
         if self.schema_version != 1:
@@ -704,6 +707,9 @@ class TrackSpec:
                 for spawn in self.spawns
             ],
         }
+        object.__setattr__(self, "props", tuple(self.props))
+        if self.props:
+            identity["props"] = [placement.as_json() for placement in self.props]
         digest.update(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode())
         for array in (
             heightfield,

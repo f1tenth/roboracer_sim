@@ -161,13 +161,13 @@ export function drawScan(
   const context = canvas.getContext("2d");
   if (!context) return none;
   const { width, height } = canvas;
-  context.fillStyle = "#0b0f0c";
+  context.fillStyle = "#0a0b13";
   context.fillRect(0, 0, width, height);
   const cx = width / 2;
   const cy = height * 0.62;
   const scale = (Math.min(width, height) * 0.58) / viewRange;
-  context.strokeStyle = "rgba(160, 175, 165, 0.22)";
-  context.fillStyle = "rgba(160, 175, 165, 0.6)";
+  context.strokeStyle = "rgba(160, 166, 200, 0.22)";
+  context.fillStyle = "rgba(160, 166, 200, 0.6)";
   context.font = "10px ui-monospace, monospace";
   context.lineWidth = 1;
   const ring = viewRange <= 4 ? 1 : viewRange <= 12 ? 2 : 5;
@@ -178,7 +178,7 @@ export function drawScan(
     context.fillText(`${r} m`, cx + 3, cy - r * scale - 2);
   }
   // The field of view's edges.
-  context.strokeStyle = "rgba(198, 255, 61, 0.25)";
+  context.strokeStyle = "rgba(0, 209, 218, 0.25)";
   for (const angle of [layout.angleMin, layout.angleMin + (layout.numBeams - 1) * layout.angleIncrement]) {
     context.beginPath();
     context.moveTo(cx, cy);
@@ -186,7 +186,7 @@ export function drawScan(
     context.stroke();
   }
   // The car.
-  context.fillStyle = "#c6ff3d";
+  context.fillStyle = "#00d1da";
   context.beginPath();
   context.moveTo(cx, cy - 7);
   context.lineTo(cx - 5, cy + 6);
@@ -212,7 +212,7 @@ export function drawScan(
       context.fillStyle = `hsl(${Math.round(7 + 180 * near)}, 100%, 58%)`;
       context.fillRect(px - 1.2, py - 1.2, 2.4, 2.4);
     } else if (index % 6 === 0) {
-      context.fillStyle = "rgba(160, 175, 165, 0.12)";
+      context.fillStyle = "rgba(160, 166, 200, 0.12)";
       context.fillRect(px - 0.6, py - 0.6, 1.2, 1.2);
     }
   });

@@ -1,6 +1,6 @@
 {
-  "_three-B1oTL0o_.js": {
-    "file": "assets/three-B1oTL0o_.js",
+  "_three-CuRQ2a3z.js": {
+    "file": "assets/three-CuRQ2a3z.js",
     "name": "three"
   },
   "_uplot-CfTC3R5v.js": {
@@ -8,30 +8,33 @@
     "name": "uplot"
   },
   "index.html": {
-    "file": "assets/index-52NEARuy.js",
+    "file": "assets/index-DaW2SzXU.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
     "dynamicImports": [
       "src/app.ts"
+    ],
+    "assets": [
+      "assets/logo-square-BhVJMMUY.svg"
     ]
   },
   "node_modules/@sparkjsdev/spark/dist/spark.module.js": {
-    "file": "assets/spark.module-CWK6Hwhw.js",
+    "file": "assets/spark.module-D9JuOW0Z.js",
     "name": "spark.module",
     "src": "node_modules/@sparkjsdev/spark/dist/spark.module.js",
     "isDynamicEntry": true,
     "imports": [
-      "_three-B1oTL0o_.js"
+      "_three-CuRQ2a3z.js"
     ]
   },
   "src/app.ts": {
-    "file": "assets/app-YKtxxyvx.js",
+    "file": "assets/app-BKXWoRyT.js",
     "name": "app",
     "src": "src/app.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_three-B1oTL0o_.js",
+      "_three-CuRQ2a3z.js",
       "_uplot-CfTC3R5v.js",
       "index.html"
     ],
@@ -39,7 +42,28 @@
       "node_modules/@sparkjsdev/spark/dist/spark.module.js"
     ],
     "css": [
-      "assets/app-BalXWiV6.css"
+      "assets/app-DcDooyty.css"
+    ],
+    "assets": [
+      "assets/manrope-B6Sd7_ZV.woff2",
+      "assets/space-grotesk-BhU9QXUp.woff2",
+      "assets/jetbrains-mono-B9CIFXIH.woff2"
     ]
+  },
+  "src/brand/fonts/jetbrains-mono.woff2": {
+    "file": "assets/jetbrains-mono-B9CIFXIH.woff2",
+    "src": "src/brand/fonts/jetbrains-mono.woff2"
+  },
+  "src/brand/fonts/manrope.woff2": {
+    "file": "assets/manrope-B6Sd7_ZV.woff2",
+    "src": "src/brand/fonts/manrope.woff2"
+  },
+  "src/brand/fonts/space-grotesk.woff2": {
+    "file": "assets/space-grotesk-BhU9QXUp.woff2",
+    "src": "src/brand/fonts/space-grotesk.woff2"
+  },
+  "src/brand/logo-square.svg": {
+    "file": "assets/logo-square-BhVJMMUY.svg",
+    "src": "src/brand/logo-square.svg"
   }
 }

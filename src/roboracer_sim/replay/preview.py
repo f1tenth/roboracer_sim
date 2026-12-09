@@ -43,6 +43,7 @@ def record_map_preview(
         timestep=timestep,
         seed=0,
         policy={"name": PREVIEW_POLICY, "algorithm": "none"},
+        kind="preview",
         config={"preview": True},
     )
     try:

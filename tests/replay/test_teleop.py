@@ -79,6 +79,29 @@ def test_steering_assist_limits_cornering_at_speed() -> None:
     assert _hold(_driver(), 1.0, speed=5.0, left=True)[0] == pytest.approx(0.38)
 
 
+def test_top_speed_and_steering_sensitivity_tune_within_their_ranges() -> None:
+    driver = _driver(speed_ceiling=10.0)
+    driver.tune(speed_limit=8.0)
+    assert _hold(driver, 4.0, forward=True)[1] == pytest.approx(8.0)
+    driver.tune(speed_limit=3.0)  # lowering the limit caps the target at once
+    assert driver.update({"forward": True}, 8.0)[1] == pytest.approx(3.0)
+    driver.tune(speed_limit=50.0, sensitivity=9.0)
+    assert driver.limits() == {"speed_limit": 10.0, "speed_ceiling": 10.0, "sensitivity": 2.0}
+    driver.tune(speed_limit=0.0, sensitivity=0.0)
+    assert driver.limits() == {"speed_limit": 0.5, "speed_ceiling": 10.0, "sensitivity": 0.25}
+    driver.tune(speed_limit=float("nan"), sensitivity="x")  # ignored
+    assert driver.limits()["speed_limit"] == 0.5
+    # Sensitivity scales how fast a held key turns the wheels (2.5 rad/s at 1x).
+    for sensitivity, expected in ((0.5, 0.025), (1.0, 0.05), (2.0, 0.1)):
+        steer = _driver()
+        steer.tune(sensitivity=sensitivity)
+        assert _hold(steer, 0.02, left=True)[0] == pytest.approx(expected, abs=1e-6)
+    # Without a ceiling the limit can only come down from the starting top speed.
+    plain = _driver()
+    plain.tune(speed_limit=9.0)
+    assert plain.maximum_speed == 5.0
+
+
 def test_frame_json_converts_numpy_values_and_drops_non_finite() -> None:
     frame = {
         "speed": np.float32(1.5),
@@ -116,7 +139,7 @@ def test_live_socket_streams_every_frame_and_applies_keys(tmp_path: Path) -> Non
         live_run_id="run-live",
         track=SimpleNamespace(track_id="flat_debug"),
         timestep=0.02,
-        driver=SimpleNamespace(maximum_speed=5.0),
+        driver=_driver(speed_ceiling=10.0),
         replay_root=tmp_path / "runs",
         path_root=tmp_path / "paths",
         shared=shared,
@@ -127,6 +150,7 @@ def test_live_socket_streams_every_frame_and_applies_keys(tmp_path: Path) -> Non
     info = client.get("/api/live").json()
     assert info["run_id"] == "run-live" and info["recording"] is False
     assert info["mode"] == "teleop" and info["rate"] == 1.0 and info["paused"] is False
+    assert info["limits"] == {"speed_limit": 5.0, "speed_ceiling": 10.0, "sensitivity": 1.0}
 
     with client.websocket_connect("/api/live/drive") as socket:
         first, second = socket.receive_json(), socket.receive_json()
@@ -141,6 +165,10 @@ def test_live_socket_streams_every_frame_and_applies_keys(tmp_path: Path) -> Non
         socket.send_json({"place": {"x": 1.5, "y": -2.25, "yaw": 0.5}})
         socket.send_json({"rate": -3})  # ignored
         socket.send_json({"rate": "max", "pause": True})
+        socket.send_json({"tune": {"speed_limit": 7.5, "sensitivity": 1.5, "seq": 4}})
+        socket.send_json({"tune": {"speed_limit": "fast", "sensitivity": None}})  # ignored
+        assert _wait_for(lambda: session.driver.maximum_speed == 7.5)
+        assert session.driver.steering_sensitivity == 1.5
         assert _wait_for(lambda: shared.commands == ["waypoints_start"])
         assert _wait_for(lambda: shared.place == (1.5, -2.25, 0.5))
         assert _wait_for(lambda: shared.paused and math.isinf(shared.rate))
@@ -156,6 +184,8 @@ def test_live_socket_streams_every_frame_and_applies_keys(tmp_path: Path) -> Non
         message = socket.receive_json()
         assert message["index"] == 8 and message["segment"] == 1 and message["waypoints"]
         assert message["rate"] == "max" and message["paused"] is True
+        tuned = {"speed_limit": 7.5, "speed_ceiling": 10.0, "sensitivity": 1.5}
+        assert message["limits"] == tuned and message["tune_ack"] == 4
     # Closing the page releases every key.
     with shared.lock:
         assert not any(shared.keys.values())
@@ -298,7 +328,7 @@ def test_a_second_tab_neither_cancels_keys_nor_steals_notices(tmp_path: Path) ->
         live_run_id="run-live",
         track=SimpleNamespace(track_id="flat_debug"),
         timestep=0.02,
-        driver=SimpleNamespace(maximum_speed=5.0),
+        driver=_driver(speed_ceiling=10.0),
         replay_root=tmp_path / "runs",
         path_root=tmp_path / "paths",
         shared=shared,

@@ -257,3 +257,33 @@ export interface FrictionZone {
   y1: number;
   friction: number;
 }
+
+/** One prop in the trackside library (see roboracer_sim.props.catalog). */
+export interface PropType {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  /** Footprint x, y and height (m) at scale 1. */
+  size: [number, number, number];
+  mesh: string;
+  /** Library picture (pre-rendered by scripts/render-prop-thumbnails.mjs). */
+  thumbnail?: string;
+  boxes: { centre: [number, number, number]; half: [number, number, number] }[];
+}
+
+export interface PropCatalog {
+  categories: string[];
+  props: PropType[];
+  /** The server is a live sim that can rebuild its physics with new props. */
+  live_apply: boolean;
+}
+
+/** A prop placed on a map: MuJoCo x, y (m), heading about z (rad), and scale. */
+export interface PropPlacement {
+  type: string;
+  x: number;
+  y: number;
+  yaw: number;
+  scale: number;
+}

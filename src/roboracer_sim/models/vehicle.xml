@@ -5,6 +5,12 @@
     params/car_params.json). Suspension, shocks, hubs, rims and tires: OpenRC
     Truggy by Daniel Noree, CC BY 3.0 (assets_stl/car/NOTICE_OpenRC.md).
 
+    Rear wing: the V4.0 wing (311 g, mid-chassis) is replaced by a laser-cut
+    3 mm acrylic rear wing (rear_wing_*.stl, 225 g: two endplates and three
+    tab-and-slot plates) on the same L-brackets, the rear pair moved to
+    x = 86 mm in the source frame. The chassis inertial below is the source
+    model's with the V4.0 wing's mass properties swapped for this wing's.
+
     Frame: the chassis origin sits midway between the axles at axle height
     (the source model's origin is the rear axle, 0.1625 m behind). X forward,
     Y left, Z up. The source car's masses, inertias, springs, dampers, joint
@@ -69,7 +75,9 @@
     <mesh name="top_power_0" file="car/top_power_0.stl" scale="0.001 0.001 0.001"/>
     <mesh name="top_power_1" file="car/top_power_1.stl" scale="0.001 0.001 0.001"/>
     <mesh name="top_power_2" file="car/top_power_2.stl" scale="0.001 0.001 0.001"/>
-    <mesh name="top_wing_0" file="car/top_wing_0.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="rear_wing_planes" file="car/rear_wing_planes.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="rear_wing_endplates" file="car/rear_wing_endplates.stl" scale="0.001 0.001 0.001"/>
+    <mesh name="rear_wing_logo" file="car/rear_wing_logo.stl" scale="0.001 0.001 0.001"/>
     <mesh name="top_vesc_0" file="car/top_vesc_0.stl" scale="0.001 0.001 0.001"/>
     <mesh name="top_vesc_1" file="car/top_vesc_1.stl" scale="0.001 0.001 0.001"/>
     <mesh name="top_vesc_2" file="car/top_vesc_2.stl" scale="0.001 0.001 0.001"/>
@@ -104,7 +112,7 @@
     <!-- Scene builders replace this spawn with the selected track spawn. -->
     <body name="chassis" pos="0 0 0.053" quat="1 0 0 0">
       <freejoint name="chassis_free"/>
-      <inertial pos="0.011057 -0.00187111 0.0305758" mass="2.99474" fullinertia="0.0121504 0.0385709 0.0347916 -0.000103213 -0.00125847 -0.000312923"/>
+      <inertial pos="0.000293484 -0.00192664 0.0267891" mass="2.90843" fullinertia="0.0102802 0.0410132 0.0388293 -4.31143e-05 0.00292802 -0.000291704"/>
 
       <camera name="third_person" mode="fixed" pos="-1.3758 0 0.6879"
               xyaxes="0 -1 0 0.374 0 0.919"/>
@@ -157,7 +165,10 @@
       <geom class="vehicle_visual" type="mesh" mesh="top_power_0" pos="-0.1625 -0 -0.048" rgba="0.8 0.12 0.12 1"/>
       <geom class="vehicle_visual" type="mesh" mesh="top_power_1" pos="-0.1625 -0 -0.048" rgba="0.18 0.18 0.18 1"/>
       <geom class="vehicle_visual" type="mesh" mesh="top_power_2" pos="-0.1625 -0 -0.048" rgba="0.1 0.18 0.45 1"/>
-      <geom class="vehicle_visual" type="mesh" mesh="top_wing_0" pos="-0.1625 -0 -0.048" rgba="0.55 0.57 0.6 1"/>
+      <geom class="vehicle_visual" type="mesh" mesh="rear_wing_planes" pos="-0.1625 -0 -0.048" rgba="0.08 0.08 0.09 1"/>
+      <geom class="vehicle_visual" type="mesh" mesh="rear_wing_endplates" pos="-0.1625 -0 -0.048" rgba="0.78 0.08 0.1 1"/>
+      <!-- RoboRacer wordmark, laser-etched (frosted white) on each endplate's outer face. -->
+      <geom class="vehicle_visual" type="mesh" mesh="rear_wing_logo" pos="-0.1625 -0 -0.048" rgba="0.95 0.95 0.97 1"/>
       <geom class="vehicle_visual" type="mesh" mesh="top_vesc_0" pos="-0.1625 -0 -0.048" rgba="0.8 0.6 0.2 1"/>
       <geom class="vehicle_visual" type="mesh" mesh="top_vesc_1" pos="-0.1625 -0 -0.048" rgba="0.08 0.08 0.08 1"/>
       <geom class="vehicle_visual" type="mesh" mesh="top_vesc_2" pos="-0.1625 -0 -0.048" rgba="0.75 0.75 0.78 1"/>

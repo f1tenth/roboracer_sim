@@ -1,7 +1,9 @@
 import * as THREE from "three";
 
+import { terrainHit } from "./ground";
 import type { ReplayAPI } from "./api";
 import type { FrictionTool } from "./friction";
+import type { PropTool } from "./proppanel";
 import { threeToMujoco, type PathLayerHost } from "./pathlayer";
 
 /**
@@ -73,7 +75,7 @@ export class EraseLayer {
       -((event.clientY - rect.top) / rect.height) * 2 + 1,
     );
     this.raycaster.setFromCamera(this.pointer, this.host.camera);
-    return this.raycaster.intersectObject(terrain, true)[0]?.point.clone() ?? null;
+    return terrainHit(terrain, this.raycaster.ray);
   }
 
   private stamp(point: THREE.Vector3): void {
@@ -134,7 +136,7 @@ export interface EraseToolElements {
   status: HTMLElement;
 }
 
-/** The map editor's second mode: friction zones (tabs and their sections). */
+/** The map editor's other modes: friction zones and props (tabs and their sections). */
 export interface MapEditModes {
   title: HTMLElement;
   eraseTab: HTMLButtonElement;
@@ -142,9 +144,18 @@ export interface MapEditModes {
   eraseSection: HTMLElement;
   frictionSection: HTMLElement;
   friction: FrictionTool;
+  propsTab?: HTMLButtonElement;
+  propsSection?: HTMLElement;
+  props?: PropTool;
 }
 
-export type MapEditMode = "erase" | "friction";
+export type MapEditMode = "erase" | "friction" | "props";
+
+const MODE_TITLES: Record<MapEditMode, string> = {
+  erase: "Erase bumps",
+  friction: "Friction zones",
+  props: "Custom assets",
+};
 
 /** Scene operations the erase tool needs (implemented by `ReplayScene`). */
 export interface EraseScene {
@@ -171,6 +182,7 @@ export class EraseTool {
   ) {
     modes?.eraseTab.addEventListener("click", () => this.setMode("erase"));
     modes?.frictionTab.addEventListener("click", () => this.setMode("friction"));
+    modes?.propsTab?.addEventListener("click", () => this.setMode("props"));
     elements.open.addEventListener("click", () => this.open());
     elements.close.addEventListener("click", () => this.close());
     elements.undo.addEventListener("click", () => this.layer?.undo());
@@ -181,7 +193,13 @@ export class EraseTool {
   }
 
   get active(): boolean {
-    return this.layer !== null || this.modes?.friction.active === true;
+    return this.layer !== null || this.modes?.friction.active === true
+      || this.modes?.props?.active === true;
+  }
+
+  /** The Assets tab is open (its keys and clicks belong to the prop editor). */
+  get editingProps(): boolean {
+    return this.isOpen && this.mode === "props";
   }
 
   get isOpen(): boolean {
@@ -191,6 +209,7 @@ export class EraseTool {
   /** Remove the last mark or zone (Ctrl+Z). */
   undo(): void {
     if (this.mode === "friction") this.modes?.friction.undo();
+    else if (this.mode === "props") this.modes?.props?.undo();
     else this.layer?.undo();
   }
 
@@ -198,24 +217,30 @@ export class EraseTool {
   setMode(mode: MapEditMode): void {
     const modes = this.modes;
     if (!modes) return;
+    // Erasing and friction rewrite a custom map's bundle; props go on any map.
+    if (!this.custom && mode !== "props" && modes.props) mode = "props";
     this.mode = mode;
-    const friction = mode === "friction";
-    modes.eraseTab.classList.toggle("active", !friction);
-    modes.frictionTab.classList.toggle("active", friction);
-    modes.eraseTab.setAttribute("aria-selected", String(!friction));
-    modes.frictionTab.setAttribute("aria-selected", String(friction));
-    modes.eraseSection.hidden = friction;
-    modes.frictionSection.hidden = !friction;
-    modes.title.textContent = friction ? "Friction zones" : "Erase bumps";
+    const tabs: [MapEditMode, HTMLButtonElement | undefined, HTMLElement | undefined][] = [
+      ["erase", modes.eraseTab, modes.eraseSection],
+      ["friction", modes.frictionTab, modes.frictionSection],
+      ["props", modes.propsTab, modes.propsSection],
+    ];
+    for (const [name, tab, section] of tabs) {
+      tab?.classList.toggle("active", name === mode);
+      tab?.setAttribute("aria-selected", String(name === mode));
+      if (section) section.hidden = name !== mode;
+    }
+    modes.title.textContent = MODE_TITLES[mode];
     if (!this.isOpen) return;
-    if (friction) {
+    if (mode !== "erase") {
       this.scene.stopErase();
       this.layer = null;
-      void modes.friction.start(this.trackID);
-    } else {
-      modes.friction.stop();
-      this.startErasing();
     }
+    if (mode !== "friction") modes.friction.stop();
+    if (mode !== "props") modes.props?.stop();
+    if (mode === "friction") void modes.friction.start(this.trackID);
+    else if (mode === "props") void modes.props?.start(this.trackID);
+    else this.startErasing();
   }
 
   /** The map (re)loaded its ground: bring the open mode's layer back onto it. */
@@ -223,12 +248,28 @@ export class EraseTool {
     if (this.isOpen) this.setMode(this.mode);
   }
 
-  /** Offer the tool only on custom maps of a server that accepts edits. */
-  setTrack(trackID: string, editable: boolean): void {
+  /**
+   * Offer the editor on a server that accepts edits: props on any map, and
+   * erasing and friction zones on custom maps (`custom`) too.
+   */
+  setTrack(trackID: string, editable: boolean, custom = editable): void {
+    const changed = trackID !== this.trackID;
     this.trackID = trackID;
-    this.elements.open.hidden = !editable;
-    if (!editable) this.close();
+    this.custom = custom;
+    const canEdit = editable && (custom || this.modes?.props !== undefined);
+    this.elements.open.hidden = !canEdit;
+    const modes = this.modes;
+    if (modes) {
+      for (const tab of [modes.eraseTab, modes.frictionTab]) {
+        tab.disabled = !custom;
+        tab.title = custom ? "" : "Only on custom maps (imported with + Add Custom Map)";
+      }
+    }
+    if (!canEdit) this.close();
+    else if (changed && this.isOpen) this.setMode(this.mode);
   }
+
+  private custom = true;
 
   open(): void {
     if (this.modes) {
@@ -253,6 +294,7 @@ export class EraseTool {
   close(): void {
     this.scene.stopErase();
     this.modes?.friction.stop();
+    this.modes?.props?.stop();
     this.layer = null;
     this.elements.panel.hidden = true;
   }

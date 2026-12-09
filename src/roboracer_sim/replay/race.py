@@ -30,18 +30,18 @@ __all__ = ["AGENT_COLOURS", "AGENT_FIELDS", "Agent", "RaceSession", "race_frame"
 
 # Distinct, readable colours for up to twelve cars (then they repeat).
 AGENT_COLOURS = (
-    "#c6ff3d",
-    "#49d7c8",
+    "#00d1da",  # RoboRacer cyan
+    "#fc00ff",  # RoboRacer magenta
     "#ff7a45",
-    "#b78cff",
     "#ffd23f",
-    "#ff4f8b",
     "#4da3ff",
     "#7cf29c",
+    "#ff4f8b",
+    "#b78cff",
     "#ff9f1c",
     "#e0e0e0",
-    "#9a7bff",
     "#2ec4b6",
+    "#9a7bff",
 )
 
 # Per-car fields every frame carries as ``agents_<name>`` (cars first).
@@ -133,6 +133,8 @@ def _live_view(frame: dict[str, Any], focus: int) -> dict[str, Any]:
 class RaceSession(TeleopSession):
     """Live multi-agent racing: every car in one physics world, one page."""
 
+    recording_kind = "race"
+
     def __init__(
         self,
         agents: Sequence[Agent],
@@ -190,6 +192,7 @@ class RaceSession(TeleopSession):
                 minimum_speed=float(vehicle.minimum_target_speed),
                 timestep=self.timestep,
                 wheelbase=vehicle.wheelbase,
+                speed_ceiling=float(vehicle.maximum_target_speed),
             )
         # The car the page follows: its depth image and its waypoints.
         self.focus = next(
@@ -311,6 +314,7 @@ class RaceSession(TeleopSession):
             timestep=self.timestep,
             seed=self.seed,
             policy={"name": f"{self.policy_name} (live)", "agents": self.agent_info},
+            kind="race",
             config=self._config,
         )
         snapshot_track_assets(writer, self.track)

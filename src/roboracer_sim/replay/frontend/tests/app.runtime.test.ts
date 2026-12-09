@@ -101,6 +101,14 @@ vi.mock("../src/scene", () => ({
     stopErase = vi.fn();
     startFriction = vi.fn().mockReturnValue(null);
     stopFriction = vi.fn();
+    propHost = vi.fn(() => ({
+      scene: { add: vi.fn(), remove: vi.fn() },
+      camera: {},
+      canvas: document.createElement("canvas"),
+      renderer: {},
+      controls: { enabled: true },
+      terrain: () => null,
+    }));
     onGroundReady: (() => void) | null = null;
     isPreview = false;
     agents: unknown[] | null = null;

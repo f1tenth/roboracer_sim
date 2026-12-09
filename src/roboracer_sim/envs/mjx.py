@@ -216,9 +216,11 @@ class MjxRacingEnv:
             raise ValueError("MjxRacingEnv requires MJX state observations")
         self.config = config
         self.track_spec = track or (
-            load_track(config.track.track, search_paths=config.track.search_paths)
-            if config.track.search_paths
-            else load_track(config.track.track)
+            load_track(
+                config.track.track,
+                search_paths=config.track.search_paths,
+                props=config.track.props,
+            )
         )
         track_arrays = self.track_spec.to_numpy()
         authored_spawn_index = config.reset.authored_spawn_index
@@ -283,15 +285,26 @@ class MjxRacingEnv:
             track_arrays.spawn_quaternions_wxyz, dtype=jnp.float32
         )
         self._heightfield = jnp.asarray(track_arrays.heightfield_m, dtype=jnp.float32)
-        self._wall_cells = jnp.asarray(
-            wall_cells(np.asarray(track_arrays.heightfield_m), config.episode.wall_height)
-        )
+        # Placed props stand on the ground as raised cells for the wall-strike
+        # rule and the lidar (the physics has them as boxes in the scene).
+        obstacle_heights = np.asarray(track_arrays.heightfield_m, dtype=np.float32)
+        walls = wall_cells(obstacle_heights, config.episode.wall_height)
+        if self.track_spec.props:
+            from ..props.placements import prop_heights
+
+            spec = self.track_spec
+            raised = prop_heights(spec.props, obstacle_heights, spec.bounds)
+            obstacle_heights = obstacle_heights + raised
+            # A prop is a wall however low (a tyre, a kerb barrier): its
+            # footprint and the cells around it, as for any wall.
+            walls = walls | wall_cells(np.where(raised > 0, 1.0, 0.0), 0.5)
+        self._wall_cells = jnp.asarray(walls)
         self._lidar_tables = None
         if config.lidar.enabled:
             from ..lidar import build_lidar_tables
 
             self._lidar_tables = build_lidar_tables(
-                np.asarray(track_arrays.heightfield_m),
+                obstacle_heights,
                 np.asarray(track_arrays.origin_xy),
                 np.asarray(track_arrays.cell_size_xy),
                 config.lidar,

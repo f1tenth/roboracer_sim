@@ -245,9 +245,11 @@ class WarpVisionBatchEnv:
         self.config = config
         self.batch_size = config.warp_batch_size
         self.track_spec = track or (
-            load_track(config.track.track, search_paths=config.track.search_paths)
-            if config.track.search_paths
-            else load_track(config.track.track)
+            load_track(
+                config.track.track,
+                search_paths=config.track.search_paths,
+                props=config.track.props,
+            )
         )
 
         # Reuse the already-tested scalar JAX state/task helpers.  Only the

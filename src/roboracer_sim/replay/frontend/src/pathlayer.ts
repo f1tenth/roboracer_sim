@@ -1,5 +1,6 @@
 import * as THREE from "three";
 
+import { terrainHit } from "./ground";
 import { mujocoPositionToThree } from "./coordinates";
 
 /** MuJoCo Z-up [x, y, z] from a Three.js Y-up point (inverse of `mujocoPositionToThree`). */
@@ -74,7 +75,7 @@ export class PathEditLayer {
   // Not tone-mapped, so the handles stay crisp against photo terrain, and
   // drawn as overlays (see `overlayMaterial`) so splats never cover them.
   private readonly handleMaterial = overlayMaterial("#ffb84a");
-  private readonly activeMaterial = overlayMaterial("#c6ff3d");
+  private readonly activeMaterial = overlayMaterial("#00d1da");
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointer = new THREE.Vector2();
   private dragging = -1;
@@ -262,8 +263,8 @@ export class PathEditLayer {
   private groundPoint(height: number): THREE.Vector3 | null {
     const terrain = this.host.terrain();
     if (terrain) {
-      const hit = this.raycaster.intersectObject(terrain, true)[0];
-      if (hit) return hit.point.y > height + MAX_WAYPOINT_STEP ? null : hit.point.clone();
+      const hit = terrainHit(terrain, this.raycaster.ray);
+      if (hit) return hit.y > height + MAX_WAYPOINT_STEP ? null : hit;
     }
     const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -height);
     return this.raycaster.ray.intersectPlane(plane, new THREE.Vector3());
@@ -380,7 +381,7 @@ export class CheckpointEditLayer {
   private readonly group = new THREE.Group();
   private readonly bar = new THREE.BoxGeometry(1, 0.05, 0.12);
   private readonly material = overlayMaterial("#ffd23d");
-  private readonly activeMaterial = overlayMaterial("#c6ff3d");
+  private readonly activeMaterial = overlayMaterial("#00d1da");
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointer = new THREE.Vector2();
   private dragging = -1;
@@ -516,8 +517,8 @@ export class CheckpointEditLayer {
   private ground(event: MouseEvent): THREE.Vector3 | null {
     this.setPointer(event);
     const terrain = this.host.terrain();
-    const hit = terrain ? this.raycaster.intersectObject(terrain, true)[0] : undefined;
-    if (hit) return hit.point.clone();
+    const hit = terrainHit(terrain, this.raycaster.ray);
+    if (hit) return hit;
     const height = this.line[0]?.y ?? 0;
     return this.raycaster.ray.intersectPlane(
       new THREE.Plane(new THREE.Vector3(0, 1, 0), -height),

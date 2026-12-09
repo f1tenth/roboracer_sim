@@ -10,7 +10,8 @@ waypoint CSV with the speed at each point (**Record waypoints**), which the
 controller examples can follow (``run_pure_pursuit.py --path <name>``).
 
 Keys (in the browser window): W/↑ accelerate, S/↓ brake then reverse,
-A/D or ←/→ steer, Space brake hard, R restart at the start line.
+A/D or ←/→ steer, Space brake hard, R restart at the start line, −/+ top
+speed (up to 10 m/s), [/] steering sensitivity (also buttons in the live bar).
 """
 
 from __future__ import annotations
@@ -36,6 +37,15 @@ from .depth_camera import DepthCamera, DepthCameraConfig, open_depth_camera
 
 DEFAULT_PORT = 8766
 CONTROL_KEYS = ("forward", "reverse", "left", "right", "brake")
+
+
+# Live tuning ranges: top speed never below this (m/s), and the steering
+# sensitivity's bounds (× the default steering rate).
+MINIMUM_SPEED_LIMIT = 0.5
+SENSITIVITY_RANGE = (0.25, 2.0)
+# Keyboard teleop compiles the car for at least this top speed, so the page's
+# Top speed + can raise the limit above --max-speed during a drive.
+TELEOP_SPEED_CEILING = 10.0
 
 
 @dataclass
@@ -66,8 +76,37 @@ class TeleopDriver:
     # key while the car cannot keep up (uphill, against a wall, wheelspin)
     # winds the target far ahead, and the car keeps pushing after release.
     speed_lead: float = 1.0  # m/s
+    # Live tuning from the page: the top speed may rise to speed_ceiling (the
+    # most the car was compiled for; 0 means maximum_speed), and the steering
+    # sensitivity scales how fast a held key turns the wheels.
+    speed_ceiling: float = 0.0
+    steering_sensitivity: float = 1.0
     steering: float = 0.0
     target_speed: float = 0.0
+
+    def tune(self, speed_limit: Any = None, sensitivity: Any = None) -> None:
+        """Set the top speed (m/s) and steering sensitivity (×), clamped to their ranges."""
+
+        ceiling = self.speed_ceiling if self.speed_ceiling > 0 else self.maximum_speed
+        try:
+            if speed_limit is not None and math.isfinite(float(speed_limit)):
+                floor = min(MINIMUM_SPEED_LIMIT, ceiling)
+                self.maximum_speed = float(np.clip(float(speed_limit), floor, ceiling))
+            if sensitivity is not None and math.isfinite(float(sensitivity)):
+                low, high = SENSITIVITY_RANGE
+                self.steering_sensitivity = float(np.clip(float(sensitivity), low, high))
+        except (TypeError, ValueError):
+            pass
+
+    def limits(self) -> dict[str, float]:
+        """The tunable limits, for the page."""
+
+        ceiling = self.speed_ceiling if self.speed_ceiling > 0 else self.maximum_speed
+        return {
+            "speed_limit": round(self.maximum_speed, 3),
+            "speed_ceiling": round(ceiling, 3),
+            "sensitivity": round(self.steering_sensitivity, 3),
+        }
 
     def reset(self) -> None:
         self.steering = 0.0
@@ -91,7 +130,8 @@ class TeleopDriver:
         if turn:
             # Steering back through centre is as quick as letting it centre.
             reversing = self.steering * turn < 0
-            rate = self.steering_rate + (self.centring_rate if reversing else 0.0)
+            turning = self.steering_rate * self.steering_sensitivity
+            rate = turning + (self.centring_rate if reversing else 0.0)
             self.steering += turn * rate * dt
         else:
             self.steering = _toward(self.steering, 0.0, self.centring_rate * dt)
@@ -272,6 +312,8 @@ class _Shared:
     achieved: float = 0.0
     # Races: the car the page follows (None: unchanged).
     focus: int | None = None
+    # The page saved new props and asked the sim to rebuild with them.
+    reload_props: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     @property
@@ -288,6 +330,9 @@ class TeleopSession:
     :func:`roboracer_sim.training.evaluate_policy` with ``policy_uses_state``.
     Pass the policy's own ``env`` so the car and task match its runs.
     """
+
+    # What a saved recording is called (its run ID starts with this).
+    recording_kind = "drive"
 
     def __init__(
         self,
@@ -335,10 +380,12 @@ class TeleopSession:
         else:
             vehicle = VehicleConfig(
                 minimum_target_speed=minimum_speed,
-                maximum_target_speed=maximum_speed,
+                maximum_target_speed=max(maximum_speed, TELEOP_SPEED_CEILING),
                 spawn_xy_noise=0.0,
                 spawn_yaw_noise=0.0,
             )
+        # Built here from a track (not handed an env): it can be rebuilt with new props.
+        self._rebuildable = env is None
         self.policy = policy
         self.policy_name = policy_name if policy is not None else "keyboard teleop"
         self.mode = "policy" if policy is not None else "teleop"
@@ -370,6 +417,7 @@ class TeleopSession:
             minimum_speed=minimum_speed,
             timestep=self.timestep,
             wheelbase=vehicle.wheelbase if steering_assist else 0.0,
+            speed_ceiling=float(vehicle.maximum_target_speed),
         )
         self.speed = 0.0
         self.replay_root = Path(replay_root)
@@ -452,6 +500,7 @@ class TeleopSession:
             timestep=self.timestep,
             seed=self.seed,
             policy={"name": f"{self.policy_name} (live)"},
+            kind="teleop" if self.policy is None else "live",
             config=self._config,
         )
         snapshot_track_assets(writer, self.track)
@@ -462,6 +511,48 @@ class TeleopSession:
         self._live_assets = stored.path / "assets"
         with self.shared.lock:
             self.shared.frames.append((0, 0, frame_json(self._frame0)))
+
+    def request_props_reload(self, track_id: str) -> dict[str, Any]:
+        """Ask the physics thread to rebuild with ``track_id``'s saved props."""
+
+        if not getattr(self, "_rebuildable", False) or track_id != self.track.track_id:
+            return {
+                "status": "next_launch",
+                "detail": "Saved. Props are solid the next time this map is loaded.",
+            }
+        with self.shared.lock:
+            self.shared.reload_props = True
+        return {"status": "rebuilding", "detail": "Rebuilding the physics with your props…"}
+
+    def _reload_props(self) -> None:
+        """Rebuild the environment so the saved props are solid, then republish the run.
+
+        The page follows: frames from the new live run make it reload onto it.
+        """
+
+        from .. import make
+
+        self._event("props_rebuilding")
+        for finish in (self._finish_recording, self._finish_waypoints):
+            try:
+                finish("props")
+            except Exception as error:  # a failed save must not stop the sim
+                self._event("error", command="save", reason=str(error))
+        if self._depth_camera is not None:
+            self._depth_camera.close()
+            self._depth_camera = None
+        self.env = make(self.env.config)  # reloads the map, with its props
+        self.track = self.env.track_spec
+        self._reset = self._jax.jit(self.env.reset)
+        self._reset_at = self._jax.jit(self.env.reset_at)
+        self._step = self._jax.jit(self.env.step)
+        self.driver.reset()
+        self.speed = 0.0
+        self._index = 0
+        with self.shared.lock:
+            self.shared.segment += 1
+        self.prepare()
+        self._event("props_applied", count=len(self.track.props))
 
     def _event(self, event: str, /, **details: Any) -> None:
         with self.shared.lock:
@@ -483,6 +574,7 @@ class TeleopSession:
             seed=self.seed,
             policy={"name": self.policy_name},
             config=self._config,
+            kind=self.recording_kind,
         )
         writer.append(frame)
         self._writer = writer
@@ -672,6 +764,12 @@ class TeleopSession:
                 place, self.shared.place = self.shared.place, None
                 commands, self.shared.commands = self.shared.commands, []
                 rate, paused = self.shared.rate, self.shared.paused
+                reload_props, self.shared.reload_props = self.shared.reload_props, False
+            if reload_props:
+                self._reload_props()
+                frame = self._frame0
+                deadline = time.perf_counter()
+                history.clear()
             if restart:
                 self._restart("restarted")
                 frame = self._frame0
@@ -802,17 +900,26 @@ def parse_rate(value: Any) -> float:
     return rate
 
 
-def create_live_app(session: TeleopSession) -> Any:
-    """The replay viewer plus the live WebSocket for ``session``."""
+def create_live_app(session: TeleopSession, *, allow_edits: bool = False) -> Any:
+    """The replay viewer plus the live WebSocket for ``session``.
+
+    With ``allow_edits`` (a server on this machine only), the page may edit
+    maps and place props; keyboard teleop can then rebuild its physics with
+    newly placed props on request.
+    """
 
     from fastapi import WebSocket, WebSocketDisconnect
 
     from .server import create_app
 
-    app = create_app(session._live_root)
+    rebuild = None
+    if session.mode == "teleop":
+        rebuild = getattr(session, "request_props_reload", None)
+    app = create_app(session._live_root, allow_imports=allow_edits, on_props_applied=rebuild)
 
     @app.get("/api/live")
     async def live_info() -> dict[str, Any]:
+        driver = getattr(session, "driver", None)
         with session.shared.lock:
             recording, waypoints = session.shared.recording, session.shared.waypoints
         with session.shared.lock:
@@ -826,7 +933,8 @@ def create_live_app(session: TeleopSession) -> Any:
             "paused": paused,
             "track_id": session.track.track_id,
             "timestep": session.timestep,
-            "maximum_speed": session.driver.maximum_speed,
+            "maximum_speed": driver.maximum_speed if driver is not None else None,
+            "limits": driver.limits() if driver is not None else None,
             "recording": recording,
             "waypoints": waypoints,
             "replay_root": str(session.replay_root),
@@ -836,6 +944,9 @@ def create_live_app(session: TeleopSession) -> Any:
     async def drive(socket: WebSocket) -> None:
         await socket.accept()
         tab = id(socket)
+        # The newest limits change this tab sent: frames echo it, so the page can
+        # tell frames sent before the sim saw the change from those after.
+        tune_ack = {"seq": 0}
         with session.shared.lock:
             # Notices from before this tab opened are not news to it.
             seen_event = session.shared.event_count
@@ -861,6 +972,10 @@ def create_live_app(session: TeleopSession) -> Any:
                         "paused": session.shared.paused,
                         "achieved": round(session.shared.achieved, 3),
                     }
+                    driver = getattr(session, "driver", None)
+                    if driver is not None:
+                        state["limits"] = driver.limits()
+                        state["tune_ack"] = tune_ack["seq"]
                 for event in events:
                     await socket.send_json(event)
                 # Every frame, in order: the page plays them back on the
@@ -907,6 +1022,12 @@ def create_live_app(session: TeleopSession) -> Any:
                             pass
                     if isinstance(data.get("pause"), bool):
                         session.shared.paused = data["pause"]
+                    tune = data.get("tune")
+                    driver = getattr(session, "driver", None)
+                    if isinstance(tune, dict) and driver is not None:
+                        driver.tune(tune.get("speed_limit"), tune.get("sensitivity"))
+                        if isinstance(tune.get("seq"), int):
+                            tune_ack["seq"] = tune["seq"]
                     command = data.get("command")
                     if command in COMMANDS:
                         session.shared.commands.append(command)
@@ -962,12 +1083,17 @@ def main(argv: list[str] | None = None) -> None:
         prog="roboracer-teleop",
         description="Drive the car live from the keyboard in the web viewer",
         epilog="Keys: W/↑ accelerate, S/↓ brake/reverse, A/D or ←/→ steer, "
-        "Space brake hard, R restart.",
+        "Space brake hard, R restart, -/+ top speed, [/] steering sensitivity.",
     )
     parser.add_argument(
         "--track", default="flat_debug", help="track ID or bundle folder (default flat_debug)"
     )
-    parser.add_argument("--max-speed", type=float, default=5.0, help="top speed in m/s")
+    parser.add_argument(
+        "--max-speed",
+        type=float,
+        default=5.0,
+        help="starting top speed in m/s (Top speed −/+ in the live bar change it)",
+    )
     parser.add_argument(
         "--reverse-speed", type=float, default=2.0, help="top reverse speed in m/s"
     )
@@ -1086,12 +1212,14 @@ def serve_live(
     elif session.mode == "race":
         how = (
             "Click the 3-D view, then drive your car: W/↑ accelerate, S/↓ brake/reverse, "
-            "A/D or ←/→ steer, Space brake, R restart; pause and speed are in the page."
+            "A/D or ←/→ steer, Space brake, R restart, −/+ top speed, [/] steering "
+            "sensitivity; pause and sim speed are in the page."
         )
     else:
         how = (
             "Click the 3-D view, then drive: W/↑ accelerate, S/↓ brake/reverse, "
-            "A/D or ←/→ steer, Space brake, R restart."
+            "A/D or ←/→ steer, Space brake, R restart, −/+ top speed, [/] steering "
+            "sensitivity."
         )
     print(
         f"\nLive {session.policy_name} on {session.track.track_id}: {url}\n"
@@ -1102,7 +1230,9 @@ def serve_live(
     if open_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
-        app = create_live_app(session)
+        from .imports import LOOPBACK_HOSTS
+
+        app = create_live_app(session, allow_edits=host in LOOPBACK_HOSTS)
         uvicorn.run(app, host=host, port=port, log_level="warning")
     finally:
         session.stop()

@@ -466,6 +466,7 @@ def evaluate_policy(
                 timestep=float(getattr(env, "control_timestep", 0.02)),
                 seed=seed,
                 policy=policy_manifest,
+                kind="eval",
                 config={
                     "environment": _jsonable(getattr(env, "config", {})),
                     "reward_component_names": list(REWARD_COMPONENT_NAMES),

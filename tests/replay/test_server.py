@@ -134,7 +134,7 @@ def test_download_is_self_contained_zip_and_static_app_is_served(tmp_path):
         }
     index = client.get("/")
     assert index.status_code == 200
-    assert "RoboRacer Replay" in index.text
+    assert "RoboRacer Sim" in index.text
     built_assets = re.findall(r'(?:src|href)="(/static/assets/[^"]+)"', index.text)
     # The locale-safe bootstrap dynamically imports the heavier application,
     # so Vite needs only one direct hashed entry in index.html.

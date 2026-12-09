@@ -103,6 +103,7 @@ def create_app(
     allow_imports: bool = False,
     track_root: str | os.PathLike[str] | None = None,
     path_root: str | os.PathLike[str] | None = None,
+    on_props_applied: Any = None,
 ) -> Any:
     """Create the replay application.
 
@@ -124,7 +125,7 @@ def create_app(
 
     replay_store = store or RolloutStore(root)
     app = FastAPI(
-        title="RoboRacer Replay",
+        title="RoboRacer Sim",
         version="1.0.0",
         docs_url="/api/docs",
         redoc_url=None,
@@ -466,6 +467,119 @@ def create_app(
 
     save_track_path.__annotations__["request"] = Request
     app.post("/api/tracks/{track_id}/paths")(save_track_path)
+
+    # -- trackside props: any map, saved beside (not inside) its bundle ------
+    from ..props import (
+        CAR_CLEARANCE,
+        PROP_TYPES,
+        catalog_json,
+        load_placements,
+        parse_placements,
+        save_placements,
+        spawn_conflicts,
+    )
+
+    props_assets = (Path(__file__).resolve().parent.parent / "props" / "assets").resolve()
+    track_grounds: dict[str, Any] = {}
+
+    def track_ground(track_id: str) -> Any:
+        """(heights, bounds, spawn xy) of a map for keep-clear checks, or None."""
+
+        if track_id not in track_grounds:
+            try:
+                from ..tracks import load_track
+
+                track = load_track(track_id, props=False)
+                track_grounds[track_id] = (
+                    np.asarray(track.heightfield_m),
+                    track.bounds,
+                    [(float(sp.position[0]), float(sp.position[1])) for sp in track.spawns],
+                )
+            except Exception:  # an unknown or unreadable map: nothing to keep clear
+                track_grounds[track_id] = None
+        return track_grounds[track_id]
+
+    @app.get("/api/props/catalog")
+    async def props_catalog() -> dict[str, Any]:
+        return {**catalog_json(), "live_apply": on_props_applied is not None}
+
+    @app.get("/api/props/assets/{name}")
+    async def props_asset(name: str) -> Any:
+        """A prop's mesh (``<id>.glb``) or its library thumbnail (``<id>.png``)."""
+
+        prop_id, _, suffix = name.rpartition(".")
+        media = {"glb": "model/gltf-binary", "png": "image/png"}.get(suffix)
+        path = props_assets / f"{prop_id}.{suffix}"
+        if prop_id not in PROP_TYPES or media is None or not path.is_file():
+            raise not_found("prop asset", name)
+        return StreamingResponse(
+            _stream_path(path),
+            media_type=media,
+            headers={
+                "Cache-Control": "public, max-age=3600",
+                "Content-Length": str(path.stat().st_size),
+            },
+        )
+
+    @app.get("/api/tracks/{track_id}/props")
+    async def track_props(track_id: str) -> dict[str, Any]:
+        from starlette.concurrency import run_in_threadpool
+
+        try:
+            placements = load_placements(track_id)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+        ground = await run_in_threadpool(track_ground, track_id)
+        return {
+            "track_id": track_id,
+            "props": [placement.as_json() for placement in placements],
+            "editable": jobs is not None,
+            # Spawn spots props must keep clear of, so no car starts inside one.
+            "keep_clear": [
+                {"x": x, "y": y, "radius": CAR_CLEARANCE}
+                for x, y in (ground[2] if ground else [])
+            ],
+        }
+
+    async def save_track_props(track_id: str, request: Any) -> dict[str, Any]:
+        """Replace a map's props (local servers only)."""
+
+        if jobs is None:
+            raise HTTPException(
+                status_code=403, detail="editing props is disabled on this server"
+            )
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(status_code=422, detail="expected a JSON body") from None
+        from starlette.concurrency import run_in_threadpool
+
+        try:
+            placements = parse_placements(body)
+            ground = await run_in_threadpool(track_ground, track_id)
+            if ground is not None:
+                blocked = spawn_conflicts(placements, ground[2], ground[0], ground[1])
+                if blocked:
+                    name = PROP_TYPES[placements[blocked[0]].type].name
+                    raise ValueError(
+                        f"the {name.lower()} sits where a car starts; move it clear of the "
+                        "start grid"
+                    )
+            placements = save_placements(track_id, body)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from None
+        return {"track_id": track_id, "props": [p.as_json() for p in placements]}
+
+    save_track_props.__annotations__["request"] = Request
+    app.put("/api/tracks/{track_id}/props")(save_track_props)
+
+    @app.post("/api/tracks/{track_id}/props/apply")
+    async def apply_track_props(track_id: str) -> dict[str, Any]:
+        """Rebuild the live sim's physics with the saved props (live teleop only)."""
+
+        if jobs is None or on_props_applied is None:
+            raise HTTPException(status_code=409, detail="no live sim to apply props to")
+        return dict(on_props_applied(track_id))
 
     @app.get("/api/maps/import/{job_id}")
     async def import_status(job_id: str) -> dict[str, Any]:

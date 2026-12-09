@@ -1,5 +1,6 @@
 import * as THREE from "three";
 
+import { terrainHit } from "./ground";
 import { applyMujocoPose } from "./coordinates";
 import { threeToMujoco, type PathLayerHost } from "./pathlayer";
 
@@ -9,7 +10,7 @@ const HOVER = 0.12;
 const MIN_DRAG = 0.05;
 /** Heading arrow shown while dragging: shortest length (m) and colour. */
 const ARROW_LENGTH = 0.6;
-const ARROW_COLOR = 0xc6ff3d;
+const ARROW_COLOR = 0x00d1da;
 
 export interface PlacementHost extends PathLayerHost {
   /** The car model: double-click it to pick it up; it hovers while placing. */
@@ -144,7 +145,7 @@ export class CarPlacer {
     const terrain = this.host.terrain();
     if (!terrain) return null;
     this.setPointer(event);
-    return this.raycaster.intersectObject(terrain, true)[0]?.point.clone() ?? null;
+    return terrainHit(terrain, this.raycaster.ray);
   }
 
   /** Float the car over `point` (three.js), facing `yaw`. */

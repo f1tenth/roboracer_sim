@@ -428,6 +428,32 @@ def _fragment_children(fragment: str, expected_container: str) -> list[ET.Elemen
     return [copy.deepcopy(child) for child in children]
 
 
+def _prop_geoms_xml(track: Any) -> str:
+    """Static collision boxes for the track's placed props (none without props).
+
+    Each box only pairs with the car's colliders (contype 1, conaffinity 0:
+    world geoms never collide with each other or the terrain), so a prop costs
+    a few box contacts per car, not a mesh.
+    """
+
+    placements = getattr(track, "props", ())
+    if not placements:
+        return ""
+    from .props.placements import world_boxes
+
+    geoms = []
+    boxes = world_boxes(placements, np.asarray(track.heightfield_m), track.bounds)
+    for index, box in enumerate(boxes):
+        quaternion = (math.cos(box.yaw / 2), 0.0, 0.0, math.sin(box.yaw / 2))
+        geoms.append(
+            f'<geom name="prop_{index}" type="box" size="{_format_numbers(box.half)}" '
+            f'pos="{_format_numbers(box.centre)}" quat="{_format_numbers(quaternion)}" '
+            'contype="1" conaffinity="0" group="3" friction="0.9 0.005 0.0001" '
+            'rgba="0.55 0.57 0.62 1"/>'
+        )
+    return "".join(geoms)
+
+
 DEFAULT_TERRAIN_WORLDBODY = """
 <geom name="terrain" type="plane" size="50 50 0.1"
       friction="1.2 0.01 0.0001" rgba="0.22 0.28 0.20 1"/>
@@ -493,6 +519,7 @@ def build_scene_xml(
             f'pos="{_format_numbers(terrain_position)}" '
             f'friction="{terrain_friction:.12g} 0.001 0.0001" group="3"/>'
         )
+        terrain_worldbody_xml += _prop_geoms_xml(track)
         if hasattr(track, "mujoco_visual_obj_bytes"):
             terrain_worldbody_xml += (
                 '<geom name="terrain_visual" type="mesh" mesh="track_visual_mesh" '
@@ -589,6 +616,13 @@ def build_scene_xml(
         "numeric",
         {"name": "control_timestep", "data": f"{config.control_timestep:.12g}"},
     )
+    if getattr(track, "props", ()):
+        # MJX tests every prop box against every car collider each substep.
+        # Its broad phase keeps only the nearest pairs of each kind (by
+        # bounding sphere), so many props cost about as much as a few. Eight
+        # covers a car touching several props at once; the terrain heightfield
+        # is never culled.
+        ET.SubElement(custom, "numeric", {"name": "max_geom_pairs", "data": "8"})
 
     asset = ET.SubElement(root, "asset")
     template_asset = template_root.find("asset")

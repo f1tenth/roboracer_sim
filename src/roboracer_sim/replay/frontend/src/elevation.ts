@@ -24,11 +24,11 @@ export interface Lookahead {
 }
 
 const COLORS = {
-  acid: "#c6ff3d",
-  cyan: "#49d7c8",
-  ink: "#edf2eb",
-  muted: "#6f7c73",
-  grid: "rgba(106, 121, 110, 0.18)",
+  cyan: "#00d1da",
+  magenta: "#fc00ff",
+  ink: "#f3f4f8",
+  muted: "#6f7491",
+  grid: "rgba(110, 116, 160, 0.18)",
 };
 
 /** Build a closed-loop profile from MuJoCo `[x, y, z]` reference points. */
@@ -276,15 +276,15 @@ export class ElevationProfile {
     };
 
     const gradient = context.createLinearGradient(0, top, 0, top + plotHeight);
-    gradient.addColorStop(0, "rgba(198, 255, 61, 0.22)");
-    gradient.addColorStop(1, "rgba(198, 255, 61, 0.02)");
+    gradient.addColorStop(0, "rgba(0, 209, 218, 0.22)");
+    gradient.addColorStop(1, "rgba(0, 209, 218, 0.02)");
     fillDown(0, profile.length, gradient);
 
     if (this.position !== null) {
       const ahead = lookaheadDistance(profile);
       const end = this.position + ahead;
       const paint = (from: number, to: number) => {
-        fillDown(from, to, "rgba(73, 215, 200, 0.28)");
+        fillDown(from, to, "rgba(252, 0, 255, 0.26)");
         trace(from, to);
         context.strokeStyle = COLORS.cyan;
         context.lineWidth = 2;
@@ -298,7 +298,7 @@ export class ElevationProfile {
     }
 
     trace(0, profile.length);
-    context.strokeStyle = COLORS.acid;
+    context.strokeStyle = COLORS.cyan;
     context.lineWidth = 1.4;
     context.stroke();
 
@@ -317,7 +317,7 @@ export class ElevationProfile {
     if (this.position !== null) {
       const x = toX(this.position);
       const y = toY(this.carHeight ?? heightAt(profile, this.position));
-      context.strokeStyle = "rgba(237, 242, 235, 0.55)";
+      context.strokeStyle = "rgba(243, 244, 248, 0.55)";
       context.lineWidth = 1;
       context.setLineDash([2, 3]);
       context.beginPath();
@@ -326,7 +326,7 @@ export class ElevationProfile {
       context.stroke();
       context.setLineDash([]);
       context.fillStyle = COLORS.ink;
-      context.strokeStyle = "#0c100d";
+      context.strokeStyle = "#0b0c14";
       context.lineWidth = 2;
       context.beginPath();
       context.arc(x, y, 4, 0, Math.PI * 2);

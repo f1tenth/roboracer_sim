@@ -391,3 +391,20 @@ def test_prune_keeps_newest_runs_per_track_and_defaults_to_dry_run(
     assert not [path for path in tmp_path.iterdir() if path.name.startswith(".deleting-")]
     with pytest.raises(ValueError):
         store.prune(keep_per_track=-1)
+
+
+def test_new_runs_get_readable_ids(tmp_path: Path) -> None:
+    from datetime import datetime
+
+    from roboracer_sim.replay.store import make_run_id
+
+    when = datetime(2026, 12, 8, 20, 31, 41).astimezone()
+    first = make_run_id("teleop", "pumptrack_3_groundnew", tmp_path, when)
+    assert first == "teleop-pumptrack_3_groundnew-20261208-203141"
+    (tmp_path / first).mkdir()
+    # Another run started in the same second gets a suffix, not a clash.
+    assert make_run_id("teleop", "pumptrack_3_groundnew", tmp_path, when) == f"{first}-2"
+    assert make_run_id("bogus", "my map/v2", None, when) == "run-my_map_v2-20261208-203141"
+    writer = RolloutWriter(tmp_path, track_id="oval", timestep=0.02, kind="race")
+    assert writer.run_id.startswith("race-oval-")
+    writer.abort()

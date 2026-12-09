@@ -30,8 +30,8 @@ def test_generated_vehicle_compiles_and_resolves_all_stable_names() -> None:
     assert len(set(ids.wheel_joints)) == 4
     assert len(set(ids.wheel_collision_geoms)) == 4
     # The RoboRacer car v2: 2.99 kg sprung, 3.63 kg in all.
-    assert model.body_mass[ids.chassis_body] == pytest.approx(2.99474)
-    assert 3.6 < float(np.sum(model.body_mass)) < 3.7
+    assert model.body_mass[ids.chassis_body] == pytest.approx(2.90843)
+    assert 3.5 < float(np.sum(model.body_mass)) < 3.6
 
 
 def test_collision_proxies_and_visual_wheels_have_backend_safe_types() -> None:

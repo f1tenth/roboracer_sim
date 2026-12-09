@@ -8,9 +8,18 @@ import { RaceEngineer } from "./engineer";
 import { EraseTool } from "./erase";
 import { FrictionTool } from "./friction";
 import { drawScan, lidarLayout, type LidarLayout } from "./lidar";
-import { LiveDrive, type LiveEvent, type LiveRate } from "./live";
+import {
+  LiveDrive,
+  type LiveEvent,
+  type LiveLimits,
+  type LiveRate,
+  SENSITIVITY_RANGE,
+  type TuneKind,
+} from "./live";
 import { MapImportDialog } from "./mapimport";
 import { PathEditor } from "./patheditor";
+import { PropTool } from "./proppanel";
+import { PropLayer, PropLibrary } from "./props";
 import { latestPerTrack } from "./runs";
 import { ReplayPlayer } from "./player";
 import { ReplayScene } from "./scene";
@@ -18,11 +27,13 @@ import type {
   FrameValue,
   PlayerFrameDetail,
   PlayerStateDetail,
+  PropPlacement,
   ReplayFrame,
   RolloutManifest,
   RolloutSummary,
   RunDiscovery,
 } from "./types";
+import { runTitle } from "./runtitle";
 
 function required<T extends HTMLElement>(id: string): T {
   const element = document.getElementById(id);
@@ -468,12 +479,52 @@ const pathEditor = new PathEditor(
 );
 // Double-click the centre line to edit it.
 scene.onReferenceDoubleClick = () => {
+  if (eraseTool.editingProps) return; // double-clicks there place props
   if (player.manifest) pathEditor.open(player.manifest.track.id);
 };
 player.addEventListener("loaded", () => pathEditor.close());
 
 // Custom maps (editable on a local server) by track ID.
 let customMapIDs = new Set<string>();
+// The server accepts edits (map imports, custom map edits, props).
+let editsAllowed = false;
+// Trackside props: shown on every map, placed in the map editor's Assets tab.
+const propLibrary = new PropLibrary(api);
+const propLayer = new PropLayer(scene.propHost(), propLibrary);
+const propTool = new PropTool(api, () => scene.propHost(), propLayer, {
+  grid: required<HTMLElement>("props-grid"),
+  size: required<HTMLInputElement>("props-size"),
+  sizeValue: required<HTMLElement>("props-size-value"),
+  selected: required<HTMLElement>("props-selected"),
+  selectedName: required<HTMLElement>("props-selected-name"),
+  yaw: required<HTMLInputElement>("props-yaw"),
+  yawValue: required<HTMLElement>("props-yaw-value"),
+  scale: required<HTMLInputElement>("props-scale"),
+  scaleValue: required<HTMLElement>("props-scale-value"),
+  duplicate: required<HTMLButtonElement>("props-duplicate"),
+  remove: required<HTMLButtonElement>("props-delete"),
+  count: required<HTMLElement>("props-count"),
+  status: required<HTMLElement>("props-status"),
+  clear: required<HTMLButtonElement>("props-clear"),
+  apply: required<HTMLButtonElement>("props-apply"),
+});
+let propsTrack = "";
+async function showProps(trackID: string): Promise<void> {
+  propsTrack = trackID;
+  let placements: PropPlacement[] = [];
+  let keepClear: { x: number; y: number; radius: number }[] = [];
+  try {
+    const shown = trackID ? await api.trackProps(trackID) : null;
+    placements = shown?.props ?? [];
+    keepClear = shown?.keep_clear ?? [];
+  } catch {
+    placements = [];
+  }
+  if (propsTrack !== trackID) return;
+  propLayer.keepClear = keepClear;
+  await propLayer.set(placements);
+  propTool.loaded(placements);
+}
 const showEditedMap = (runID: string): void => {
   history.replaceState(null, "", `?run=${encodeURIComponent(runID)}`);
   void refreshRuns();
@@ -520,10 +571,16 @@ const eraseTool = new EraseTool(
     eraseSection: required<HTMLElement>("erase-section"),
     frictionSection: required<HTMLElement>("friction-section"),
     friction: frictionTool,
+    propsTab: required<HTMLButtonElement>("map-edit-tab-props"),
+    propsSection: required<HTMLElement>("props-section"),
+    props: propTool,
   },
 );
 // A reloaded map (after saving an edit, say) brings the open editor back onto it.
-scene.onGroundReady = () => eraseTool.groundReady();
+scene.onGroundReady = () => {
+  propLayer.ground();
+  eraseTool.groundReady();
+};
 const exportMap = required<HTMLButtonElement>("export-map");
 exportMap.addEventListener("click", () => {
   const trackID = player.manifest?.track.id;
@@ -535,12 +592,13 @@ exportMap.addEventListener("click", () => {
 });
 function offerMapTools(trackID: string): void {
   const custom = customMapIDs.has(trackID);
-  eraseTool.setTrack(trackID, custom);
+  eraseTool.setTrack(trackID, editsAllowed && trackID !== "", custom);
   exportMap.hidden = !custom;
 }
 player.addEventListener("loaded", () => {
   const trackID = player.manifest?.track.id ?? "";
   offerMapTools(trackID);
+  if (trackID !== propsTrack) void showProps(trackID);
   // A map preview is for exploring: free orbit over the whole map, no car.
   if (scene.isPreview) {
     elements.cameraMode.value = "orbit";
@@ -551,9 +609,11 @@ player.addEventListener("loaded", () => {
 async function detectImports(): Promise<void> {
   try {
     const imports = Boolean((await api.health()).imports);
+    editsAllowed = imports;
     mapImport.setAvailable(imports);
     customMapIDs = new Set(imports ? (await api.listMaps()).map((map) => map.track_id) : []);
   } catch {
+    editsAllowed = false;
     mapImport.setAvailable(false);
     customMapIDs = new Set();
   }
@@ -593,7 +653,8 @@ player.addEventListener("loaded", (event) => {
     Math.max(0, detail.manifest.frame_count - 1) * detail.manifest.timestep,
   );
   elements.trackKicker.textContent = `${detail.manifest.track.id} · ${detail.manifest.track.version}`;
-  elements.runTitle.textContent = `${detail.manifest.run_id} — ${detail.summary.termination_reason}`;
+  elements.runTitle.textContent = runTitle(detail.manifest.run_id, detail.manifest.created_at, detail.summary.termination_reason);
+  elements.runTitle.title = detail.manifest.run_id;
   depthViewport.configure(detail.manifest, api);
   lidarPanel.configure(detail.manifest.config);
   scene.setAgents(agentsFromConfig(detail.manifest.config));
@@ -890,6 +951,38 @@ if (liveMode) {
     const behind = !paused && achieved > 0 && typeof rate === "number" && Number(shown) < rate;
     achievedOutput.classList.toggle("behind", behind);
   };
+  const tuneBox = required<HTMLElement>("live-tune");
+  const speedOutput = required<HTMLOutputElement>("tune-speed");
+  const sensitivityOutput = required<HTMLOutputElement>("tune-sensitivity");
+  let shownLimits: LiveLimits | null = null;
+  const showLimits = (limits: LiveLimits): void => {
+    const changed = (kind: TuneKind): boolean => shownLimits !== null && (kind === "speed"
+      ? shownLimits.speed_limit !== limits.speed_limit
+      : shownLimits.sensitivity !== limits.sensitivity);
+    speedOutput.textContent = `${limits.speed_limit.toFixed(1)} m/s`;
+    sensitivityOutput.textContent = `${limits.sensitivity.toFixed(2)}×`;
+    tuneBox.querySelectorAll<HTMLButtonElement>("[data-tune]").forEach((button) => {
+      const up = button.dataset.step === "1";
+      const atEdge = button.dataset.tune === "speed"
+        ? (up ? limits.speed_limit >= limits.speed_ceiling : limits.speed_limit <= Math.min(0.5, limits.speed_ceiling))
+        : (up ? limits.sensitivity >= SENSITIVITY_RANGE[1] : limits.sensitivity <= SENSITIVITY_RANGE[0]);
+      button.disabled = atEdge;
+      if (button.dataset.tune === "speed" && up) {
+        button.title = atEdge
+          ? `At the most this car was started with (${limits.speed_ceiling.toFixed(1)} m/s)`
+          : "Raise top speed (+)";
+      }
+    });
+    for (const kind of ["speed", "sensitivity"] as const) {
+      if (!changed(kind)) continue;
+      const group = (kind === "speed" ? speedOutput : sensitivityOutput).parentElement;
+      group?.classList.remove("bumped");
+      void group?.offsetWidth;
+      group?.classList.add("bumped");
+      window.setTimeout(() => group?.classList.remove("bumped"), 350);
+    }
+    shownLimits = limits;
+  };
   player.addEventListener("loaded", async () => {
     if (started || !player.manifest) return;
     started = true;
@@ -903,6 +996,7 @@ if (liveMode) {
         rate?: LiveRate;
         paused?: boolean;
         agents?: AgentInfo[] | null;
+        limits?: LiveLimits | null;
       };
     const race = info.mode === "race";
     const youDrive = race && (info.agents ?? []).some((agent) => agent.keyboard);
@@ -968,9 +1062,23 @@ if (liveMode) {
       playback(rate, paused, achieved) {
         if (policyMode) showPlayback(rate, paused, achieved);
       },
+      limits(limits) {
+        if (!policyMode) showLimits(limits);
+      },
     }, policyMode ? "policy" : "teleop");
     if (policyMode && info.rate !== undefined) drive.setRate(info.rate);
     const playDrive = drive;
+    if (!policyMode && info.limits) {
+      tuneBox.hidden = false;
+      drive.setLimits(info.limits);
+      tuneBox.querySelectorAll<HTMLButtonElement>("[data-tune]").forEach((button) => {
+        button.addEventListener("click", () => {
+          playDrive.adjust(button.dataset.tune as TuneKind, button.dataset.step === "1" ? 1 : -1);
+          // Keep keyboard focus on the scene so Space still brakes, not clicks.
+          button.blur();
+        });
+      });
+    }
     pauseButton.addEventListener("click", () => {
       pauseButton.blur();
       playDrive.setPaused(!playDrive.isPaused);

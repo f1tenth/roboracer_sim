@@ -709,16 +709,33 @@ def load_track(
     source: str | os.PathLike[str] | TrackSpec,
     *,
     search_paths: Iterable[str | os.PathLike[str]] = (),
+    props: bool = True,
 ) -> TrackSpec:
     """Load a built-in ID, environment ID, explicit bundle, or existing spec.
 
     ``ROBORACER_SIM_TRACK_DIR`` accepts multiple roots separated by
     ``os.pathsep``. Each root may itself be a bundle, contain bundle
     subdirectories, or contain standalone TOML manifests.
+
+    With ``props`` (the default), the trackside props saved for the map (see
+    :mod:`roboracer_sim.props`) come with it: solid in the physics, seen by the
+    lidar. A ``TrackSpec`` passed in is returned unchanged.
     """
 
     if isinstance(source, TrackSpec):
         return source
+    track = _load_track_source(source, search_paths)
+    if not props:
+        return track
+    from ..props.placements import load_placements
+
+    placements = load_placements(track.track_id)
+    return replace(track, props=placements) if placements else track
+
+
+def _load_track_source(
+    source: str | os.PathLike[str], search_paths: Iterable[str | os.PathLike[str]]
+) -> TrackSpec:
     if isinstance(source, os.PathLike):
         return _load_from_manifest(_manifest_path(Path(source)), trusted_builtin=False)
     if not isinstance(source, str) or not source:

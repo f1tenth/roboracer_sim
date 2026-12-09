@@ -46,6 +46,6 @@ describe("race frames", () => {
       agents: [{ name: "a", kind: "pure_pursuit", colour: "#fff" }, { name: "b" }],
     });
     expect(agents?.map((agent) => agent.name)).toEqual(["a", "b"]);
-    expect(agents?.[1]?.colour).toBe("#c6ff3d");
+    expect(agents?.[1]?.colour).toBe("#00d1da");
   });
 });

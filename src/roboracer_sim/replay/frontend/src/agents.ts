@@ -88,7 +88,7 @@ export function agentsFromConfig(config: unknown): AgentInfo[] | null {
     return {
       name: typeof item.name === "string" ? item.name : `car ${index + 1}`,
       kind: typeof item.kind === "string" ? item.kind : "",
-      colour: typeof item.colour === "string" ? item.colour : "#c6ff3d",
+      colour: typeof item.colour === "string" ? item.colour : "#00d1da",
       keyboard: item.keyboard === true,
     };
   });

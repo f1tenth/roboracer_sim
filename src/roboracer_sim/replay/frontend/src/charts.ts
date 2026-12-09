@@ -5,11 +5,11 @@ import type { FrameValue, ReplayChunk, ReplayFrame, RolloutManifest } from "./ty
 type SeriesData = Array<number | null>;
 
 const COLORS = {
-  acid: "#c6ff3d",
-  cyan: "#49d7c8",
+  cyan: "#00d1da",
+  magenta: "#fc00ff",
   amber: "#ffb84a",
-  grid: "rgba(106, 121, 110, 0.18)",
-  axis: "#6f7c73",
+  grid: "rgba(110, 116, 160, 0.18)",
+  axis: "#6f7491",
 };
 
 function scalar(value: FrameValue | undefined): number | null {
@@ -143,19 +143,19 @@ export class TelemetryCharts {
     const duration = Math.max(0, manifest.frame_count - 1) * manifest.timestep;
     this.charts = [
       new ReplayChart(requiredElement("#speed-chart"), [
-        { label: "Speed", stroke: COLORS.acid, width: 1.5, points: { show: false } },
+        { label: "Speed", stroke: COLORS.cyan, width: 1.5, points: { show: false } },
       ], duration),
       new ReplayChart(requiredElement("#error-chart"), [
-        { label: "Lateral", stroke: COLORS.cyan, width: 1.3, points: { show: false } },
+        { label: "Lateral", stroke: COLORS.magenta, width: 1.3, points: { show: false } },
         { label: "Heading", stroke: COLORS.amber, width: 1.3, points: { show: false } },
       ], duration),
       new ReplayChart(requiredElement("#reward-chart"), [
         {
           label: "Reward",
-          stroke: COLORS.acid,
+          stroke: COLORS.cyan,
           width: 1.3,
           points: { show: false },
-          fill: "rgba(198, 255, 61, 0.06)",
+          fill: "rgba(0, 209, 218, 0.07)",
         },
       ], duration),
     ];

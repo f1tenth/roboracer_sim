@@ -16,6 +16,44 @@ export const LIVE_KEYS: Record<string, string> = {
 };
 const CONTROLS = ["forward", "reverse", "left", "right", "brake"] as const;
 
+/** Teleop limits the driver can tune live (from the sim; speeds in m/s). */
+export interface LiveLimits {
+  speed_limit: number;
+  speed_ceiling: number;
+  /** Multiplier on how fast a held steering key turns the wheels. */
+  sensitivity: number;
+}
+export type TuneKind = "speed" | "sensitivity";
+export const SPEED_STEP = 0.5;
+export const MINIMUM_SPEED_LIMIT = 0.5;
+export const SENSITIVITY_STEP = 0.25;
+export const SENSITIVITY_RANGE: readonly [number, number] = [0.25, 2];
+
+/** Keys that tune the limits: −/+ top speed, [/] steering sensitivity. */
+export const TUNE_KEYS: Record<string, [TuneKind, 1 | -1]> = {
+  Minus: ["speed", -1],
+  NumpadSubtract: ["speed", -1],
+  Equal: ["speed", 1],
+  NumpadAdd: ["speed", 1],
+  BracketLeft: ["sensitivity", -1],
+  BracketRight: ["sensitivity", 1],
+};
+
+const clamp = (value: number, low: number, high: number): number =>
+  Math.min(high, Math.max(low, value));
+
+/** `limits` after one −/+ step of `kind`, snapped to the step and clamped as the sim does. */
+export function steppedLimits(limits: LiveLimits, kind: TuneKind, direction: 1 | -1): LiveLimits {
+  if (kind === "speed") {
+    const floor = Math.min(MINIMUM_SPEED_LIMIT, limits.speed_ceiling);
+    const raw = Math.round((limits.speed_limit + direction * SPEED_STEP) / SPEED_STEP) * SPEED_STEP;
+    return { ...limits, speed_limit: clamp(raw, floor, limits.speed_ceiling) };
+  }
+  const raw = Math.round((limits.sensitivity + direction * SENSITIVITY_STEP) / SENSITIVITY_STEP)
+    * SENSITIVITY_STEP;
+  return { ...limits, sensitivity: clamp(raw, SENSITIVITY_RANGE[0], SENSITIVITY_RANGE[1]) };
+}
+
 export type LiveCommand = "record_start" | "record_stop" | "waypoints_start" | "waypoints_stop";
 
 /** Live play speed: simulated seconds per real second, or "max" (no limit). */
@@ -34,6 +72,10 @@ interface FrameMessage {
   achieved?: number;
   /** The live run these frames belong to (it changes when the sim restarts). */
   session?: string;
+  /** Teleop top speed and steering sensitivity (absent when no one drives). */
+  limits?: LiveLimits;
+  /** The newest limits change from this tab that the sim had seen. */
+  tune_ack?: number;
 }
 
 /** One-off notices from the sim: recording saved, drive ended, ... */
@@ -55,6 +97,8 @@ export interface LiveCallbacks {
   playback?(rate: LiveRate, paused: boolean, achieved: number): void;
   /** Connection state for the status pill. */
   status(text: string, state: "ready" | "error" | ""): void;
+  /** Teleop top speed and steering sensitivity, from the sim or a local step. */
+  limits?(limits: LiveLimits): void;
 }
 
 /** Base64 8-bit depth levels to normalised depth (0 near … 1 far). */
@@ -184,6 +228,13 @@ export class LiveDrive {
 
   private paused = false;
   private rate: LiveRate = 1;
+  private limits: LiveLimits | null = null;
+  /**
+   * Numbers this tab's limits changes. Frames already in flight carry the old
+   * limits, and on a busy page they can arrive seconds later; showing them
+   * would flick the value back, so frames echoing an older change are ignored.
+   */
+  private tuneSeq = 0;
 
   constructor(
     private readonly scene: ReplayScene,
@@ -206,6 +257,34 @@ export class LiveDrive {
   setPaused(paused: boolean): void {
     this.paused = paused;
     this.sendControl({ pause: paused });
+  }
+
+  /** Seed the limits (from /api/live) before the first frame arrives. */
+  setLimits(limits: LiveLimits): void {
+    this.limits = limits;
+    this.callbacks.limits?.(limits);
+  }
+
+  private receiveLimits(limits: LiveLimits, ack?: number): void {
+    if (ack !== undefined && ack < this.tuneSeq) return; // from before our newest change
+    const known = this.limits;
+    if (known && known.speed_limit === limits.speed_limit
+      && known.sensitivity === limits.sensitivity
+      && known.speed_ceiling === limits.speed_ceiling) return;
+    this.limits = limits;
+    this.callbacks.limits?.(limits);
+  }
+
+  /** One −/+ step of the top speed or the steering sensitivity. */
+  adjust(kind: TuneKind, direction: 1 | -1): void {
+    if (!this.limits || this.mode !== "teleop") return;
+    const next = steppedLimits(this.limits, kind, direction);
+    this.limits = next;
+    this.tuneSeq += 1;
+    this.sendControl({
+      tune: { speed_limit: next.speed_limit, sensitivity: next.sensitivity, seq: this.tuneSeq },
+    });
+    this.callbacks.limits?.(next);
   }
 
   get isPaused(): boolean {
@@ -269,6 +348,7 @@ export class LiveDrive {
     this.socket = socket;
     this.callbacks.status("Connecting to live sim", "");
     socket.addEventListener("open", () => {
+      this.tuneSeq = 0; // a new connection: the sim's echo starts over
       this.callbacks.status("Live · keyboard teleop", "ready");
       this.send();
     });
@@ -302,6 +382,7 @@ export class LiveDrive {
         this.paused = message.paused === true;
         this.callbacks.playback?.(message.rate, this.paused, message.achieved ?? 0);
       }
+      if (message.limits) this.receiveLimits(message.limits, message.tune_ack);
       const recording = `${message.recording}/${message.waypoints}`;
       if (recording !== lastRecording) {
         lastRecording = recording;
@@ -382,6 +463,14 @@ export class LiveDrive {
       event.preventDefault();
       event.stopPropagation();
       this.send(true);
+      return;
+    }
+    const tune = TUNE_KEYS[event.code];
+    if (tune) {
+      // Held, it keeps stepping (key repeat), like holding a button.
+      event.preventDefault();
+      event.stopPropagation();
+      this.adjust(tune[0], tune[1]);
       return;
     }
     if (!(event.code in LIVE_KEYS)) return;

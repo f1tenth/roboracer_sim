@@ -11,6 +11,7 @@ import secrets
 import shutil
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -74,11 +75,31 @@ def _read_json(path: Path) -> Mapping[str, Any]:
     return value
 
 
-def _generate_run_id() -> str:
-    # ISO-derived prefix sorts naturally while remaining portable on all filesystems.
-    timestamp = utc_now_iso().replace("-", "").replace(":", "").replace(".", "")
-    timestamp = timestamp.replace("Z", "")
-    return f"run-{timestamp}-{secrets.token_hex(4)}"
+RUN_KINDS = ("teleop", "live", "drive", "race", "eval", "preview", "run")
+"""What made a run; the first part of its ID (see :func:`make_run_id`)."""
+
+
+def make_run_id(
+    kind: str, track_id: str, root: Path | None = None, when: datetime | None = None
+) -> str:
+    """A readable, sortable run ID: ``<kind>-<track>-<YYYYMMDD>-<HHMMSS>`` in local time.
+
+    For example ``teleop-pumptrack_3_groundnew-20261208-203141``. A ``-2``,
+    ``-3``, ... suffix keeps it unique when another run under ``root`` (finished
+    or still recording) started in the same second.
+    """
+
+    kind = kind if kind in RUN_KINDS else "run"
+    track = re.sub(r"[^A-Za-z0-9._]+", "_", track_id).strip("._") or "track"
+    stamp = (when or datetime.now()).astimezone().strftime("%Y%m%d-%H%M%S")
+    base = f"{kind}-{track[:96]}-{stamp}"
+    candidate, number = base, 1
+    while root is not None and (
+        (root / candidate).exists() or any(root.glob(f".tmp-{candidate}-*"))
+    ):
+        number += 1
+        candidate = f"{base}-{number}"
+    return candidate
 
 
 def _coerce_frame(fields: Mapping[str, Any]) -> dict[str, np.ndarray]:
@@ -148,6 +169,7 @@ class RolloutWriter:
         policy: Mapping[str, Any] | None = None,
         config: Mapping[str, Any] | None = None,
         run_id: str | None = None,
+        kind: str = "run",
         chunk_size: int = DEFAULT_CHUNK_SIZE,
     ) -> None:
         if timestep <= 0 or not np.isfinite(timestep):
@@ -157,7 +179,7 @@ class RolloutWriter:
         self.root = Path(root) if root is not None else default_rollout_root()
         self.root = self.root.expanduser()
         self.root.mkdir(parents=True, exist_ok=True)
-        self.run_id = validate_run_id(run_id or _generate_run_id())
+        self.run_id = validate_run_id(run_id or make_run_id(kind, track_id, self.root))
         self.track = TrackIdentity(track_id, track_version, track_hash)
         self.timestep = float(timestep)
         self.seed = int(seed)

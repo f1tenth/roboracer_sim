@@ -2,6 +2,8 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
+import type { PropHost } from "./props";
+
 import { WheelSpinSmoother } from "./interpolate";
 import { EraseLayer } from "./erase";
 import { FrictionLayer } from "./friction";
@@ -40,7 +42,7 @@ const CAR_ORIGIN_HEIGHT = 0.032;
 const DEFAULT_FOV = 52;
 type OverlayName = "reference" | "checkpoints" | "surface" | "frustum" | "followed" | "lidar";
 
-const CAR_GREEN = new THREE.Color("#c6ff3d");
+const CAR_ACCENT = new THREE.Color("#00d1da");
 const OFFROAD_AMBER = new THREE.Color("#ffb84a");
 const DEFAULT_CHASE_CAMERA_OFFSET = new THREE.Vector3(-2.8, 1.45, 0);
 const DEFAULT_CHASE_TARGET_OFFSET = new THREE.Vector3(1.3, 0.12, 0);
@@ -545,6 +547,13 @@ const ORIGINAL_MATERIALS = new WeakMap<THREE.Mesh, THREE.Material | THREE.Materi
  * Recolour a car's body (not its tyres) toward `colour`, or back to its own
  * materials with `null`. The originals are kept, so tints never stack.
  */
+const liveryHsl = { h: 0, s: 0, l: 0 };
+/** A strongly red material: the car's livery accents. */
+function isLivery(colour: THREE.Color): boolean {
+  colour.getHSL(liveryHsl);
+  return liveryHsl.s > 0.6 && liveryHsl.l > 0.03 && (liveryHsl.h < 0.05 || liveryHsl.h > 0.95);
+}
+
 function tint(root: THREE.Object3D, colour: string | null): void {
   const target = colour === null ? null : new THREE.Color(colour);
   root.traverse((object) => {
@@ -559,10 +568,15 @@ function tint(root: THREE.Object3D, colour: string | null): void {
       object.material = original;
       return;
     }
+    // Only the car's red livery (wing endplates and trim) takes the race
+    // colour; the rest keeps its own materials, so the car still reads as the
+    // car instead of a solid colour block.
     const materials = Array.isArray(original) ? original : [original];
     const tinted = materials.map((material) => {
+      const base = (material as THREE.MeshStandardMaterial).color;
+      if (!base || !isLivery(base)) return material;
       const copy = material.clone() as THREE.MeshStandardMaterial;
-      if (copy.color) copy.color.lerp(target, 0.75);
+      copy.color.copy(target);
       return copy;
     });
     object.material = Array.isArray(original) ? tinted : tinted[0]!;
@@ -576,7 +590,7 @@ function nameTag(text: string, colour: string): THREE.Sprite {
   canvas.height = 64;
   const context = canvas.getContext("2d");
   if (context) {
-    context.fillStyle = "rgba(12, 16, 13, 0.82)";
+    context.fillStyle = "rgba(14, 15, 26, 0.82)";
     context.beginPath();
     context.roundRect(4, 8, 376, 48, 14);
     context.fill();
@@ -586,7 +600,7 @@ function nameTag(text: string, colour: string): THREE.Sprite {
     context.fill();
     context.font = "600 26px ui-monospace, monospace";
     context.textBaseline = "middle";
-    context.fillStyle = "#edf2eb";
+    context.fillStyle = "#f3f4f8";
     context.fillText(text.length > 20 ? `${text.slice(0, 19)}…` : text, 52, 33);
   }
   const texture = new THREE.CanvasTexture(canvas);
@@ -603,11 +617,11 @@ function makeDefaultCar(): THREE.Group {
   const group = new THREE.Group();
   group.name = "vehicle";
   const bodyMaterial = new THREE.MeshStandardMaterial({
-    color: CAR_GREEN,
+    color: CAR_ACCENT,
     roughness: 0.72,
     metalness: 0.06,
   });
-  const darkMaterial = new THREE.MeshStandardMaterial({ color: "#151a16", roughness: 0.85 });
+  const darkMaterial = new THREE.MeshStandardMaterial({ color: "#14161f", roughness: 0.85 });
   const body = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.2, 0.38), bodyMaterial);
   body.position.x = 0.03;
   body.castShadow = true;
@@ -682,7 +696,7 @@ export function applySensorCamera(
 function makeSensorFrustum(): THREE.LineSegments {
   const frustum = new THREE.LineSegments(
     sensorFrustumGeometry(),
-    new THREE.LineBasicMaterial({ color: "#49d7c8", transparent: true, opacity: 0.48 }),
+    new THREE.LineBasicMaterial({ color: "#a9b0ff", transparent: true, opacity: 0.48 }),
   );
   frustum.name = "sensor-frustum";
   frustum.visible = false;
@@ -703,10 +717,10 @@ export class ReplayScene {
   private readonly vehicle = makeDefaultCar();
   private readonly sensorFrustum = makeSensorFrustum();
   private readonly checkpointGroup = new THREE.Group();
-  // Magenta, so it never reads as the lime followed path; drawn over the
+  // Brand magenta, so it never reads as the cyan followed path; drawn over the
   // terrain so photo or banked surfaces cannot hide it.
   private readonly trailMaterial = new THREE.LineBasicMaterial({
-    color: "#ff4fd8",
+    color: "#fc00ff",
     transparent: true,
     opacity: 0.9,
     depthTest: false,
@@ -778,8 +792,8 @@ export class ReplayScene {
   private lidarCloud: LidarCloud | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
-    this.scene.background = new THREE.Color("#0b100c");
-    this.scene.fog = new THREE.FogExp2("#0b100c", 0.012);
+    this.scene.background = new THREE.Color("#0a0b14");
+    this.scene.fog = new THREE.FogExp2("#0a0b14", 0.012);
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
@@ -803,7 +817,7 @@ export class ReplayScene {
     this.orbit.addEventListener("end", this.handleControlEnd);
     canvas.addEventListener("dblclick", this.handleReferenceDoubleClick);
 
-    this.scene.add(new THREE.HemisphereLight("#d9ecdf", "#1d281e", 1.6));
+    this.scene.add(new THREE.HemisphereLight("#dfe3f5", "#1c1f33", 1.6));
     const sun = new THREE.DirectionalLight("#fff4dd", 2.1);
     sun.position.set(-20, 35, 18);
     sun.castShadow = true;
@@ -814,13 +828,13 @@ export class ReplayScene {
 
     const ground = new THREE.Mesh(
       new THREE.PlaneGeometry(300, 300),
-      new THREE.MeshStandardMaterial({ color: "#18211a", roughness: 1 }),
+      new THREE.MeshStandardMaterial({ color: "#161927", roughness: 1 }),
     );
     ground.name = "fallback-ground";
     ground.rotation.x = -Math.PI / 2;
     ground.receiveShadow = true;
     this.fallbackSurface.add(ground);
-    const grid = new THREE.GridHelper(300, 150, "#344137", "#202b23");
+    const grid = new THREE.GridHelper(300, 150, "#2e3352", "#1c1f33");
     grid.name = "fallback-grid";
     const gridMaterial = grid.material as THREE.Material;
     gridMaterial.transparent = true;
@@ -929,7 +943,7 @@ export class ReplayScene {
     this.referenceLine = null;
     disposeObjectResources(this.checkpointGroup);
     this.checkpointGroup.clear();
-    this.referenceLine = lineFromMujocoPoints(reference, "#49d7c8", 0.86);
+    this.referenceLine = lineFromMujocoPoints(reference, "#a9b0ff", 0.86);
     if (this.referenceLine) {
       this.referenceLine.visible = this.overlayVisibility.reference;
       this.scene.add(this.referenceLine);
@@ -1284,10 +1298,22 @@ export class ReplayScene {
     }
     const bodyMaterial = this.vehicle.userData.bodyMaterial as THREE.MeshStandardMaterial;
     bodyMaterial.color.copy(
-      frameBoolean(frame.offroad ?? frame.off_track) ? OFFROAD_AMBER : CAR_GREEN,
+      frameBoolean(frame.offroad ?? frame.off_track) ? OFFROAD_AMBER : CAR_ACCENT,
     );
     this.updateTrailRange();
-    if (!playing) this.updateCamera();
+    if (!playing) {
+      // A paused seek or step draws only one frame, so the chase camera's
+      // per-frame easing would leave it most of the way back where it was
+      // (often with the car out of view). Snap it to the new pose instead.
+      this.chaseInitialized = false;
+      if (this.cameraMode === "orbit" && !this.previewMode) {
+        // Orbit likewise: carry the camera with the car instead of easing.
+        cameraOffset.copy(this.vehicle.position).sub(this.orbit.target);
+        this.camera.position.add(cameraOffset);
+        this.orbit.target.copy(this.vehicle.position);
+      }
+      this.updateCamera();
+    }
   }
 
   private updateTrailRange(): void {
@@ -1470,7 +1496,7 @@ export class ReplayScene {
       | { formula?: string; points?: number[][] }
       | undefined;
     if (!planned?.points || planned.formula === "track_reference_line") return;
-    this.followedPath = lineFromMujocoPoints(planned.points, "#c6ff3d", 0.95);
+    this.followedPath = lineFromMujocoPoints(planned.points, "#00d1da", 0.95);
     if (!this.followedPath) return;
     (this.followedPath.material as THREE.LineBasicMaterial).toneMapped = false;
     this.followedPath.position.y += 0.02;
@@ -1553,6 +1579,19 @@ export class ReplayScene {
       onActive,
       (x, y, yaw) => this.trackRelativeYaw(x, y, yaw),
     );
+  }
+
+  /** What trackside props need from the scene (see props.ts). */
+  propHost(): PropHost {
+    return {
+      scene: this.scene,
+      camera: this.camera,
+      canvas: this.renderer.domElement,
+      renderer: this.renderer,
+      controls: this.orbit,
+      terrain: () => this.trackAsset,
+      car: () => (this.vehicle.visible ? this.vehicle.getWorldPosition(new THREE.Vector3()) : null),
+    };
   }
 
   /** Start marking circles to erase on the loaded map's terrain. */

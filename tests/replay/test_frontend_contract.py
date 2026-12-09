@@ -89,7 +89,8 @@ def test_dependency_versions_are_exact_and_built_output_is_local() -> None:
     for relative in files:
         path = STATIC / relative
         assert path.is_file()
-        assert "https://cdn.jsdelivr.net" not in path.read_text(encoding="utf-8")
+        if path.suffix in {".js", ".css", ".html"}:  # fonts and images are binary
+            assert "https://cdn.jsdelivr.net" not in path.read_text(encoding="utf-8")
 
 
 def test_frontend_typechecks_and_builds_when_node_modules_are_available(tmp_path: Path) -> None:
