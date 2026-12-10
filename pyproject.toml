@@ -32,7 +32,6 @@ cuda = [
 training = [
     "distrax>=0.1.7",
     "optax==0.2.6",
-    "orbax-checkpoint>=0.11.20",
 ]
 # Kept so `--extra viewer` in older instructions still works; it is now in the core install.
 viewer = []
@@ -61,6 +60,10 @@ default = ["roboracer-sim[training,dev]"]
 
 [tool.uv]
 default-groups = ["default"]
+# flax depends on orbax-checkpoint, which depends on uvloop, and uvloop does not build on
+# Windows. Nothing here imports orbax (checkpoints use flax.serialization), so skip
+# uvloop on Windows; Linux and macOS keep it.
+override-dependencies = ["uvloop; sys_platform != 'win32'"]
 
 [project.scripts]
 roboracer-viewer = "roboracer_sim.replay.server:main"
