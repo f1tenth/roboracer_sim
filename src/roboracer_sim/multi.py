@@ -380,6 +380,17 @@ class MultiCarWorld:
         )[self.count :]
 
     # -- placing cars -----------------------------------------------------------
+    def _packing_for(self, index: int) -> Any:
+        """Car ``index``'s state layout, made from its first state (one per environment)."""
+
+        env = self.envs[index]
+        packing = self._packing.get(id(env))
+        if packing is None:
+            from .host_transfer import Packing
+
+            packing = self._packing[id(env)] = Packing(self.states[index])
+        return packing
+
     def _write_car(self, index: int, state: Any) -> None:
         qpos = np.asarray(state.data.qpos, dtype=np.float64)
         qvel = np.asarray(state.data.qvel, dtype=np.float64)
@@ -403,10 +414,6 @@ class MultiCarWorld:
             if reuse:
                 self._settled[key] = cached
         observation, state = cached
-        if id(env) not in self._packing:
-            from .host_transfer import Packing
-
-            self._packing[id(env)] = Packing(state)
         self.states[index], self.observations[index] = state, observation
         self._write_car(index, state)
         self._mujoco.mj_forward(self.model, self.data)
@@ -449,7 +456,7 @@ class MultiCarWorld:
         repaired = []
         for index, (env, action) in enumerate(zip(self.envs, actions, strict=True)):
             controls = self._compiled[id(env)][0]
-            packed = self.states.packed(index, self._packing[id(env)])
+            packed = self.states.packed(index, self._packing_for(index))
             ctrl, xfrc, friction, flag = controls(packed, action)
             data.ctrl[self._ctrl[index]] = ctrl
             bodies = self._bodies[index]
@@ -472,7 +479,7 @@ class MultiCarWorld:
         for index, (env, action) in enumerate(zip(self.envs, actions, strict=True)):
             finish = self._compiled[id(env)][1]
             extra = bool(struck[index]) and self.car_contact_is_collision
-            packing = self._packing[id(env)]
+            packing = self._packing_for(index)
             observation, packed, reward, done, info = finish(
                 self.states.packed(index, packing),
                 action,

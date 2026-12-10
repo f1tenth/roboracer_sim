@@ -136,3 +136,33 @@ def test_live_race_frames_carry_only_the_followed_cars_scan() -> None:
     assert view["lidar_scan"].tolist() == [2.0] * 4
     assert view["lidar_pose"][0] == 2.0
     assert view["agents_position"].shape == (3, 3)  # every car still drawn
+
+
+def test_single_car_step_matches_env_step_from_a_given_state() -> None:
+    """Teleop's physics: a state handed to a one-car world (never reset or placed)."""
+
+    from roboracer_sim import ActionConfig, EnvConfig, TrackConfig, make
+    from roboracer_sim.host_transfer import host_jit
+    from roboracer_sim.replay.teleop import _WorldStep
+
+    env = make(
+        EnvConfig(
+            backend="mjx",
+            track=TrackConfig(track="flat_debug"),
+            action=ActionConfig(mode="physical"),
+        )
+    )
+    observation, state = host_jit(env.reset)(jax.random.PRNGKey(0))
+    step = _WorldStep(env)
+    action = np.array((0.1, 2.0), np.float32)
+    expected = state
+    for index in range(25):
+        observation, state, _reward, done, _info = step(index, state, action)
+        _, expected, *_ = jax.jit(env.step)(jax.random.PRNGKey(0), expected, action)
+    assert not bool(done)
+    gap = np.linalg.norm(np.asarray(state.data.qpos[:3]) - np.asarray(expected.data.qpos[:3]))
+    assert gap < 0.02
+    # A placement mid-run: the next step starts from the placed state.
+    observation, placed = host_jit(env.reset_at)(np.zeros(2, np.float32), np.float32(0.0))
+    _, after, *_ = step(0, placed, np.zeros(2, np.float32))
+    assert np.linalg.norm(np.asarray(after.data.qpos[:2])) < 0.05
