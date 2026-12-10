@@ -197,8 +197,14 @@ def _build_scene(
                         pos=[0.0, 0.0, -1000.0],
                     )
                 terrain = _TerrainWindow(
-                    normalised.astype(np.float32), origin, (dx, dy), (wx, wy), name, pool,
-                    centres, halves,
+                    normalised.astype(np.float32),
+                    origin,
+                    (dx, dy),
+                    (wx, wy),
+                    name,
+                    pool,
+                    centres,
+                    halves,
                 )
                 continue
             spec.add_hfield(

@@ -22,7 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-__all__ = ["device_get_packed", "host_jit"]
+__all__ = ["Packing", "device_get_packed", "host_jit"]
 
 # A packed layout: the output tree's structure, and for each of its leaves
 # (buffer, start, stop, shape) in the packed buffers.
@@ -123,3 +123,43 @@ def device_get_packed(tree: Any) -> Any:
     for i, (b, start, stop, shape) in zip(device, slots, strict=True):
         host[i] = buffers[b][start:stop].reshape(shape)
     return jax.tree_util.tree_unflatten(treedef, host)
+
+
+class Packing:
+    """A fixed tree layout, packed into one flat buffer per dtype and back.
+
+    For trees that cross a compiled call every step, such as a car's state:
+    passed as its few buffers, a state costs a few input conversions instead
+    of one per array (about a hundred). :meth:`unpack` and :meth:`pack` work
+    on NumPy buffers on the host and on traced arrays inside a compiled
+    function alike.
+    """
+
+    def __init__(self, tree: Any) -> None:
+        leaves, self.treedef = jax.tree_util.tree_flatten(tree)
+        arrays = [np.asarray(leaf) for leaf in leaves]
+        self.slots = _plan(arrays)
+        self.dtypes: list[Any] = []
+        for leaf, (buffer, *_rest) in zip(arrays, self.slots, strict=True):
+            if buffer == len(self.dtypes):
+                self.dtypes.append(leaf.dtype)
+
+    def unpack(self, buffers: list[Any]) -> Any:
+        """The tree, as views (host) or slices (traced) of ``buffers``."""
+
+        leaves = [buffers[b][start:stop].reshape(shape) for b, start, stop, shape in self.slots]
+        return jax.tree_util.tree_unflatten(self.treedef, leaves)
+
+    def pack(self, tree: Any, xp: Any = np) -> list[Any]:
+        """``tree`` (of this layout) as its buffers; ``xp`` is numpy or jax.numpy."""
+
+        leaves, treedef = jax.tree_util.tree_flatten(tree)
+        if treedef != self.treedef:
+            raise ValueError("tree does not match the packed layout")
+        groups: list[list[Any]] = [[] for _ in self.dtypes]
+        for leaf, (buffer, _start, _stop, shape) in zip(leaves, self.slots, strict=True):
+            leaf = xp.asarray(leaf, dtype=self.dtypes[buffer])
+            if tuple(leaf.shape) != shape:
+                raise ValueError(f"leaf shape {tuple(leaf.shape)} does not match {shape}")
+            groups[buffer].append(leaf.reshape(-1))
+        return [xp.concatenate(group) for group in groups]

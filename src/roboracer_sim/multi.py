@@ -45,6 +45,44 @@ class CarStep:
     car_contact: bool
 
 
+class _CarStates:
+    """Each car's state: as a tree for readers, as packed buffers for stepping.
+
+    Holds whichever form was set last and makes the other when first asked
+    (unpacking gives NumPy views, no copies), so a step that only steps
+    never builds the tree, and a reader pays for it once.
+    """
+
+    def __init__(self, count: int) -> None:
+        self._trees: list[Any] = [None] * count
+        self._packed: list[Any] = [None] * count
+        self._packings: list[Any] = [None] * count
+
+    def __len__(self) -> int:
+        return len(self._trees)
+
+    def __iter__(self) -> Any:
+        return (self[index] for index in range(len(self)))
+
+    def __getitem__(self, index: int) -> Any:
+        if self._trees[index] is None and self._packed[index] is not None:
+            self._trees[index] = self._packings[index].unpack(self._packed[index])
+        return self._trees[index]
+
+    def __setitem__(self, index: int, state: Any) -> None:
+        self._trees[index], self._packed[index] = state, None
+
+    def set_packed(self, index: int, packed: list[Any], packing: Any) -> None:
+        self._trees[index], self._packed[index] = None, packed
+        self._packings[index] = packing
+
+    def packed(self, index: int, packing: Any) -> list[Any]:
+        if self._packed[index] is None or self._packings[index] is not packing:
+            self._packed[index] = packing.pack(self[index])
+            self._packings[index] = packing
+        return self._packed[index]
+
+
 def grid_slots(
     env: Any,
     count: int,
@@ -129,6 +167,7 @@ class MultiCarWorld:
         grid_order: Sequence[int] | None = None,
     ) -> None:
         import jax
+        import jax.numpy as jnp
         import mujoco
         from mujoco import mjx
 
@@ -257,11 +296,16 @@ class MultiCarWorld:
         # but takes the strike flag from the C world's own contacts instead
         # of re-running MJX's collision detection, the costly part.
         self._compiled: dict[int, tuple[Any, Any, Any, Any]] = {}
+        # Each car's state crosses the compiled calls packed into a few
+        # buffers (host_transfer.Packing), one layout per environment, made
+        # from its first state; ``states`` unpacks it when something reads it.
+        self._packing: dict[int, Any] = {}
         for env in self.envs:
             if id(env) in self._compiled:
                 continue
 
-            def controls(state, action, env=env):
+            def controls(packed, action, env=env):
+                state = self._packing[id(env)].unpack(packed)
                 data, physics_model, repaired = env.control_inputs(state, action)
                 wheels = env.model_ids.wheel_collision_geoms
                 return (
@@ -271,11 +315,14 @@ class MultiCarWorld:
                     repaired,
                 )
 
-            def finish(state, action, qpos, qvel, repaired, struck, extra, env=env):
+            def finish(packed, action, qpos, qvel, repaired, struck, extra, env=env):
+                packing = self._packing[id(env)]
+                state = packing.unpack(packed)
                 data = mjx.kinematics(env.model, state.data.replace(qpos=qpos, qvel=qvel))
-                return env.step_from_physics(
+                observation, state, reward, done, info = env.step_from_physics(
                     state, action, data, repaired, extra, collision=struck
                 )
+                return observation, packing.pack(state, jnp), reward, done, info
 
             # Each returns its outputs packed into a few buffers, unpacked as
             # NumPy on the host (see host_transfer): a car's state and info are
@@ -309,7 +356,7 @@ class MultiCarWorld:
         # their beams to meet (MuJoCo ray casting against the cars' meshes).
         self._footprints = []
         self._car_shapes = None
-        if any(env.config.lidar.enabled for env in self.envs):
+        if self.count > 1 and any(env.config.lidar.enabled for env in self.envs):
             from .lidar import vehicle_footprint
 
             self._footprints = [
@@ -322,7 +369,7 @@ class MultiCarWorld:
                 self._car_shapes = CarShapes(
                     first.model_mujoco, self.count, height=first.config.lidar.mount_z
                 )
-        self.states: list[Any] = [None] * self.count
+        self.states = _CarStates(self.count)
         # Settled resets at grid slots, by (env, x, y, yaw): see place().
         self._settled: dict[tuple[int, float, float, float], Any] = {}
         self.observations: list[Any] = [None] * self.count
@@ -356,6 +403,10 @@ class MultiCarWorld:
             if reuse:
                 self._settled[key] = cached
         observation, state = cached
+        if id(env) not in self._packing:
+            from .host_transfer import Packing
+
+            self._packing[id(env)] = Packing(state)
         self.states[index], self.observations[index] = state, observation
         self._write_car(index, state)
         self._mujoco.mj_forward(self.model, self.data)
@@ -382,7 +433,7 @@ class MultiCarWorld:
         """Every car on its grid slot; returns their observations."""
 
         self.data = self._mujoco.MjData(self.model)
-        self.states = [None] * self.count
+        self.states = _CarStates(self.count)
         for index in range(self.count):
             self.place(index, *self.slots[index], reuse=True)
         return list(self.observations)
@@ -398,7 +449,8 @@ class MultiCarWorld:
         repaired = []
         for index, (env, action) in enumerate(zip(self.envs, actions, strict=True)):
             controls = self._compiled[id(env)][0]
-            ctrl, xfrc, friction, flag = controls(self.states[index], action)
+            packed = self.states.packed(index, self._packing[id(env)])
+            ctrl, xfrc, friction, flag = controls(packed, action)
             data.ctrl[self._ctrl[index]] = ctrl
             bodies = self._bodies[index]
             data.xfrc_applied[bodies[bodies >= 0]] = np.asarray(xfrc)[bodies >= 0]
@@ -420,8 +472,9 @@ class MultiCarWorld:
         for index, (env, action) in enumerate(zip(self.envs, actions, strict=True)):
             finish = self._compiled[id(env)][1]
             extra = bool(struck[index]) and self.car_contact_is_collision
-            observation, state, reward, done, info = finish(
-                self.states[index],
+            packing = self._packing[id(env)]
+            observation, packed, reward, done, info = finish(
+                self.states.packed(index, packing),
                 action,
                 np.asarray(data.qpos[self._qpos[index]], np.float32),
                 np.asarray(data.qvel[self._dof[index]], np.float32),
@@ -429,18 +482,19 @@ class MultiCarWorld:
                 np.bool_(strikes[index]),
                 np.bool_(extra),
             )
-            self.states[index], self.observations[index] = state, observation
+            self.states.set_packed(index, packed, packing)
+            self.observations[index] = observation
             results.append(
                 CarStep(
                     observation,
-                    state,
+                    self.states[index],
                     reward,
                     bool(np.asarray(done)),
                     info,
                     bool(struck[index]),
                 )
             )
-        if self._footprints:
+        if self._footprints and self.count > 1:
             results = self._lidar_sees_cars(results)
         return results
 

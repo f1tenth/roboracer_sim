@@ -436,7 +436,7 @@ class TeleopSession:
         # more than the physics.
         self._reset = host_jit(self.env.reset)
         self._reset_at = host_jit(self.env.reset_at)
-        self._step = host_jit(self._keyed_step)
+        self._step = _WorldStep(self.env)
         self._jax = jax
         self._writer: Any = None
         self._publishers: list[threading.Thread] = []
@@ -559,7 +559,7 @@ class TeleopSession:
         self.track = self.env.track_spec
         self._reset = host_jit(self.env.reset)
         self._reset_at = host_jit(self.env.reset_at)
-        self._step = host_jit(self._keyed_step)
+        self._step = _WorldStep(self.env)
         self.driver.reset()
         self.speed = 0.0
         self._index = 0
@@ -775,12 +775,6 @@ class TeleopSession:
         elif command == "waypoints_stop":
             self._finish_waypoints("stopped")
 
-    def _keyed_step(self, index: Any, state: Any, action: Any) -> Any:
-        """``env.step`` with this step's key, derived in the same compiled call."""
-
-        key = self._jax.random.fold_in(self._jax.random.PRNGKey(self.seed), index)
-        return self.env.step(key, state, action)
-
     def _run(self) -> None:
         try:
             self._drive()
@@ -960,6 +954,39 @@ class TeleopSession:
                 time.sleep(delay)
             else:
                 deadline = time.perf_counter()
+
+
+class _WorldStep:
+    """``env.step`` for one car, with the physics in MuJoCo's native engine.
+
+    Stepping MJX's physics on a CPU took several times longer than the
+    physics itself (about 7.5 ms a step on a fast desktop against 1.3 ms):
+    the same car in a one-car :class:`~roboracer_sim.multi.MultiCarWorld`
+    (the race engine) gives the same state, observation, reward, and
+    termination from the C engine. Called as ``step(index, state, action)``;
+    a state it did not return (a reset, a placement) is put into the world
+    first. The environment's step is deterministic, so no key is needed.
+    """
+
+    def __init__(self, env: Any) -> None:
+        self.env = env
+        self.world: Any = None  # built on first use (a race never steps this)
+        self._last: Any = None
+
+    def __call__(self, _index: Any, state: Any, action: Any) -> tuple[Any, ...]:
+        if self.world is None:
+            from ..multi import MultiCarWorld
+
+            self.world = MultiCarWorld([self.env])
+        world = self.world
+        if state is not self._last:
+            world.states[0] = state
+            world._write_car(0, state)
+            world._mujoco.mj_forward(world.model, world.data)
+        result = world.step([np.asarray(action, dtype=np.float32)])[0]
+        self._last = result.state
+        done = np.bool_(result.done)
+        return result.observation, result.state, result.reward, done, result.info
 
 
 def parse_rate(value: Any) -> float:
