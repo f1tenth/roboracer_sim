@@ -24,7 +24,7 @@ a browser viewer.
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
 # 2. Clone and install everything (Python 3.13 is fetched automatically)
-git clone https://github.com/f1tenth/roboracer_sim.git && cd roboracer_sim && uv sync
+git clone -b v0.1 https://github.com/f1tenth/roboracer_sim.git && cd roboracer_sim && uv sync
 
 # 3. Drive
 uv run roboracer-teleop --track bristol_motor_speedway
