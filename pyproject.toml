@@ -18,6 +18,9 @@ dependencies = [
     "mujoco-mjx==3.12.0",
     "numpy>=2.1",
     "pillow>=11.0",
+    # The browser viewer is how every live mode is driven, so it is always installed.
+    "fastapi==0.116.1",
+    "uvicorn[standard]==0.35.0",
 ]
 
 [project.optional-dependencies]
@@ -31,10 +34,8 @@ training = [
     "optax==0.2.6",
     "orbax-checkpoint>=0.11.20",
 ]
-viewer = [
-    "fastapi==0.116.1",
-    "uvicorn[standard]==0.35.0",
-]
+# Kept so `--extra viewer` in older instructions still works; it is now in the core install.
+viewer = []
 wandb = ["wandb[media]>=0.25"]
 notebook = [
     "ipykernel>=7.0",
@@ -52,6 +53,14 @@ dev = [
 splat = [
     "usd-core>=25.5",
 ]
+
+# `uv sync` / `uv run` in a clone install the training and test tools too, so one
+# command sets up everything. pip users choose extras: pip install -e ".[training,dev]".
+[dependency-groups]
+default = ["roboracer-sim[training,dev]"]
+
+[tool.uv]
+default-groups = ["default"]
 
 [project.scripts]
 roboracer-viewer = "roboracer_sim.replay.server:main"

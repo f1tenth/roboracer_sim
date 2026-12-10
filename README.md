@@ -19,16 +19,22 @@ a browser viewer.
 
 ## Install
 
-Python 3.13, with [uv](https://docs.astral.sh/uv/):
-
 ```bash
-uv sync --locked --extra dev --extra viewer --extra training
-export ROBORACER_SIM_TRACK_DIR=$PWD/assets/tracks   # use the shipped circuits by name
+# 1. Install uv (once). Windows PowerShell: irm https://astral.sh/uv/install.ps1 | iex
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# 2. Clone and install everything (Python 3.13 is fetched automatically)
+git clone https://github.com/f1tenth/roboracer_sim.git && cd roboracer_sim && uv sync
+
+# 3. Drive
+uv run roboracer-teleop --track bristol_motor_speedway
 ```
 
-Add `--extra cuda` for GPU training and MJX-Warp vision (Linux, NVIDIA), and
-`--extra splat` to import USD Gaussian splats. Everything else runs on the CPU;
-no GPU is required.
+Open a new terminal after step 1. `uv sync` installs the simulator, viewer, training
+and test tools, and the circuits in `assets/tracks` work by name. Runs on the CPU on
+Linux, macOS and Windows; optional `uv sync --extra cuda` (Linux + NVIDIA GPU) and
+`--extra splat` (Gaussian-splat import). The first launch compiles the physics
+(~30–40 s); later launches take ~15 s.
 
 ## Quick start
 

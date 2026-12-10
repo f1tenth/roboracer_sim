@@ -91,6 +91,11 @@ def _external_roots() -> tuple[Path, ...]:
     for entry in raw.split(os.pathsep):
         if entry.strip():
             roots.append(Path(entry).expanduser().resolve())
+    # The circuits shipped in the repository (assets/tracks) are found by ID
+    # from a source checkout, so a fresh clone needs no environment setup.
+    shipped = Path(__file__).resolve().parents[3] / "assets" / "tracks"
+    if shipped.is_dir():
+        roots.append(shipped)
     # Custom maps added with `roboracer-add-map` are found by ID with the
     # lowest priority, so explicit roots and the environment still win.
     roots.append(user_track_dir().resolve())

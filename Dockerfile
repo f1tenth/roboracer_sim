@@ -43,12 +43,12 @@ RUN uv python install 3.13
 # ROBORACER_EXTRAS="--extra training --extra viewer --extra cuda" at build time
 # for a Linux/NVIDIA image; the default image remains portable and CPU-only.
 COPY pyproject.toml uv.lock README.md LICENSE .python-version ./
-RUN uv sync --locked --no-dev --no-install-project ${ROBORACER_EXTRAS}
+RUN uv sync --locked --no-dev --no-default-groups --no-install-project ${ROBORACER_EXTRAS}
 
 COPY src ./src
 COPY examples ./examples
 COPY --from=replay-frontend /build/replay/static ./src/roboracer_sim/replay/static
-RUN uv sync --locked --no-dev ${ROBORACER_EXTRAS}
+RUN uv sync --locked --no-dev --no-default-groups ${ROBORACER_EXTRAS}
 
 VOLUME ["/data/rollouts"]
 EXPOSE 8000
