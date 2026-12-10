@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 from collections.abc import Iterable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -199,6 +200,12 @@ class RolloutWriter:
         self._field_schema: dict[str, dict[str, Any]] | None = None
         self._pending: dict[str, list[np.ndarray]] = {}
         self._chunks: list[ChunkDescriptor] = []
+        # Chunks are compressed and written on a background thread: done on
+        # the caller's thread (a live sim's), each one stalled it for a
+        # quarter of a second or more (fsync is slow on Windows).
+        self._chunk_jobs: list[Future[ChunkDescriptor]] = []
+        self._chunk_writer: ThreadPoolExecutor | None = None
+        self._signature: tuple[Any, ...] | None = None
         self._assets: dict[str, AssetDescriptor] = {}
         self._frame_count = 0
         self._finalized = False
@@ -242,14 +249,18 @@ class RolloutWriter:
             raise ReplaySchemaError(f"duplicate frame fields: {sorted(overlap)}")
         merged.update(fields)
         arrays = _coerce_frame(merged)
-        current_schema = {
-            name: {"dtype": array.dtype.str, "shape": list(array.shape)}
-            for name, array in sorted(arrays.items())
-        }
+        # Every frame must match the first; compare a cheap signature, not the
+        # schema mapping rebuilt per frame.
+        signature = tuple(
+            (name, array.dtype.str, array.shape) for name, array in sorted(arrays.items())
+        )
         if self._field_schema is None:
-            self._field_schema = current_schema
-            self._pending = {name: [] for name in current_schema}
-        elif current_schema != self._field_schema:
+            self._field_schema = {
+                name: {"dtype": dtype, "shape": list(shape)} for name, dtype, shape in signature
+            }
+            self._signature = signature
+            self._pending = {name: [] for name in self._field_schema}
+        elif signature != self._signature:
             raise ReplaySchemaError(
                 "frame schema changed; every frame must use identical keys, shapes, and dtypes"
             )
@@ -318,30 +329,52 @@ class RolloutWriter:
     def _flush_chunk(self) -> None:
         if not self._pending or not next(iter(self._pending.values())):
             return
-        index = len(self._chunks)
+        index = len(self._chunk_jobs)
         count = len(next(iter(self._pending.values())))
         start = self._frame_count - count
+        arrays = {name: np.stack(values, axis=0) for name, values in self._pending.items()}
+        for values in self._pending.values():
+            values.clear()
+        if self._chunk_writer is None:
+            self._chunk_writer = ThreadPoolExecutor(1, thread_name_prefix="replay-chunks")
+        self._chunk_jobs.append(
+            self._chunk_writer.submit(self._write_chunk, index, start, count, arrays)
+        )
+
+    def _write_chunk(
+        self, index: int, start: int, count: int, arrays: dict[str, np.ndarray]
+    ) -> ChunkDescriptor:
         relative = f"chunks/frames-{index:06d}.npz"
         target = self._work_path / relative
         temporary = target.with_suffix(".npz.tmp")
-        arrays = {name: np.stack(values, axis=0) for name, values in self._pending.items()}
         with temporary.open("xb") as stream:
             np.savez_compressed(stream, **arrays)
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, target)
-        self._chunks.append(
-            ChunkDescriptor(
-                index=index,
-                file=relative,
-                start=start,
-                count=count,
-                bytes=target.stat().st_size,
-                sha256=_sha256(target),
-            )
+        return ChunkDescriptor(
+            index=index,
+            file=relative,
+            start=start,
+            count=count,
+            bytes=target.stat().st_size,
+            sha256=_sha256(target),
         )
-        for values in self._pending.values():
-            values.clear()
+
+    def _finish_chunks(self, *, raise_errors: bool = True) -> None:
+        """Wait for every chunk to be written (in order); stop the writer thread."""
+
+        try:
+            for job in self._chunk_jobs[len(self._chunks) :]:
+                try:
+                    self._chunks.append(job.result())
+                except Exception:
+                    if raise_errors:
+                        raise
+        finally:
+            if self._chunk_writer is not None:
+                self._chunk_writer.shutdown(wait=True)
+                self._chunk_writer = None
 
     def add_asset(
         self,
@@ -414,6 +447,7 @@ class RolloutWriter:
             raise ReplaySchemaError("summary run_id does not match writer run_id")
 
         self._flush_chunk()
+        self._finish_chunks()
         manifest = RolloutManifest(
             run_id=self.run_id,
             created_at=self.created_at,
@@ -446,6 +480,7 @@ class RolloutWriter:
         if self._finalized:
             raise ReplayStoreError("a finalized rollout cannot be aborted")
         if not self._aborted:
+            self._finish_chunks(raise_errors=False)
             shutil.rmtree(self._work_path, ignore_errors=True)
             self._aborted = True
 

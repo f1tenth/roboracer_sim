@@ -114,7 +114,7 @@ export class ReplayPlayer extends EventTarget {
         );
       }
     }
-    this.scene.render();
+    this.scene.render(now);
     this.animation = requestAnimationFrame((time) => this.tick(time));
   }
 

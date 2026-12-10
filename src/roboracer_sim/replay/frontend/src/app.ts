@@ -1031,14 +1031,28 @@ if (liveMode) {
     } else if (policyMode) {
       engineer.say(`Live play: ${info.policy ?? "the policy"} is driving. Space pauses; pick a speed below.`);
     }
+    let latestLive: { raw: ReplayFrame; frame: ReplayFrame; index: number; time: number } | null =
+      null;
+    let liveTelemetryPending = 0;
     drive = new LiveDrive(scene, required<HTMLElement>("live-hud"), timestep, {
       frame(raw, index) {
         const timestep = player.manifest?.timestep ?? 0.02;
         const frame = focusFrame(raw, scene.focus);
-        updateTelemetry({ frame, frameIndex: index, time: index * timestep });
         player.chartLive(index * timestep, frame, scene.focus);
-        agentsBar.update(raw);
         if (!scene.isPreview) engineer.observe(frame, index, true);
+        // The panel's numbers and the cars bar: once per screen frame with
+        // the newest values, not on every streamed frame (up to 50 a second
+        // of text rewrites and layout on the page's main thread).
+        latestLive = { raw, frame, index, time: index * timestep };
+        if (!liveTelemetryPending) {
+          liveTelemetryPending = requestAnimationFrame(() => {
+            liveTelemetryPending = 0;
+            const latest = latestLive;
+            if (!latest) return;
+            updateTelemetry({ frame: latest.frame, frameIndex: latest.index, time: latest.time });
+            agentsBar.update(latest.raw);
+          });
+        }
       },
       depth(values) {
         depthViewport.showValues(values);

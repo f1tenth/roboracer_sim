@@ -454,7 +454,7 @@ class RaceSession(TeleopSession):
                         followed["position"], self._speeds[self.focus], self._waypoint_clock
                     )
                 if publish:
-                    payload = frame_json(_live_view(frame, self.focus))
+                    payload = self._live_payload(_live_view(frame, self.focus))
                     payload["focus"] = self.focus
                     last_published = now
             sim_time += self.timestep

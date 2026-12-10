@@ -220,7 +220,6 @@ export class LiveDrive {
   private socket: WebSocket | null = null;
   private held = new Set<string>();
   private readonly playout: FramePlayout;
-  private animation = 0;
   private heartbeat = 0;
   private closed = false;
   /** While the car is picked up for placing, streamed poses do not move it. */
@@ -303,7 +302,10 @@ export class LiveDrive {
     document.addEventListener("visibilitychange", this.releaseAll);
     this.connect();
     this.heartbeat = window.setInterval(() => this.send(), 100);
-    this.animation = requestAnimationFrame(this.pose);
+    // Posed in the render loop itself (not a second animation loop, which
+    // ran after the render: each drawn frame showed the previous pose, and
+    // the order could flip, so motion stuttered).
+    this.scene.beforeRender = this.pose;
   }
 
   stop(): void {
@@ -313,7 +315,7 @@ export class LiveDrive {
     window.removeEventListener("blur", this.releaseAll);
     document.removeEventListener("visibilitychange", this.releaseAll);
     window.clearInterval(this.heartbeat);
-    cancelAnimationFrame(this.animation);
+    if (this.scene.beforeRender === this.pose) this.scene.beforeRender = null;
     this.socket?.close();
   }
 
@@ -417,7 +419,6 @@ export class LiveDrive {
   private readonly pose = (now: number): void => {
     const frame = this.playout.sample(now);
     if (frame && !this.placing) this.scene.showInterpolated(frame);
-    this.animation = requestAnimationFrame(this.pose);
   };
 
   private send(restart = false): void {

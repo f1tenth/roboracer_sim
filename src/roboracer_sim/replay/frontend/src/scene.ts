@@ -1832,7 +1832,14 @@ export class ReplayScene {
     if (name === "lidar" && this.lidarCloud) this.lidarCloud.object.visible = visible;
   }
 
-  render(): void {
+  /**
+   * Runs just before each render, in the same animation frame: live play
+   * poses the car here, so every drawn frame shows the pose sampled for it.
+   */
+  beforeRender: ((now: number) => void) | null = null;
+
+  render(now = performance.now()): void {
+    this.beforeRender?.(now);
     this.adaptQuality();
     this.resize();
     if (this.cameraMode !== "zed") this.orbit.update();

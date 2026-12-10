@@ -288,6 +288,23 @@ class WaypointRecorder:
 COMMANDS = ("record_start", "record_stop", "waypoints_start", "waypoints_stop")
 
 
+class _Notifying(deque):  # type: ignore[type-arg]
+    """A deque that wakes the live page's senders when something is added.
+
+    Each sender waits for this instead of polling on a timer (whose 15 ms
+    resolution on Windows delivered frames in uneven clumps).
+    """
+
+    def __init__(self, maxlen: int) -> None:
+        super().__init__(maxlen=maxlen)
+        self.wakers: set[Any] = set()
+
+    def append(self, item: Any) -> None:
+        super().append(item)
+        for wake in tuple(self.wakers):
+            wake()
+
+
 @dataclass
 class _Shared:
     keys: dict[str, bool] = field(default_factory=lambda: dict.fromkeys(CONTROL_KEYS, False))
@@ -297,12 +314,14 @@ class _Shared:
     commands: list[str] = field(default_factory=list)
     # The newest frames, so a slow sender still forwards every one in order.
     frames: deque[tuple[int, int, dict[str, Any]]] = field(
-        default_factory=lambda: deque(maxlen=64)
+        default_factory=lambda: _Notifying(maxlen=64)
     )
     frame_index: int = 0
     segment: int = 0
     # Notices for the page, numbered so every open tab gets each one.
-    events: deque[tuple[int, dict[str, Any]]] = field(default_factory=lambda: deque(maxlen=64))
+    events: deque[tuple[int, dict[str, Any]]] = field(
+        default_factory=lambda: _Notifying(maxlen=64)
+    )
     event_count: int = 0
     # Keys held in each open tab; the car sees any key held in any of them.
     tab_keys: dict[int, dict[str, bool]] = field(default_factory=dict)
@@ -457,6 +476,7 @@ class TeleopSession:
         self._depth_image: np.ndarray | None = None
         self._depth_seconds = 0.0
         self._depth_broken = False
+        self._depth_sent: Any = None
         self.live_run_id = ""
 
     # -- setup ---------------------------------------------------------------
@@ -555,6 +575,7 @@ class TeleopSession:
         if self._depth_camera is not None:
             self._depth_camera.close()
             self._depth_camera = None
+        self._depth_image = None  # the next image builds a new camera
         self.env = make(self.env.config)  # reloads the map, with its props
         self.track = self.env.track_spec
         self._reset = host_jit(self.env.reset)
@@ -710,9 +731,11 @@ class TeleopSession:
             )
             return far
         elapsed = time.perf_counter() - started
-        self._depth_seconds = (
-            elapsed if self._depth_image is None else 0.8 * self._depth_seconds + 0.2 * elapsed
-        )
+        # The first image also builds the camera (its scene and OpenGL
+        # context, a few hundred ms): that is set-up, not rendering.
+        if self._depth_image is not None:
+            seconds = self._depth_seconds
+            self._depth_seconds = elapsed if seconds == 0.0 else 0.8 * seconds + 0.2 * elapsed
         self._depth_image = image
         slowest = max(self._depth_every, round(1.0 / (5.0 * self.timestep)))
         needed = math.ceil(self._depth_seconds / (0.25 * self.timestep))
@@ -774,6 +797,21 @@ class TeleopSession:
             self._start_waypoints(frame)
         elif command == "waypoints_stop":
             self._finish_waypoints("stopped")
+
+    def _live_payload(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """``frame`` for the live page, its depth image only when it is a new one.
+
+        Depth is drawn 25 times a second or less, and the frames between
+        repeat the last image; the page keeps showing that one, so sending it
+        again only costs encoding, bandwidth, and decoding.
+        """
+
+        depth = frame.get("depth")
+        if depth is not None and depth is self._depth_sent:
+            frame = {name: value for name, value in frame.items() if name != "depth"}
+        else:
+            self._depth_sent = depth
+        return frame_json(frame)
 
     def _run(self) -> None:
         try:
@@ -912,7 +950,7 @@ class TeleopSession:
                     self._waypoint_clock += self.timestep
                     self._waypoints.add(frame["position"], self.speed, self._waypoint_clock)
                 if publish:
-                    payload = frame_json(frame)
+                    payload = self._live_payload(frame)
                     last_published = now
             else:
                 self.speed = float(np.asarray(info.speed))
@@ -1054,9 +1092,30 @@ def create_live_app(session: TeleopSession, *, allow_edits: bool = False) -> Any
             seen_event = session.shared.event_count
 
         async def send_frames() -> None:
+            loop = asyncio.get_running_loop()
+            fresh_items = asyncio.Event()
+
+            def wake() -> None:  # called on the sim thread
+                try:
+                    loop.call_soon_threadsafe(fresh_items.set)
+                except RuntimeError:  # the page's loop has closed
+                    pass
+
+            with session.shared.lock:
+                session.shared.frames.wakers.add(wake)
+                session.shared.events.wakers.add(wake)
+            try:
+                await _send_loop(fresh_items)
+            finally:
+                with session.shared.lock:
+                    session.shared.frames.wakers.discard(wake)
+                    session.shared.events.wakers.discard(wake)
+
+        async def _send_loop(fresh_items: asyncio.Event) -> None:
             nonlocal seen_event
             sent = -1
             while True:
+                fresh_items.clear()
                 with session.shared.lock:
                     fresh = [item for item in session.shared.frames if item[0] > sent]
                     events = [
@@ -1087,7 +1146,12 @@ def create_live_app(session: TeleopSession, *, allow_edits: bool = False) -> Any
                         {"frame": frame, "index": index, "segment": segment, **state}
                     )
                     sent = index
-                await asyncio.sleep(0.005)
+                # Until the sim publishes again (or a quarter second passes,
+                # for the play state: rate, pause, achieved speed).
+                try:
+                    await asyncio.wait_for(fresh_items.wait(), 0.25)
+                except TimeoutError:
+                    pass
 
         sender = asyncio.create_task(send_frames())
         try:

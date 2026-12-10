@@ -384,7 +384,7 @@ def make_policy(
             return project_to_reference(
                 route,
                 position,
-                previous_segment=int(np.asarray(jax.device_get(state.reference_index))),
+                previous_segment=int(np.asarray(state.reference_index)),
                 window=window,
                 heading=heading,
             )
@@ -404,8 +404,8 @@ def make_policy(
         return projection
 
     def policy(_: Any, _observation: jax.Array, state: Any) -> jax.Array:
-        qpos = np.asarray(jax.device_get(state.data.qpos), dtype=np.float64)
-        qvel = np.asarray(jax.device_get(state.data.qvel), dtype=np.float64)
+        qpos = np.asarray(state.data.qpos, dtype=np.float64)
+        qvel = np.asarray(state.data.qvel, dtype=np.float64)
         rotation = _quaternion_to_matrix_wxyz(qpos[3:7])
         body_speed = float((rotation.T @ qvel[:3])[0])
         projection = locate(qpos[:3], rotation[:, 0], state)
@@ -436,7 +436,7 @@ def make_policy(
         loose_climb = 0.34 <= phase <= 0.52
         recovering_traction = (
             loose_climb
-            and int(np.asarray(jax.device_get(state.step))) > 25
+            and int(np.asarray(state.step)) > 25
             and abs(body_speed) < controller.traction_recovery_threshold
         )
         if recovering_traction:

@@ -86,8 +86,9 @@ def host_jit(function: Callable[..., Any], **jit_options: Any) -> Callable[..., 
     compiled = jax.jit(packed, **jit_options)
 
     def call(*args: Any, **kwargs: Any) -> Any:
-        index, buffers = jax.device_get(compiled(*args, **kwargs))
-        return _unpack(buffers, layouts[int(index)])
+        index, buffers = compiled(*args, **kwargs)
+        # Straight to NumPy: jax.device_get would walk this as a tree first.
+        return _unpack([np.asarray(buffer) for buffer in buffers], layouts[int(index)])
 
     call.__wrapped__ = function  # type: ignore[attr-defined]
     return call

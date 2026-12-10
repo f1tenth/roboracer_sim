@@ -8,7 +8,7 @@
     "name": "uplot"
   },
   "index.html": {
-    "file": "assets/index-D5no-zqj.js",
+    "file": "assets/index-Dy8zbo2M.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -29,7 +29,7 @@
     ]
   },
   "src/app.ts": {
-    "file": "assets/app-Bpu1PNSf.js",
+    "file": "assets/app-D7TFFtFL.js",
     "name": "app",
     "src": "src/app.ts",
     "isDynamicEntry": true,
