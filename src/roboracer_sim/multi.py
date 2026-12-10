@@ -132,6 +132,7 @@ class MultiCarWorld:
         import mujoco
         from mujoco import mjx
 
+        from .host_transfer import host_jit
         from .model import apply_exact_heightfield, scene_source
 
         if not envs:
@@ -276,11 +277,16 @@ class MultiCarWorld:
                     state, action, data, repaired, extra, collision=struck
                 )
 
+            # Each returns its outputs packed into a few buffers, unpacked as
+            # NumPy on the host (see host_transfer): a car's state and info are
+            # some 170 small arrays, and returning them one by one cost more
+            # than the physics. States stay on the host between steps; NumPy
+            # inputs to the compiled calls are cheap.
             self._compiled[id(env)] = (
-                jax.jit(controls),
-                jax.jit(finish),
-                jax.jit(env.reset),
-                jax.jit(env.reset_at),
+                host_jit(controls),
+                host_jit(finish),
+                host_jit(env.reset),
+                host_jit(env.reset_at),
             )
         # The strike rule of MjxRacingEnv._collision, for each car's contacts
         # in the shared world: its chassis touching the track, or a tyre
@@ -328,8 +334,8 @@ class MultiCarWorld:
 
     # -- placing cars -----------------------------------------------------------
     def _write_car(self, index: int, state: Any) -> None:
-        qpos = np.asarray(self._jax.device_get(state.data.qpos), dtype=np.float64)
-        qvel = np.asarray(self._jax.device_get(state.data.qvel), dtype=np.float64)
+        qpos = np.asarray(state.data.qpos, dtype=np.float64)
+        qvel = np.asarray(state.data.qvel, dtype=np.float64)
         self.data.qpos[self._qpos[index]] = qpos
         self.data.qvel[self._dof[index]] = qvel
 
@@ -392,9 +398,7 @@ class MultiCarWorld:
         repaired = []
         for index, (env, action) in enumerate(zip(self.envs, actions, strict=True)):
             controls = self._compiled[id(env)][0]
-            ctrl, xfrc, friction, flag = self._jax.device_get(
-                controls(self.states[index], action)
-            )
+            ctrl, xfrc, friction, flag = controls(self.states[index], action)
             data.ctrl[self._ctrl[index]] = ctrl
             bodies = self._bodies[index]
             data.xfrc_applied[bodies[bodies >= 0]] = np.asarray(xfrc)[bodies >= 0]
@@ -445,8 +449,6 @@ class MultiCarWorld:
         scanner's height, or (``surface_hits=False``) the gym's footprint
         rectangles (its ``ray_cast``)."""
 
-        import jax.numpy as jnp
-
         from .lidar import car_vertices, ray_cast_cars, scan_angles
 
         shapes = self._car_shapes
@@ -489,11 +491,11 @@ class MultiCarWorld:
                 seen = ray_cast_cars(pose[:3], scan, scan_angles(lidar), others).astype(
                     np.float32
                 )
-            info = result.info.replace(lidar_scan=jnp.asarray(seen))
+            info = result.info.replace(lidar_scan=seen)
             observation = result.observation
             if lidar.in_observation:
-                tail = np.clip(seen / lidar.max_range, 0.0, 1.0)
-                observation = jnp.asarray(observation).at[-lidar.num_beams :].set(tail)
+                observation = np.array(observation)
+                observation[-lidar.num_beams :] = np.clip(seen / lidar.max_range, 0.0, 1.0)
                 self.observations[index] = observation
             patched.append(dataclasses.replace(result, info=info, observation=observation))
         return patched

@@ -33,6 +33,7 @@ from typing import Any
 
 import numpy as np
 
+from ..host_transfer import host_jit
 from .depth_camera import DepthCamera, DepthCameraConfig, open_depth_camera
 
 DEFAULT_PORT = 8766
@@ -46,6 +47,8 @@ SENSITIVITY_RANGE = (0.25, 2.0)
 # Keyboard teleop compiles the car for at least this top speed, so the page's
 # Top speed + can raise the limit above --max-speed during a drive.
 TELEOP_SPEED_CEILING = 10.0
+# The live depth panel's frame rate, at most (lower where rendering is slow).
+DEPTH_HZ = 25.0
 
 
 @dataclass
@@ -428,9 +431,12 @@ class TeleopSession:
         self.saved_paths: list[str] = []
         self.shared = _Shared(rate=parse_rate(rate))
         self._record_on_start = record
-        self._reset = jax.jit(self.env.reset)
-        self._reset_at = jax.jit(self.env.reset_at)
-        self._step = jax.jit(self.env.step)
+        # Results come back as NumPy, packed into a few buffers (see
+        # host_transfer): returning the state and info array by array cost
+        # more than the physics.
+        self._reset = host_jit(self.env.reset)
+        self._reset_at = host_jit(self.env.reset_at)
+        self._step = host_jit(self._keyed_step)
         self._jax = jax
         self._writer: Any = None
         self._publishers: list[threading.Thread] = []
@@ -443,6 +449,14 @@ class TeleopSession:
         # OpenGL context.
         self._depth_config = DepthCameraConfig() if depth else None
         self._depth_camera: DepthCamera | None = None
+        # Depth is drawn at most DEPTH_HZ (the last image fills the frames in
+        # between), and less often where one image is slow to render (no
+        # GPU, software OpenGL): see _render_depth.
+        self._depth_every = max(1, round(1.0 / (DEPTH_HZ * self.timestep)))
+        self._depth_wait = 0
+        self._depth_image: np.ndarray | None = None
+        self._depth_seconds = 0.0
+        self._depth_broken = False
         self.live_run_id = ""
 
     # -- setup ---------------------------------------------------------------
@@ -458,8 +472,8 @@ class TeleopSession:
         action = np.zeros(2, dtype=np.float32)
         # One step compiles the jitted physics before the clock starts, and
         # one placement compiles "place the car here" so the first is instant.
-        self._step(self._jax.random.PRNGKey(1), state, action)
-        start = np.asarray(self._jax.device_get(state.data.qpos))
+        self._step(np.int32(1), state, action)
+        start = np.asarray(state.data.qpos)
         self._reset_at(start[:2], np.float32(0.0))
         if self.policy is not None:
             # The policy compiles on its first call too: do it now, not
@@ -543,9 +557,9 @@ class TeleopSession:
             self._depth_camera = None
         self.env = make(self.env.config)  # reloads the map, with its props
         self.track = self.env.track_spec
-        self._reset = self._jax.jit(self.env.reset)
-        self._reset_at = self._jax.jit(self.env.reset_at)
-        self._step = self._jax.jit(self.env.step)
+        self._reset = host_jit(self.env.reset)
+        self._reset_at = host_jit(self.env.reset_at)
+        self._step = host_jit(self._keyed_step)
         self.driver.reset()
         self.speed = 0.0
         self._index = 0
@@ -639,26 +653,80 @@ class TeleopSession:
 
     # -- loop --------------------------------------------------------------------
     def _with_depth(
-        self, frame: dict[str, Any], state: Any, *, camera_here: bool = False
+        self,
+        frame: dict[str, Any],
+        state: Any,
+        *,
+        camera_here: bool = False,
+        force: bool = False,
     ) -> dict[str, Any]:
-        """Add the ZED depth image for ``state`` (all far if rendering fails)."""
+        """Add the ZED depth image for ``state`` (all far if rendering fails).
+
+        ``force`` renders it now (a placement), not the last image.
+        """
 
         config = self._depth_config
         if config is None:
             return frame
-        qpos = np.asarray(self._jax.device_get(state.data.qpos))
+        qpos = np.asarray(state.data.qpos)
         if camera_here:
             # Setup runs on another thread than the physics: a one-off camera.
             with DepthCamera(self.env.model_mujoco, config) as camera:
                 frame["depth"] = camera.render(qpos)
             return frame
-        if self._depth_camera is None:
-            self._depth_camera = DepthCamera(self.env.model_mujoco, config)
-        try:
-            frame["depth"] = self._depth_camera.render(qpos)
-        except Exception:
-            frame["depth"] = np.ones((config.height, config.width), dtype=np.float16)
+
+        def render() -> np.ndarray:
+            if self._depth_camera is None:
+                self._depth_camera = DepthCamera(self.env.model_mujoco, config)
+            return self._depth_camera.render(qpos)
+
+        frame["depth"] = self._render_depth(render, force=force)
         return frame
+
+    def _render_depth(self, render: Any, *, force: bool = False) -> np.ndarray:
+        """A depth image for this frame: freshly rendered, or the last one.
+
+        Renders every ``_depth_every`` steps (``force``: now). Where one image
+        takes more than a quarter of a control interval, renders less often,
+        down to 5 per second, so the camera cannot hold the sim below real
+        time. If the camera cannot render at all, the frames read all far.
+        """
+
+        config = self._depth_config
+        far = np.ones((config.height, config.width), dtype=np.float16)
+        if self._depth_broken:
+            return far
+        self._depth_wait -= 1
+        if self._depth_image is not None and self._depth_wait > 0 and not force:
+            return self._depth_image
+        started = time.perf_counter()
+        try:
+            image = render()
+        except Exception as error:
+            self._depth_broken = True
+            print(
+                f"depth camera unavailable here ({error}); running without it",
+                flush=True,
+            )
+            return far
+        elapsed = time.perf_counter() - started
+        self._depth_seconds = (
+            elapsed if self._depth_image is None else 0.8 * self._depth_seconds + 0.2 * elapsed
+        )
+        self._depth_image = image
+        slowest = max(self._depth_every, round(1.0 / (5.0 * self.timestep)))
+        needed = math.ceil(self._depth_seconds / (0.25 * self.timestep))
+        every = min(slowest, max(self._depth_every, needed))
+        if every > self._depth_every and not getattr(self, "_depth_slow_noted", False):
+            self._depth_slow_noted = True
+            print(
+                f"depth camera: {1000 * self._depth_seconds:.0f} ms per image on this "
+                f"machine; showing it at {1.0 / (every * self.timestep):.0f} Hz to keep "
+                "the sim real time (--no-depth turns it off)",
+                flush=True,
+            )
+        self._depth_wait = every
+        return image
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="teleop-physics", daemon=True)
@@ -707,6 +775,12 @@ class TeleopSession:
         elif command == "waypoints_stop":
             self._finish_waypoints("stopped")
 
+    def _keyed_step(self, index: Any, state: Any, action: Any) -> Any:
+        """``env.step`` with this step's key, derived in the same compiled call."""
+
+        key = self._jax.random.fold_in(self._jax.random.PRNGKey(self.seed), index)
+        return self.env.step(key, state, action)
+
     def _run(self) -> None:
         try:
             self._drive()
@@ -744,7 +818,6 @@ class TeleopSession:
     def _drive(self) -> None:
         from ..training.common import _frame, _termination_reason
 
-        jax = self._jax
         self._index = 0
         frame: dict[str, Any] = self._frame0
         if self._record_on_start:
@@ -786,6 +859,7 @@ class TeleopSession:
                         model_ids=self.env.model_ids,
                     ),
                     self._state,
+                    force=True,
                 )
                 with self.shared.lock:
                     self.shared.frame_index += 1
@@ -810,14 +884,15 @@ class TeleopSession:
                 continue
             if self.policy is not None:
                 action = np.asarray(
-                    jax.device_get(self.policy(None, self._observation, self._state)),
+                    self.policy(None, self._observation, self._state),
                     dtype=np.float32,
                 )
             else:
                 action = self.driver.update(keys, self.speed)
             self._index += 1
-            key = jax.random.fold_in(jax.random.PRNGKey(self.seed), self._index)
-            self._observation, state, reward, done, info = self._step(key, self._state, action)
+            self._observation, state, reward, done, info = self._step(
+                np.int32(self._index), self._state, action
+            )
             self._state = state
             ended = bool(np.asarray(done))
             now = time.perf_counter()
@@ -846,7 +921,7 @@ class TeleopSession:
                     payload = frame_json(frame)
                     last_published = now
             else:
-                self.speed = float(np.asarray(jax.device_get(info.speed)))
+                self.speed = float(np.asarray(info.speed))
             sim_time += self.timestep
             history.append((now, sim_time))
             while len(history) > 2 and now - history[0][0] > 1.0:

@@ -239,7 +239,12 @@ class RaceSession(TeleopSession):
         return frames
 
     def _with_depth(
-        self, frame: dict[str, Any], state: Any, *, camera_here: bool = False
+        self,
+        frame: dict[str, Any],
+        state: Any,
+        *,
+        camera_here: bool = False,
+        force: bool = False,
     ) -> dict[str, Any]:
         """The followed car's ZED depth, with the other cars in view."""
 
@@ -247,27 +252,33 @@ class RaceSession(TeleopSession):
         if config is None:
             return frame
         focus = self.focus
-        qpos = np.asarray(self._jax.device_get(self.world.states[focus].data.qpos))
+        qpos = np.asarray(self.world.states[focus].data.qpos)
         others = []
         for index in range(len(self.agents)):
             if index == focus:
                 continue
             # Its joints too, so its wheels steer, bounce, and spin in view.
-            others.append(np.asarray(self._jax.device_get(self.world.states[index].data.qpos)))
+            others.append(np.asarray(self.world.states[index].data.qpos))
         if camera_here:
             with DepthCamera(self.env.model_mujoco, config, others=len(others)) as camera:
                 frame["depth"] = camera.render(qpos, others)
             return frame
-        if self._depth_camera is None:
-            self._depth_camera = DepthCamera(self.env.model_mujoco, config, others=len(others))
-        try:
-            frame["depth"] = self._depth_camera.render(qpos, others)
-        except Exception:
-            frame["depth"] = np.ones((config.height, config.width), dtype=np.float16)
+
+        def render() -> np.ndarray:
+            if self._depth_camera is None:
+                self._depth_camera = DepthCamera(
+                    self.env.model_mujoco, config, others=len(others)
+                )
+            return self._depth_camera.render(qpos, others)
+
+        # Following another car shows its view at once, not the last image.
+        force = force or focus != getattr(self, "_depth_focus", focus)
+        self._depth_focus = focus
+        frame["depth"] = self._render_depth(render, force=force)
         return frame
 
-    def _compose(self, frames: list[dict[str, Any]]) -> dict[str, Any]:
-        return self._with_depth(race_frame(frames, 0), None)
+    def _compose(self, frames: list[dict[str, Any]], *, force: bool = False) -> dict[str, Any]:
+        return self._with_depth(race_frame(frames, 0), None, force=force)
 
     # -- setup ---------------------------------------------------------------------
     def prepare(self) -> None:
@@ -381,13 +392,13 @@ class RaceSession(TeleopSession):
                 self.focus = focus
             if restart:
                 self._restart("restarted")
-                frame = self._compose(self._car_frames(actions, None))
+                frame = self._compose(self._car_frames(actions, None), force=True)
             if place is not None:
                 agent_index, x, y, yaw = self._placement(place)
                 world.place(agent_index, x, y, yaw)
                 if self.agents[agent_index].keyboard:
                     self.driver.reset()
-                frame = self._compose(self._car_frames(actions, None))
+                frame = self._compose(self._car_frames(actions, None), force=True)
                 with self.shared.lock:
                     self.shared.frame_index += 1
                     self.shared.segment += 1
@@ -417,18 +428,16 @@ class RaceSession(TeleopSession):
                 if agent.keyboard:
                     actions[index] = self.driver.update(keys, self._speeds[index])
                 else:
-                    actions[index] = np.asarray(
-                        jax.device_get(
-                            agent.policy(
-                                agent.params, world.observations[index], world.states[index]
-                            )
-                        ),
-                        dtype=np.float32,
+                    action = agent.policy(
+                        agent.params, world.observations[index], world.states[index]
                     )
+                    if isinstance(action, jax.Array):
+                        action = jax.device_get(action)
+                    actions[index] = np.asarray(action, dtype=np.float32)
             results = world.step(actions)
             self._index += 1
             for index, result in enumerate(results):
-                self._speeds[index] = float(np.asarray(jax.device_get(result.info.speed)))
+                self._speeds[index] = float(np.asarray(result.info.speed))
             now = time.perf_counter()
             ended = [index for index, result in enumerate(results) if result.done]
             publish = rate <= 1.0 or bool(ended) or now - last_published >= 1.0 / 30.0

@@ -1,6 +1,6 @@
 {
-  "_three-CuRQ2a3z.js": {
-    "file": "assets/three-CuRQ2a3z.js",
+  "_three-DieJM7X9.js": {
+    "file": "assets/three-DieJM7X9.js",
     "name": "three"
   },
   "_uplot-CfTC3R5v.js": {
@@ -8,7 +8,7 @@
     "name": "uplot"
   },
   "index.html": {
-    "file": "assets/index-DaW2SzXU.js",
+    "file": "assets/index-D5no-zqj.js",
     "name": "index",
     "src": "index.html",
     "isEntry": true,
@@ -20,21 +20,21 @@
     ]
   },
   "node_modules/@sparkjsdev/spark/dist/spark.module.js": {
-    "file": "assets/spark.module-D9JuOW0Z.js",
+    "file": "assets/spark.module-DHGbQT1M.js",
     "name": "spark.module",
     "src": "node_modules/@sparkjsdev/spark/dist/spark.module.js",
     "isDynamicEntry": true,
     "imports": [
-      "_three-CuRQ2a3z.js"
+      "_three-DieJM7X9.js"
     ]
   },
   "src/app.ts": {
-    "file": "assets/app-BKXWoRyT.js",
+    "file": "assets/app-Bpu1PNSf.js",
     "name": "app",
     "src": "src/app.ts",
     "isDynamicEntry": true,
     "imports": [
-      "_three-CuRQ2a3z.js",
+      "_three-DieJM7X9.js",
       "_uplot-CfTC3R5v.js",
       "index.html"
     ],

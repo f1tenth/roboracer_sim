@@ -88,3 +88,50 @@ def test_other_cars_appear_as_the_car_itself_not_a_box() -> None:
     # box would fill.
     assert box.mean() < 0.85
     assert np.any(np.abs(turned - with_car) > 0.01)
+
+
+def test_windowed_terrain_renders_what_the_whole_terrain_does() -> None:
+    """A big track draws only the terrain near the camera, with the same image."""
+
+    import jax
+
+    from roboracer_sim import EnvConfig, TrackConfig, make
+    from roboracer_sim.replay import depth_camera
+    from roboracer_sim.replay.depth_camera import DepthCamera
+
+    env = make(EnvConfig(backend="mjx", track=TrackConfig(track="red_bull_ring")))
+    model = env.model_mujoco
+    _, state = jax.jit(env.reset)(jax.random.PRNGKey(0))
+    start = np.asarray(state.data.qpos, dtype=np.float64)
+    reference = env.track_spec.reference_line
+    points = np.asarray(reference.points)
+    tangents = np.asarray(reference.tangents)
+    poses = []
+    # Along the track (the window follows) and across it (it jumps).
+    for index in [*range(0, 120, 6), *np.linspace(0, len(points) - 1, 8).astype(int)]:
+        qpos = start.copy()
+        qpos[:3] = points[index] + (0.0, 0.0, 0.05)
+        yaw = np.arctan2(tangents[index, 1], tangents[index, 0])
+        qpos[3:7] = (np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2))
+        poses.append(qpos)
+    try:
+        windowed = DepthCamera(model, others=1)
+    except Exception as error:  # noqa: BLE001 - no OpenGL here
+        pytest.skip(f"no OpenGL context for offscreen rendering here: {error}")
+    with windowed:
+        assert windowed._terrain is not None, "a big track should be windowed"
+        images = [windowed.render(qpos, [poses[0]]) for qpos in poses]
+    whole_scene = depth_camera._build_scene
+    depth_camera._build_scene = lambda model, **options: whole_scene(
+        model, **{**options, "window": None}
+    )
+    try:
+        with DepthCamera(model, others=1) as whole:
+            assert whole._terrain is None
+            expected = [whole.render(qpos, [poses[0]]) for qpos in poses]
+    finally:
+        depth_camera._build_scene = whole_scene
+    difference = np.abs(np.asarray(images, np.float32) - np.asarray(expected, np.float32))
+    # Identical but for float rounding at a quantisation step (1/2048).
+    assert difference.max() <= 1.0 / 1024.0
+    assert np.mean(difference > 0) < 1e-3

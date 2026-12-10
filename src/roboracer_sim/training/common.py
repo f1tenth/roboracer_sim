@@ -16,6 +16,7 @@ import jax
 import numpy as np
 
 from ..env_types import TerminationCode
+from ..host_transfer import device_get_packed
 
 REWARD_COMPONENT_NAMES = (
     "progress",
@@ -109,15 +110,26 @@ def load_checkpoint(path: str | os.PathLike[str], target: Any) -> Any:
     return flax.serialization.from_bytes(target, Path(path).expanduser().read_bytes())
 
 
+def _host(value: Any) -> Any:
+    """``value`` on the host: copied from the device only if it lives there.
+
+    ``jax.device_get`` walks its argument as a pytree even for a plain NumPy
+    value, which costs microseconds per call; a replay frame reads dozens of
+    already-copied scalars per car per step, so skip it for those.
+    """
+
+    return jax.device_get(value) if isinstance(value, jax.Array) else value
+
+
 def _host_scalar(value: Any, default: float = 0.0) -> float:
     if value is None:
         return default
-    result = float(np.asarray(jax.device_get(value)).reshape(()))
+    result = float(np.asarray(_host(value)).reshape(()))
     return result if math.isfinite(result) else default
 
 
 def _host_bool(value: Any) -> bool:
-    return bool(np.asarray(jax.device_get(value)).reshape(()))
+    return bool(np.asarray(_host(value)).reshape(()))
 
 
 def _optional_lap_time(value: Any) -> np.float32:
@@ -125,7 +137,7 @@ def _optional_lap_time(value: Any) -> np.float32:
 
     if value is None:
         return np.float32(np.nan)
-    result = float(np.asarray(jax.device_get(value)).reshape(()))
+    result = float(np.asarray(_host(value)).reshape(()))
     if not math.isfinite(result) or result <= 0.0 or result >= 1.0e30:
         return np.float32(np.nan)
     return np.float32(result)
@@ -174,18 +186,18 @@ def _termination_reason(info: Any, done: bool) -> str:
 def _pose_fields(state: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     data = getattr(state, "data", None)
     if data is not None and hasattr(data, "qpos"):
-        qpos = np.asarray(jax.device_get(data.qpos))
-        qvel = np.asarray(jax.device_get(data.qvel))
+        qpos = np.asarray(_host(data.qpos))
+        qvel = np.asarray(_host(data.qvel))
         return (
             np.asarray(qpos[:3], dtype=np.float32),
             np.asarray(qpos[3:7], dtype=np.float32),
             np.asarray(qvel[:3], dtype=np.float32),
         )
     position = np.asarray(
-        jax.device_get(getattr(state, "previous_position", np.zeros(3))), dtype=np.float32
+        _host(getattr(state, "previous_position", np.zeros(3))), dtype=np.float32
     )
     velocity = np.asarray(
-        jax.device_get(getattr(state, "previous_velocity", np.zeros(3))), dtype=np.float32
+        _host(getattr(state, "previous_velocity", np.zeros(3))), dtype=np.float32
     )
     return (
         position.reshape(3),
@@ -211,7 +223,7 @@ def _vehicle_joint_fields(
     if model is None or model_ids is None or data is None or not hasattr(data, "qpos"):
         return {}
 
-    qpos = np.asarray(jax.device_get(data.qpos))
+    qpos = np.asarray(_host(data.qpos))
     if qpos.ndim != 1:
         raise ValueError("replay export requires an unbatched MuJoCo qpos vector")
     qpos_addresses = np.asarray(model.jnt_qposadr, dtype=np.int64)
@@ -255,7 +267,7 @@ def _host_view(state: Any, info: Any, action: Any, reward: Any) -> tuple[Any, ..
     }
     if data is not None and hasattr(data, "qpos"):
         wanted["qpos"], wanted["qvel"] = data.qpos, data.qvel
-    host, info, action, reward = jax.device_get((wanted, info, action, reward))
+    host, info, action, reward = device_get_packed((wanted, info, action, reward))
     view = SimpleNamespace(**{k: v for k, v in host.items() if k not in ("qpos", "qvel")})
     if "qpos" in host:
         view.data = SimpleNamespace(qpos=host["qpos"], qvel=host["qvel"])
@@ -272,8 +284,9 @@ def _frame(
     model_ids: Any | None = None,
     env: Any | None = None,
 ) -> dict[str, Any]:
-    lidar = _lidar_fields(env, state, info)
+    device_state = state
     state, info, action, reward = _host_view(state, info, action, reward)
+    lidar = _lidar_fields(env, device_state, info)
     position, orientation, velocity = _pose_fields(state)
     terms = getattr(info, "rewards", None)
     components = np.asarray(
@@ -289,7 +302,7 @@ def _frame(
         "position": position,
         "orientation": orientation,
         "linear_velocity": velocity,
-        "action": np.asarray(jax.device_get(action), dtype=np.float32),
+        "action": np.asarray(_host(action), dtype=np.float32),
         "reward": np.float32(_host_scalar(reward)),
         "reward_components": components,
         "progress": np.float32(_host_scalar(metric("progress"))),
@@ -351,8 +364,8 @@ def _lidar_fields(env: Any, state: Any, info: Any) -> dict[str, np.ndarray]:
     scan = getattr(info, "lidar_scan", None)
     if scan is not None and np.size(scan):
         return {
-            "lidar_scan": np.asarray(jax.device_get(scan), dtype=np.float32),
-            "lidar_pose": np.asarray(jax.device_get(info.lidar_pose), dtype=np.float32),
+            "lidar_scan": np.asarray(_host(scan), dtype=np.float32),
+            "lidar_pose": np.asarray(_host(info.lidar_pose), dtype=np.float32),
         }
     lidar = getattr(getattr(env, "config", None), "lidar", None)
     if lidar is None or not lidar.enabled or not hasattr(env, "lidar_pose"):

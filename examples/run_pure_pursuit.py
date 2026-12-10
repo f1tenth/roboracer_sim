@@ -292,31 +292,38 @@ def pure_pursuit_action(
     config: PurePursuitConfig,
     *,
     obstacle_sector: bool = False,
-) -> jax.Array:
-    """Return physical ``(steering radians, target speed m/s)`` controls."""
+    xp: Any = jnp,
+) -> Any:
+    """Return physical ``(steering radians, target speed m/s)`` controls.
 
-    target = jnp.asarray(target_body, dtype=jnp.float32)
-    distance_squared = jnp.maximum(target[0] ** 2 + target[1] ** 2, 1.0e-6)
+    ``xp`` is the array module: ``jax.numpy`` (traceable, the default) or
+    ``numpy``, which the live policy uses. Run eagerly, each ``jax.numpy``
+    operation is a separate dispatch; for this handful of scalar operations
+    NumPy is tens of times faster per call.
+    """
+
+    target = xp.asarray(target_body, dtype=xp.float32)
+    distance_squared = xp.maximum(target[0] ** 2 + target[1] ** 2, 1.0e-6)
     curvature = 2.0 * target[1] / distance_squared
-    steering = jnp.clip(
-        jnp.arctan(config.wheelbase * curvature),
+    steering = xp.clip(
+        xp.arctan(config.wheelbase * curvature),
         -config.steering_limit,
         config.steering_limit,
     )
-    lateral_acceleration_speed = jnp.sqrt(
-        config.maximum_lateral_acceleration / jnp.maximum(jnp.abs(curvature), 0.05)
+    lateral_acceleration_speed = xp.sqrt(
+        config.maximum_lateral_acceleration / xp.maximum(xp.abs(curvature), 0.05)
     )
-    target_speed = jnp.minimum(
-        config.authored_speed_scale * jnp.asarray(authored_speed, dtype=jnp.float32),
+    target_speed = xp.minimum(
+        config.authored_speed_scale * xp.asarray(authored_speed, dtype=xp.float32),
         lateral_acceleration_speed,
     )
-    target_speed = jnp.clip(target_speed, config.minimum_speed, config.maximum_speed)
-    target_speed = jnp.where(
+    target_speed = xp.clip(target_speed, config.minimum_speed, config.maximum_speed)
+    target_speed = xp.where(
         obstacle_sector,
-        jnp.minimum(target_speed, config.obstacle_speed),
+        xp.minimum(target_speed, config.obstacle_speed),
         target_speed,
     )
-    return jnp.asarray((steering, target_speed), dtype=jnp.float32)
+    return xp.asarray((steering, target_speed), dtype=xp.float32)
 
 
 def _planned_phase(
@@ -424,6 +431,7 @@ def make_policy(
             authored_speed,
             controller,
             obstacle_sector=obstacle_sector,
+            xp=np,
         )
         loose_climb = 0.34 <= phase <= 0.52
         recovering_traction = (
@@ -432,8 +440,8 @@ def make_policy(
             and abs(body_speed) < controller.traction_recovery_threshold
         )
         if recovering_traction:
-            action = action.at[0].multiply(controller.traction_recovery_steering_scale)
-            action = action.at[1].set(controller.traction_recovery_speed)
+            action[0] *= controller.traction_recovery_steering_scale
+            action[1] = controller.traction_recovery_speed
         return action
 
     return policy, route, route_offset
@@ -487,7 +495,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--replay-root",
         type=Path,
-        default=Path("artifacts/tailnet_web_report_rollouts"),
+        default=Path("artifacts/rollouts"),
     )
     parser.add_argument(
         "--no-depth",

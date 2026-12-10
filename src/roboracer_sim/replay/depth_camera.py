@@ -15,6 +15,7 @@ recorded without depth.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
@@ -31,6 +32,8 @@ __all__ = ["DepthCamera", "DepthCameraConfig", "open_depth_camera"]
 
 
 _BACKEND_LOCK = threading.Lock()
+# Metres the car can move before the depth scene's terrain window follows it.
+WINDOW_SLACK = 2.5
 
 
 def _offscreen_renderer(mujoco: Any, model: Any, height: int, width: int) -> Any:
@@ -101,6 +104,26 @@ def depth_scene(model: Any, *, wall_rise: float = 0.15, others: int = 0) -> Any:
     body carrying a camera.
     """
 
+    return _build_scene(model, wall_rise=wall_rise, others=others)[0]
+
+
+def _build_scene(
+    model: Any,
+    *,
+    wall_rise: float = 0.15,
+    others: int = 0,
+    window: float | None = None,
+) -> tuple[Any, _TerrainWindow | None]:
+    """:func:`depth_scene`, and with ``window`` (metres) its terrain windowed.
+
+    The camera sees only ``depth_max`` metres ahead, yet drawing a big
+    track's whole heightfield (a million triangles and thousands of wall
+    columns) took most of each image. With ``window`` set and a terrain much
+    larger than that, the scene holds a ``2 * window`` metre square of
+    heightfield and a pool of wall boxes instead, which
+    :class:`_TerrainWindow` keeps filled with the terrain around the camera.
+    """
+
     import mujoco
     from scipy import ndimage
 
@@ -112,6 +135,7 @@ def depth_scene(model: Any, *, wall_rise: float = 0.15, others: int = 0) -> Any:
     # that are not there (stray near pixels on silhouettes).
     spec.visual.quality.offsamples = 0
     world = spec.worldbody
+    terrain: _TerrainWindow | None = None
     primitive = {
         int(mujoco.mjtGeom.mjGEOM_PLANE),
         int(mujoco.mjtGeom.mjGEOM_SPHERE),
@@ -141,12 +165,48 @@ def depth_scene(model: Any, *, wall_rise: float = 0.15, others: int = 0) -> Any:
             ground = np.where(steep, floor, elevation)
             low, high = float(ground.min()), float(ground.max())
             span = max(high - low, 1e-3)
+            normalised = (ground - low) / span
+            centres, halves = _column_boxes(elevation, floor, steep, size, position)
+            dx = 2.0 * size[0] / max(columns - 1, 1)
+            dy = 2.0 * size[1] / max(rows - 1, 1)
+            wx = min(columns, math.ceil(2.0 * window / dx) + 1) if window else columns
+            wy = min(rows, math.ceil(2.0 * window / dy) + 1) if window else rows
+            upright = np.allclose(model.geom_quat[geom], (1.0, 0.0, 0.0, 0.0))
+            if terrain is None and upright and 2 * wx * wy <= rows * columns:
+                name = f"terrain_{field}"
+                spec.add_hfield(
+                    name=name,
+                    nrow=wy,
+                    ncol=wx,
+                    size=[0.5 * (wx - 1) * dx, 0.5 * (wy - 1) * dy, span, size[3]],
+                    userdata=[0.0] * (wx * wy),
+                )
+                world.add_geom(
+                    name=name,
+                    type=mujoco.mjtGeom.mjGEOM_HFIELD,
+                    hfieldname=name,
+                    pos=[position[0], position[1], position[2] + low],
+                )
+                origin = position[:2] - size[:2]
+                pool = _pool_size(centres, halves, origin, (dx, dy), (rows, columns), (wx, wy))
+                for index in range(pool):
+                    world.add_geom(
+                        name=f"wall_{index}",
+                        type=mujoco.mjtGeom.mjGEOM_BOX,
+                        size=[1e-3, 1e-3, 1e-3],
+                        pos=[0.0, 0.0, -1000.0],
+                    )
+                terrain = _TerrainWindow(
+                    normalised.astype(np.float32), origin, (dx, dy), (wx, wy), name, pool,
+                    centres, halves,
+                )
+                continue
             spec.add_hfield(
                 name=f"terrain_{field}",
                 nrow=rows,
                 ncol=columns,
                 size=[size[0], size[1], span, size[3]],
-                userdata=((ground - low) / span).ravel().tolist(),
+                userdata=normalised.ravel().tolist(),
             )
             world.add_geom(
                 type=mujoco.mjtGeom.mjGEOM_HFIELD,
@@ -154,7 +214,10 @@ def depth_scene(model: Any, *, wall_rise: float = 0.15, others: int = 0) -> Any:
                 pos=[position[0], position[1], position[2] + low],
                 quat=list(model.geom_quat[geom]),
             )
-            _add_columns(world, mujoco, elevation, floor, steep, size, position)
+            for centre, half in zip(centres, halves, strict=True):
+                world.add_geom(
+                    type=mujoco.mjtGeom.mjGEOM_BOX, size=list(half), pos=list(centre)
+                )
         elif kind in primitive and (
             model.geom_group[geom] < 3
             or model.geom_contype[geom]
@@ -180,12 +243,13 @@ def depth_scene(model: Any, *, wall_rise: float = 0.15, others: int = 0) -> Any:
                 )
                 for geom in geoms:
                     part.add_geom(**geom)
-    return spec.compile()
+    scene = spec.compile()
+    if terrain is not None:
+        terrain.bind(scene)
+    return scene, terrain
 
 
-def _add_columns(
-    world: Any,
-    mujoco: Any,
+def _column_boxes(
     elevation: np.ndarray,
     floor: np.ndarray,
     steep: np.ndarray,
@@ -193,14 +257,19 @@ def _add_columns(
     origin: np.ndarray,
     *,
     tolerance: float = 0.03,
-) -> None:
-    """Solid boxes for steep heightfield cells, merged along rows of equal height."""
+) -> tuple[np.ndarray, np.ndarray]:
+    """Solid boxes for steep heightfield cells, merged along rows of equal height.
+
+    Returns their centres and half sizes, ``(n, 3)`` each.
+    """
 
     rows, columns = elevation.shape
     dx = 2.0 * size[0] / max(columns - 1, 1)
     dy = 2.0 * size[1] / max(rows - 1, 1)
     # A little wider than a cell, so diagonal runs of wall leave no pinholes.
     half_y = 0.6 * dy
+    centres: list[tuple[float, float, float]] = []
+    halves: list[tuple[float, float, float]] = []
     for row in range(rows):
         y = origin[1] - size[1] + row * dy
         column = 0
@@ -221,12 +290,155 @@ def _add_columns(
                 end += 1
             x0 = origin[0] - size[0] + column * dx
             x1 = origin[0] - size[0] + (end - 1) * dx
-            world.add_geom(
-                type=mujoco.mjtGeom.mjGEOM_BOX,
-                size=[0.5 * (x1 - x0) + 0.6 * dx, half_y, 0.5 * (top - bottom)],
-                pos=[0.5 * (x0 + x1), y, origin[2] + 0.5 * (top + bottom)],
-            )
+            halves.append((0.5 * (x1 - x0) + 0.6 * dx, half_y, 0.5 * (top - bottom)))
+            centres.append((0.5 * (x0 + x1), y, origin[2] + 0.5 * (top + bottom)))
             column = end
+    return np.asarray(centres, np.float64).reshape(-1, 3), np.asarray(
+        halves, np.float64
+    ).reshape(-1, 3)
+
+
+def _overlapping(
+    centres: np.ndarray, halves: np.ndarray, low: np.ndarray, high: np.ndarray
+) -> np.ndarray:
+    """Which boxes overlap the rectangle ``low``..``high`` (x, y)."""
+
+    return np.all(
+        (centres[:, :2] + halves[:, :2] >= low) & (centres[:, :2] - halves[:, :2] <= high),
+        axis=1,
+    )
+
+
+def _pool_size(
+    centres: np.ndarray,
+    halves: np.ndarray,
+    origin: np.ndarray,
+    cell: tuple[float, float],
+    shape: tuple[int, int],
+    window: tuple[int, int],
+) -> int:
+    """At most how many wall boxes a terrain window can overlap, anywhere on the map.
+
+    Tries windows every two metres, each grown by two metres so that every
+    window placement in between is covered.
+    """
+
+    if not len(centres):
+        return 0
+    rows, columns = shape
+    span = np.array(((window[0] - 1) * cell[0], (window[1] - 1) * cell[1]))
+    extent = np.array(((columns - 1) * cell[0], (rows - 1) * cell[1]))
+    step = 2.0
+    xs = origin[0] + np.arange(0.0, max(extent[0] - span[0], 0.0) + step, step)
+    ys = origin[1] + np.arange(0.0, max(extent[1] - span[1], 0.0) + step, step)
+    most = 0
+    for x in xs:
+        for y in ys:
+            low = np.array((x, y)) - step
+            inside = _overlapping(centres, halves, low, low + span + 2 * step)
+            count = int(np.count_nonzero(inside))
+            most = max(most, count)
+    return most
+
+
+class _TerrainWindow:
+    """Keeps a depth scene's terrain window on the ground around the camera.
+
+    The window is a heightfield of the track's own cells (same spacing, same
+    heights, aligned to the same grid, so it draws the very triangles the
+    whole field would) and a pool of boxes for the wall columns in it. It
+    moves only when the camera's view (out to ``depth_max``) would leave it.
+    """
+
+    def __init__(
+        self,
+        ground: np.ndarray,
+        origin: np.ndarray,
+        cell: tuple[float, float],
+        window: tuple[int, int],
+        name: str,
+        pool: int,
+        centres: np.ndarray,
+        halves: np.ndarray,
+    ) -> None:
+        self.ground = ground
+        self.origin = np.asarray(origin, np.float64)
+        self.cell = np.asarray(cell, np.float64)
+        self.window = window
+        self.name = name
+        self.pool = pool
+        self.centres = centres
+        self.halves = halves
+        self.placed: tuple[int, int] | None = None
+        self._view: np.ndarray | None = None
+        self._low = np.zeros(2)
+        self._high = np.zeros(2)
+
+    def bind(self, scene: Any) -> None:
+        import mujoco
+
+        self.hfield = int(mujoco.mj_name2id(scene, mujoco.mjtObj.mjOBJ_HFIELD, self.name))
+        self.geom = int(mujoco.mj_name2id(scene, mujoco.mjtObj.mjOBJ_GEOM, self.name))
+        self.address = int(scene.hfield_adr[self.hfield])
+        self.walls = np.array(
+            [
+                mujoco.mj_name2id(scene, mujoco.mjtObj.mjOBJ_GEOM, f"wall_{index}")
+                for index in range(self.pool)
+            ],
+            dtype=np.int64,
+        )
+
+    def set_view(self, depth_max: float, fovy_degrees: float, aspect: float) -> None:
+        """The camera frustum out to ``depth_max``: its apex and far corners, camera frame."""
+
+        b = depth_max * math.tan(math.radians(fovy_degrees) / 2.0)
+        a = b * aspect
+        # MuJoCo cameras look along -z, with x right and y up.
+        self._view = np.array(
+            [(0.0, 0.0, 0.0)]
+            + [(sx * a, sy * b, -depth_max) for sx in (-1, 1) for sy in (-1, 1)]
+        )
+
+    def update(self, scene: Any, position: np.ndarray, rotation: np.ndarray) -> bool:
+        """Move the window if the view at this camera pose leaves it; True if it moved."""
+
+        view = self._view @ np.asarray(rotation).reshape(3, 3).T + position
+        low, high = view[:, :2].min(axis=0), view[:, :2].max(axis=0)
+        if self.placed is not None and np.all(low >= self._low) and np.all(high <= self._high):
+            return False
+        rows, columns = self.ground.shape
+        wx, wy = self.window
+        centre = (0.5 * (low + high) - self.origin) / self.cell
+        c0 = int(np.clip(round(centre[0] - 0.5 * (wx - 1)), 0, columns - wx))
+        r0 = int(np.clip(round(centre[1] - 0.5 * (wy - 1)), 0, rows - wy))
+        self._low = self.origin + self.cell * (c0, r0)
+        self._high = self._low + self.cell * (wx - 1, wy - 1)
+        # At the map's edge the window cannot follow further: keep it there.
+        self._low = np.where(np.array((c0, r0)) == 0, -np.inf, self._low)
+        self._high = np.where(
+            np.array((c0 + wx, r0 + wy)) == (columns, rows), np.inf, self._high
+        )
+        if self.placed == (c0, r0):
+            return False
+        self.placed = (c0, r0)
+        patch = self.ground[r0 : r0 + wy, c0 : c0 + wx]
+        scene.hfield_data[self.address : self.address + wx * wy] = patch.ravel()
+        first = self.origin + self.cell * (c0, r0)
+        scene.geom_pos[self.geom, :2] = first + 0.5 * self.cell * (wx - 1, wy - 1)
+        if self.pool:
+            last = first + self.cell * (wx - 1, wy - 1)
+            inside = np.flatnonzero(_overlapping(self.centres, self.halves, first, last))
+            if len(inside) > self.pool:  # never, by _pool_size; nearest first
+                middle = 0.5 * (first + last)
+                distance = np.linalg.norm(self.centres[inside, :2] - middle, axis=1)
+                inside = inside[np.argsort(distance)[: self.pool]]
+            used = self.walls[: len(inside)]
+            scene.geom_pos[used] = self.centres[inside]
+            scene.geom_size[used] = self.halves[inside]
+            spare = self.walls[len(inside) :]
+            scene.geom_pos[spare] = (0.0, 0.0, -1000.0)
+            scene.geom_size[spare] = 1e-3
+        return True
 
 
 class DepthCamera:
@@ -253,7 +465,16 @@ class DepthCamera:
         self._camera = camera
         self._model = model
         self._data = mujoco.MjData(model)
-        self._scene = depth_scene(model, others=others)
+        # The terrain within the camera's view, with room to move before the
+        # window must follow: half the frustum's widest span, plus slack.
+        tan_v = math.tan(math.radians(float(model.cam_fovy[camera])) / 2.0)
+        aspect = self.config.width / self.config.height
+        far = self.config.depth_max
+        corner = far * math.sqrt(1.0 + tan_v**2 * (1.0 + aspect**2))
+        diagonal = 2.0 * far * tan_v * math.sqrt(1.0 + aspect**2)
+        self._scene, self._terrain = _build_scene(
+            model, others=others, window=0.5 * max(corner, diagonal) + WINDOW_SLACK
+        )
         self._parts = car_part_bodies(model) if others else []
         self._others = [
             [
@@ -271,6 +492,18 @@ class DepthCamera:
             mujoco, self._scene, self.config.height, self.config.width
         )
         self._renderer.enable_depth_rendering()
+        if self._terrain is not None:
+            self._terrain.set_view(far, float(model.cam_fovy[camera]), aspect)
+            if getattr(self._renderer, "_mjr_context", None) is None:
+                # Cannot refill the window on this MuJoCo: draw it all.
+                self._renderer.close()
+                self._scene, self._terrain = _build_scene(model, others=others)
+                self._scene.cam_fovy[0] = float(model.cam_fovy[camera])
+                self._scene_data = mujoco.MjData(self._scene)
+                self._renderer = _offscreen_renderer(
+                    mujoco, self._scene, self.config.height, self.config.width
+                )
+                self._renderer.enable_depth_rendering()
 
     def render(self, qpos: Any, others: Sequence[tuple[Any, Any]] = ()) -> np.ndarray:
         """Depth for this pose as ``float16`` ``(height, width)`` in ``[0, 1]``.
@@ -310,6 +543,13 @@ class DepthCamera:
             mujoco.mj_kinematics(self._model, self._other_data)
             self._scene_data.mocap_pos[mocaps] = self._other_data.xpos[self._parts]
             self._scene_data.mocap_quat[mocaps] = self._other_data.xquat[self._parts]
+        if self._terrain is not None and self._terrain.update(
+            self._scene, self._data.cam_xpos[self._camera], self._data.cam_xmat[self._camera]
+        ):
+            renderer = self._renderer
+            if renderer._gl_context is not None:
+                renderer._gl_context.make_current()
+            mujoco.mjr_uploadHField(self._scene, renderer._mjr_context, self._terrain.hfield)
         mujoco.mj_kinematics(self._scene, self._scene_data)
         mujoco.mj_camlight(self._scene, self._scene_data)
         self._renderer.update_scene(self._scene_data, camera=0)

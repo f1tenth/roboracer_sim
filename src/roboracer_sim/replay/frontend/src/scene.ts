@@ -706,6 +706,18 @@ function makeSensorFrustum(): THREE.LineSegments {
 export class ReplayScene {
   private readonly scene = new THREE.Scene();
   private readonly renderer: THREE.WebGLRenderer;
+  /** The sun, the one shadow-casting light (adaptive quality resizes its map). */
+  private readonly sun = new THREE.DirectionalLight("#fff4dd", 2.1);
+  /**
+   * Adaptive quality, stepped down (never up) when frames keep coming slowly:
+   * 0 full; 1 resolution capped at 1.5x; 2 at 1x with plain shadows; 3 no
+   * shadows. A weak GPU then keeps the view smooth, and the simulation on the
+   * same machine keeps its CPU.
+   */
+  private quality = 0;
+  private pixelCap = 2;
+  private lastFrame = 0;
+  private slowFor = 0;
   private readonly camera = new THREE.PerspectiveCamera(DEFAULT_FOV, 1, 0.03, 1200);
   private readonly orbit: OrbitControls;
   private readonly chaseCameraOffset = DEFAULT_CHASE_CAMERA_OFFSET.clone();
@@ -818,7 +830,7 @@ export class ReplayScene {
     canvas.addEventListener("dblclick", this.handleReferenceDoubleClick);
 
     this.scene.add(new THREE.HemisphereLight("#dfe3f5", "#1c1f33", 1.6));
-    const sun = new THREE.DirectionalLight("#fff4dd", 2.1);
+    const sun = this.sun;
     sun.position.set(-20, 35, 18);
     sun.castShadow = true;
     sun.shadow.mapSize.set(2048, 2048);
@@ -858,7 +870,7 @@ export class ReplayScene {
   private resize(): void {
     const width = Math.max(1, this.canvas.clientWidth);
     const height = Math.max(1, this.canvas.clientHeight);
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, this.pixelCap);
     if (
       this.canvas.width !== Math.floor(width * pixelRatio)
       || this.canvas.height !== Math.floor(height * pixelRatio)
@@ -1821,9 +1833,45 @@ export class ReplayScene {
   }
 
   render(): void {
+    this.adaptQuality();
     this.resize();
     if (this.cameraMode !== "zed") this.orbit.update();
     this.renderer.render(this.scene, this.camera);
+  }
+
+  /** Steps quality down after two seconds of frames slower than 25 a second. */
+  private adaptQuality(): void {
+    const now = performance.now();
+    const gap = now - this.lastFrame;
+    this.lastFrame = now;
+    // Only back-to-back frames count: not the first after a pause or a
+    // hidden tab, when nothing was being drawn.
+    if (gap <= 0 || gap > 250 || this.quality >= 3) return;
+    this.slowFor = gap > 40 ? this.slowFor + gap : Math.max(0, this.slowFor - gap);
+    if (this.slowFor < 2000) return;
+    this.slowFor = 0;
+    this.setQuality(this.quality + 1);
+  }
+
+  private setQuality(level: number): void {
+    this.quality = level;
+    this.pixelCap = level >= 2 ? 1 : level === 1 ? 1.5 : 2;
+    const shadows = this.renderer.shadowMap;
+    if (level >= 2 && shadows.type !== THREE.PCFShadowMap) {
+      shadows.type = THREE.PCFShadowMap;
+      this.sun.shadow.mapSize.set(1024, 1024);
+      this.sun.shadow.map?.dispose();
+      this.sun.shadow.map = null;
+    }
+    if (level >= 3) shadows.enabled = false;
+    // Materials compile their shadow code: rebuild them for the new setting.
+    this.scene.traverse((object) => {
+      const material = (object as THREE.Mesh).material;
+      for (const item of Array.isArray(material) ? material : material ? [material] : []) {
+        item.needsUpdate = true;
+      }
+    });
+    console.info(`viewer: frames were slow; quality lowered to level ${level} of 3`);
   }
 
   dispose(): void {
