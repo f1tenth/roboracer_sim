@@ -135,3 +135,24 @@ def test_windowed_terrain_renders_what_the_whole_terrain_does() -> None:
     # Identical but for float rounding at a quantisation step (1/2048).
     assert difference.max() <= 1.0 / 1024.0
     assert np.mean(difference > 0) < 1e-3
+
+
+def test_renderer_holds_every_geom_of_a_large_scene() -> None:
+    """MuJoCo silently drops geoms past the buffer: walls would vanish from depth."""
+
+    mujoco = pytest.importorskip("mujoco")
+    from roboracer_sim.replay.depth_camera import _offscreen_renderer
+
+    boxes = "".join(
+        f'<geom type="box" size="0.1 0.1 0.1" pos="{i % 120} {i // 120} 0"/>'
+        for i in range(12_000)
+    )
+    model = mujoco.MjModel.from_xml_string(f"<mujoco><worldbody>{boxes}</worldbody></mujoco>")
+    try:
+        renderer = _offscreen_renderer(mujoco, model, 8, 8)
+    except Exception as error:  # no GL on this machine
+        pytest.skip(f"no offscreen GL: {error}")
+    try:
+        assert renderer.scene.maxgeom >= model.ngeom
+    finally:
+        renderer.close()

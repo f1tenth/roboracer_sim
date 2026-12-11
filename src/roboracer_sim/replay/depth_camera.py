@@ -39,8 +39,12 @@ def _offscreen_renderer(mujoco: Any, model: Any, height: int, width: int) -> Any
 
     MuJoCo picks its GL backend once, on import, and defaults to GLFW, which
     needs a display and the main thread. EGL needs neither, so the physics
-    thread of a live session can render too.
+    thread of a live session can render too. The scene buffer holds every geom
+    in the model (MuJoCo drops whatever does not fit, and with it parts of the
+    image: a hallway's wall columns alone run past MuJoCo's default 10 000).
     """
+
+    max_geom = max(10_000, int(model.ngeom) + 1_000)
 
     if sys.platform.startswith("linux") and not os.environ.get("MUJOCO_GL"):
         try:
@@ -53,12 +57,12 @@ def _offscreen_renderer(mujoco: Any, model: Any, height: int, width: int) -> Any
                 default = gl_context.GLContext
                 gl_context.GLContext = EGLContext
                 try:
-                    return mujoco.Renderer(model, height, width)
+                    return mujoco.Renderer(model, height, width, max_geom=max_geom)
                 except Exception:
                     pass
                 finally:
                     gl_context.GLContext = default
-    return mujoco.Renderer(model, height, width)
+    return mujoco.Renderer(model, height, width, max_geom=max_geom)
 
 
 @dataclass(frozen=True, slots=True)
