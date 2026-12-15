@@ -575,7 +575,7 @@ def create_app(
 
     @app.post("/api/tracks/{track_id}/props/apply")
     async def apply_track_props(track_id: str) -> dict[str, Any]:
-        """Rebuild the live sim's physics with the saved props (live teleop only)."""
+        """Rebuild the live sim's physics with the saved props (teleop or live policy)."""
 
         if jobs is None or on_props_applied is None:
             raise HTTPException(status_code=409, detail="no live sim to apply props to")

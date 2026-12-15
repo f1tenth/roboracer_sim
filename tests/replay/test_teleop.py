@@ -358,3 +358,54 @@ def test_a_second_tab_neither_cancels_keys_nor_steals_notices(tmp_path: Path) ->
         assert idle.receive_json() == {"event": "record_saved"}
     with shared.lock:
         assert not any(shared.keys.values()) and not shared.tab_keys
+
+
+def test_live_policy_session_makes_new_props_solid(tmp_path: Path) -> None:
+    """Live pure pursuit (a policy with its own env) rebuilds with newly saved props."""
+
+    pytest.importorskip("fastapi")
+    import jax.numpy as jnp
+    from fastapi.testclient import TestClient
+
+    from roboracer_sim import (
+        ActionConfig,
+        EnvConfig,
+        ObservationConfig,
+        ResetConfig,
+        TrackConfig,
+        make,
+    )
+    from roboracer_sim.props import save_placements
+    from roboracer_sim.replay.teleop import TeleopSession, create_live_app
+    from roboracer_sim.tracks import load_track
+
+    env = make(
+        EnvConfig(
+            track=TrackConfig(track="flat_debug"),
+            reset=ResetConfig(mode="authored", authored_spawn_index=0),
+            observation=ObservationConfig(mode="state"),
+            action=ActionConfig(mode="physical"),
+        )
+    )
+    session = TeleopSession(
+        env=env,
+        policy=lambda params, observation, state: jnp.zeros(2, jnp.float32),
+        policy_name="test policy",
+        replay_root=tmp_path / "runs",
+        path_root=tmp_path / "paths",
+        depth=False,
+    )
+    session.prepare()
+    assert not session.track.props
+    client = TestClient(create_live_app(session, allow_edits=True))
+    assert client.get("/api/props/catalog").json()["live_apply"] is True
+
+    x, y = load_track("flat_debug", props=False).spawns[0].position[:2]
+    save_placements("flat_debug", [{"type": "cone", "x": float(x) + 2.0, "y": float(y)}])
+    reply = client.post("/api/tracks/flat_debug/props/apply").json()
+    assert reply["status"] == "rebuilding"
+    session._reload_props()  # what the physics thread does on its next tick
+    assert len(session.track.props) == 1
+    names = [session.env.model_mujoco.geom(i).name for i in range(session.env.model_mujoco.ngeom)]
+    assert any(name.startswith("prop_") for name in names)
+    save_placements("flat_debug", [])

@@ -366,6 +366,7 @@ export class LiveDrive {
       message.frame = frame;
       if (typeof depth === "string") this.callbacks.depth?.(decodeDepth(depth));
       this.playout.push(message.frame, message.index, message.segment);
+      this.scene.pushLiveTrail(message.frame, message.segment);
       this.scene.update(message.frame, 0, true);
       this.callbacks.frame(message.frame, message.index);
       if (message.rate !== undefined) {

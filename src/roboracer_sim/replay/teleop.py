@@ -406,8 +406,10 @@ class TeleopSession:
                 spawn_xy_noise=0.0,
                 spawn_yaw_noise=0.0,
             )
-        # Built here from a track (not handed an env): it can be rebuilt with new props.
-        self._rebuildable = env is None
+        # Rebuilt with new props from its own config. A handed-in env (live pure
+        # pursuit) qualifies too: its policy follows the track's route, which
+        # props do not change, so the same policy drives the rebuilt env.
+        self._rebuildable = env is None or hasattr(env, "config")
         self.policy = policy
         self.policy_name = policy_name if policy is not None else "keyboard teleop"
         self.mode = "policy" if policy is not None else "teleop"
@@ -1044,7 +1046,8 @@ def create_live_app(session: TeleopSession, *, allow_edits: bool = False) -> Any
     """The replay viewer plus the live WebSocket for ``session``.
 
     With ``allow_edits`` (a server on this machine only), the page may edit
-    maps and place props; keyboard teleop can then rebuild its physics with
+    maps and place props; the live sim (keyboard teleop or a policy such as
+    pure pursuit) can then rebuild its physics with
     newly placed props on request.
     """
 
@@ -1053,7 +1056,7 @@ def create_live_app(session: TeleopSession, *, allow_edits: bool = False) -> Any
     from .server import create_app
 
     rebuild = None
-    if session.mode == "teleop":
+    if getattr(session, "_rebuildable", False):
         rebuild = getattr(session, "request_props_reload", None)
     app = create_app(session._live_root, allow_imports=allow_edits, on_props_applied=rebuild)
 

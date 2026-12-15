@@ -8,6 +8,7 @@ import {
   chasePointToLocal,
   chasePointToWorld,
   contiguousTrailStart,
+  LiveTrailBuffer,
   disposeObjectResources,
   prepareSurfaceOverlay,
   replayAssetURL,
@@ -565,5 +566,35 @@ describe("checkpoint gate lines", () => {
     expect(position?.getY(0)).toBeCloseTo(0.5, 5);
     expect(Math.abs(position?.getX(0) ?? 0)).toBeCloseTo(1, 5);
     expect(gateLineGeometry([1, 2, 3])).toBeNull();
+  });
+});
+
+describe("ReplayScene live trail", () => {
+  it("grows with streamed poses and draws the newest share of them", () => {
+    const trail = new LiveTrailBuffer(100);
+    for (let i = 0; i < 10; i += 1) trail.push(i, 0, 0, 0);
+    expect(trail.count).toBe(10);
+    expect(trail.range(30)).toEqual({ start: 7, count: 3 });
+    expect(trail.range(0)).toEqual({ start: 10, count: 0 });
+    expect(trail.range(100)).toEqual({ start: 0, count: 10 });
+    expect(Array.from(trail.positions.subarray(27, 30))).toEqual([9, 0, 0]);
+  });
+
+  it("starts over when the run jumps to a new segment", () => {
+    const trail = new LiveTrailBuffer(100);
+    trail.push(1, 0, 0, 0);
+    trail.push(2, 0, 0, 0);
+    const { replaced } = trail.push(5, 0, 0, 1);
+    expect(replaced).toBe(false);
+    expect(trail.count).toBe(1);
+    expect(trail.positions[0]).toBe(5);
+  });
+
+  it("keeps the newer half once full, and reports when to re-upload", () => {
+    const trail = new LiveTrailBuffer(4, new Float32Array(12));
+    for (let i = 0; i < 4; i += 1) expect(trail.push(i, 0, 0, 0)).toEqual({ replaced: false, shifted: false });
+    expect(trail.push(4, 0, 0, 0)).toEqual({ replaced: false, shifted: true });
+    expect(trail.count).toBe(3);
+    expect([trail.positions[0], trail.positions[3], trail.positions[6]]).toEqual([2, 3, 4]);
   });
 });

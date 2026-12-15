@@ -44,6 +44,8 @@ type OverlayName = "reference" | "checkpoints" | "surface" | "frustum" | "follow
 
 const CAR_ACCENT = new THREE.Color("#00d1da");
 const OFFROAD_AMBER = new THREE.Color("#ffb84a");
+// Live trail capacity in poses (about an hour at 50 poses a second).
+const LIVE_TRAIL_MAX_POINTS = 200_000;
 const DEFAULT_CHASE_CAMERA_OFFSET = new THREE.Vector3(-2.8, 1.45, 0);
 const DEFAULT_CHASE_TARGET_OFFSET = new THREE.Vector3(1.3, 0.12, 0);
 const scratch = new THREE.Vector3();
@@ -221,6 +223,59 @@ function frameBoolean(value: FrameValue | undefined): boolean {
 }
 
 /** Find the newest contiguous loaded segment ending at the playback cursor. */
+/**
+ * A live run's trail: poses appended as they stream in (no recorded chunks to
+ * load). It starts over when the run jumps (a new `segment`: a restart, a
+ * placed car, rebuilt physics), grows by doubling, and past `maxPoints` keeps
+ * the newer half.
+ */
+export class LiveTrailBuffer {
+  positions: Float32Array<ArrayBuffer>;
+  count = 0;
+  private segment = -1;
+
+  constructor(private readonly maxPoints = LIVE_TRAIL_MAX_POINTS, initial: Float32Array<ArrayBuffer> = new Float32Array(0)) {
+    this.positions = initial;
+  }
+
+  /** Append xyz; reports whether `positions` was replaced or shifted (re-upload it all). */
+  push(x: number, y: number, z: number, segment: number): { replaced: boolean; shifted: boolean } {
+    if (segment !== this.segment) {
+      this.segment = segment;
+      this.count = 0;
+    }
+    let shifted = false;
+    if (this.count >= this.maxPoints) {
+      const keep = Math.floor(this.maxPoints / 2);
+      this.positions.copyWithin(0, (this.count - keep) * 3, this.count * 3);
+      this.count = keep;
+      shifted = true;
+    }
+    let replaced = false;
+    if ((this.count + 1) * 3 > this.positions.length) {
+      const grown = new Float32Array(Math.min(
+        this.maxPoints * 3,
+        Math.max(4096 * 3, this.positions.length * 2),
+      ));
+      grown.set(this.positions.subarray(0, this.count * 3));
+      this.positions = grown;
+      replaced = true;
+    }
+    const offset = this.count * 3;
+    this.positions[offset] = x;
+    this.positions[offset + 1] = y;
+    this.positions[offset + 2] = z;
+    this.count += 1;
+    return { replaced, shifted };
+  }
+
+  /** The newest `percent` of the points as a draw range. */
+  range(percent: number): { start: number; count: number } {
+    const span = Math.floor(this.count * Math.max(0, Math.min(100, percent)) / 100);
+    return { start: this.count - span, count: span };
+  }
+}
+
 export function contiguousTrailStart(
   loaded: Uint8Array,
   frameIndex: number,
@@ -749,6 +804,8 @@ export class ReplayScene {
   private trailGeometry = new THREE.BufferGeometry();
   private trailPositions = new Float32Array(0);
   private trailLoaded = new Uint8Array(0);
+  // Set while a live run streams its poses into the trail (see LiveTrailBuffer).
+  private liveTrail: LiveTrailBuffer | null = null;
   private trailLengthPercent = 35;
   private currentFrameIndex = 0;
   private frameCount = 0;
@@ -916,6 +973,7 @@ export class ReplayScene {
     this.trailGeometry.setAttribute("position", new THREE.BufferAttribute(this.trailPositions, 3));
     this.trail.geometry = this.trailGeometry;
     this.trailGeometry.setDrawRange(0, 0);
+    this.liveTrail = null;
     this.currentFrameIndex = 0;
 
     const viewer = viewerConfig(manifest);
@@ -1329,6 +1387,12 @@ export class ReplayScene {
   }
 
   private updateTrailRange(): void {
+    if (this.liveTrail) {
+      // The slider is a share of the run so far, newest points last.
+      const { start, count } = this.liveTrail.range(this.trailLengthPercent);
+      this.trailGeometry.setDrawRange(start, count);
+      return;
+    }
     const frameIndex = this.currentFrameIndex;
     const span = Math.floor(this.frameCount * this.trailLengthPercent / 100);
     const requestedStart = Math.max(0, frameIndex - span);
@@ -1480,11 +1544,40 @@ export class ReplayScene {
       return;
     }
     if (this.cameraMode === "chase" && previousMode !== "chase") {
+      // Back to chase: start from the standard framing again, not the zoom
+      // or angle left over from an earlier chase (say, zoomed far out to
+      // place props), which keeps following the car from far away.
+      this.chaseCameraOffset.copy(DEFAULT_CHASE_CAMERA_OFFSET);
+      this.chaseTargetOffset.copy(DEFAULT_CHASE_TARGET_OFFSET);
       this.chaseInitialized = false;
     }
     // Camera controls must take effect while playback is paused too; frame
     // updates are not guaranteed to arrive after a user changes the mode.
     this.updateCamera();
+  }
+
+  /** Live runs: extend the trail with a streamed pose (`segment` changes on every jump). */
+  pushLiveTrail(raw: ReplayFrame, segment: number): void {
+    const position = vector(focusFrame(raw, this.focusIndex).position);
+    if (!position) return;
+    this.liveTrail ??= new LiveTrailBuffer();
+    mujocoPositionToThree(position, scratch);
+    const { replaced, shifted } = this.liveTrail.push(scratch.x, scratch.y + 0.035, scratch.z, segment);
+    if (replaced || shifted) {
+      // A new attribute uploads whole on its next draw.
+      this.trailPositions = this.liveTrail.positions;
+      this.trailGeometry.dispose();
+      this.trailGeometry = new THREE.BufferGeometry();
+      this.trailGeometry.setAttribute("position", new THREE.BufferAttribute(this.trailPositions, 3));
+      this.trail.geometry = this.trailGeometry;
+    } else {
+      // Queue just the new point. Several poses can arrive between draws, so
+      // ranges accumulate (three.js clears them once uploaded).
+      const attribute = this.trailGeometry.getAttribute("position") as THREE.BufferAttribute;
+      attribute.addUpdateRange((this.liveTrail.count - 1) * 3, 3);
+      attribute.needsUpdate = true;
+    }
+    this.updateTrailRange();
   }
 
   setTrailLength(percent: number): void {

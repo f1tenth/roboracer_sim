@@ -184,7 +184,8 @@ describe("live tab left open across a sim restart", () => {
     });
     const update = vi.fn();
     const shown = vi.fn();
-    const scene = { update, showInterpolated: vi.fn() } as never;
+    const pushLiveTrail = vi.fn();
+    const scene = { update, showInterpolated: vi.fn(), pushLiveTrail } as never;
     const drive = new LiveDrive(scene, document.createElement("div"), 0.02, {
       frame: shown,
       event: () => {},
@@ -197,6 +198,8 @@ describe("live tab left open across a sim restart", () => {
     });
     sockets[0]?.emit(message("run-old"));
     expect(shown).toHaveBeenCalledTimes(1);
+    // Every streamed pose extends the live trail, tagged with its run segment.
+    expect(pushLiveTrail).toHaveBeenCalledWith({ position: [1, 0, 0] }, 0);
     expect(replace).not.toHaveBeenCalled();
     sockets[0]?.emit(message("run-new"));
     expect(shown).toHaveBeenCalledTimes(1);
