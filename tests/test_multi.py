@@ -166,3 +166,30 @@ def test_single_car_step_matches_env_step_from_a_given_state() -> None:
     observation, placed = host_jit(env.reset_at)(np.zeros(2, np.float32), np.float32(0.0))
     _, after, *_ = step(0, placed, np.zeros(2, np.float32))
     assert np.linalg.norm(np.asarray(after.data.qpos[:2])) < 0.05
+
+
+def test_chassis_scraping_level_ground_is_not_a_strike(world) -> None:
+    """At speed the chassis box scrapes the ground over crests; that is not a crash."""
+
+    import jax.numpy as jnp
+    import mujoco
+    from mujoco import mjx
+
+    world.reset()
+    env = world.envs[0]
+    state = world.states[0]
+    qpos = np.asarray(state.data.qpos).copy()
+    qpos[2] -= 0.031  # press the upright car down: its chassis box scrapes the ground
+    state = state.replace(data=state.data.replace(qpos=jnp.asarray(qpos)))
+    world.states[0] = state
+    world._write_car(0, state)
+    mujoco.mj_kinematics(world.model, world.data)
+    mujoco.mj_collision(world.model, world.data)
+    chassis = world._strike_rules[0][0]
+    contact = world.data.contact[: world.data.ncon]
+    scraping = (contact.dist < 0) & ((contact.geom1 == chassis) | (contact.geom2 == chassis))
+    assert scraping.any()
+    assert not world._terrain_strikes()[0]
+    # MJX applies the same rule.
+    data = jax.tree.map(jnp.asarray, state.data)
+    assert not bool(env._collision(mjx.forward(env.model, data)))

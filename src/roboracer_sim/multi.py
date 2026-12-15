@@ -336,8 +336,8 @@ class MultiCarWorld:
                 host_jit(env.reset_at),
             )
         # The strike rule of MjxRacingEnv._collision, for each car's contacts
-        # in the shared world: its chassis touching the track, or a tyre
-        # pressing sideways (|normal z| < 0.5) on a wall cell.
+        # in the shared world: its chassis pressing sideways (|normal z| < 0.5)
+        # on a steep cell, or a tyre pressing sideways on a wall cell.
         self._strike_rules = []
         for index, env in enumerate(self.envs):
             geoms = self._geoms[index]
@@ -348,6 +348,7 @@ class MultiCarWorld:
                     np.asarray(env._heightfield_origin_xy, dtype=np.float64),
                     np.maximum(np.asarray(env._heightfield_cell_size_xy, np.float64), 1e-8),
                     np.asarray(env._wall_cells, dtype=bool),
+                    np.asarray(env._steep_cells, dtype=bool),
                 )
             )
         # Footprints (length, width, centre x, centre y) for the lidar's view
@@ -576,17 +577,20 @@ class MultiCarWorld:
         active &= (self._geom_car[geom1] < 0) | (self._geom_car[geom2] < 0)
         if not active.any():
             return hit
-        normal_z = np.asarray(contact.frame[:count, 2])
+        steep = np.abs(np.asarray(contact.frame[:count, 2])) < 0.5
         position = np.asarray(contact.pos[:count, :2])
-        for index, (chassis, wheels, origin, cell, walls) in enumerate(self._strike_rules):
-            chassis_strike = (geom1 == chassis) | (geom2 == chassis)
+        for index, (chassis, wheels, origin, cell, walls, steep_cells) in enumerate(
+            self._strike_rules
+        ):
             wheel = np.isin(geom1, wheels) | np.isin(geom2, wheels)
             grid = np.rint((position - origin) / cell).astype(np.int64)
             rows, columns = walls.shape
-            on_wall = walls[
-                np.clip(grid[:, 1], 0, rows - 1), np.clip(grid[:, 0], 0, columns - 1)
-            ]
-            wall_strike = wheel & (np.abs(normal_z) < 0.5) & on_wall
+            at = (np.clip(grid[:, 1], 0, rows - 1), np.clip(grid[:, 0], 0, columns - 1))
+            on_wall = walls[at]
+            # The chassis scraping the ground over a crest is not a crash.
+            on_chassis = (geom1 == chassis) | (geom2 == chassis)
+            chassis_strike = on_chassis & steep & steep_cells[at]
+            wall_strike = wheel & steep & on_wall
             hit[index] = bool(np.any(active & (chassis_strike | wall_strike)))
         return hit
 

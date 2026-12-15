@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -299,6 +300,13 @@ class MjxRacingEnv:
             # footprint and the cells around it, as for any wall.
             walls = walls | wall_cells(np.where(raised > 0, 1.0, 0.0), 0.5)
         self._wall_cells = jnp.asarray(walls)
+        # Faces the chassis can strike: walls and props, and terrain steeper
+        # than 60 degrees between neighbouring cells (a step, a bank face).
+        # Box-on-heightfield contacts report sideways normals even on level
+        # ground, so the terrain, not the normal alone, must be steep.
+        cell = float(np.min(np.asarray(track_arrays.cell_size_xy)))
+        steep = wall_cells(obstacle_heights, math.tan(math.radians(60.0)) * cell)
+        self._steep_cells = jnp.asarray(walls | steep)
         self._lidar_tables = None
         if config.lidar.enabled:
             from ..lidar import build_lidar_tables
@@ -985,23 +993,28 @@ class MjxRacingEnv:
         # A real chassis strike must therefore be selected by penetration.
         active = contact.dist < 0.0
         chassis = self.model_ids.chassis_collision_geom
-        chassis_strike = active & ((contacts[:, 0] == chassis) | (contacts[:, 1] == chassis))
+        normal_z = contact.frame.reshape(contact.frame.shape[0], -1)[:, 2]
+        steep = jnp.abs(normal_z) < 0.5  # surface steeper than 60 degrees
+        grid = jnp.rint(
+            (contact.pos[:, :2] - self._heightfield_origin_xy)
+            / jnp.maximum(self._heightfield_cell_size_xy, 1e-8)
+        ).astype(jnp.int32)
+        rows, columns = self._wall_cells.shape
+        cell = (jnp.clip(grid[:, 1], 0, rows - 1), jnp.clip(grid[:, 0], 0, columns - 1))
+        on_wall = self._wall_cells[cell]
+        # The chassis box hangs below the axles, so at speed it scrapes the
+        # ground over crests and compressions with the suspension near full
+        # travel. Scraping is not a crash: the chassis strikes a steep face
+        # (a wall, a prop, a step or bank steeper than 60 degrees).
+        chassis_contact = (contacts[:, 0] == chassis) | (contacts[:, 1] == chassis)
+        chassis_strike = active & chassis_contact & steep & self._steep_cells[cell]
         # The front tyres stand ahead of the chassis box, so driving into a
         # wall stops the car on its tyres. A tyre contact on a wall cell whose
         # surface is steeper than 60 degrees is a strike, not rolling.
         wheel = jnp.isin(contacts[:, 0], self._wheel_collision_geoms) | jnp.isin(
             contacts[:, 1], self._wheel_collision_geoms
         )
-        normal_z = contact.frame.reshape(contact.frame.shape[0], -1)[:, 2]
-        grid = jnp.rint(
-            (contact.pos[:, :2] - self._heightfield_origin_xy)
-            / jnp.maximum(self._heightfield_cell_size_xy, 1e-8)
-        ).astype(jnp.int32)
-        rows, columns = self._wall_cells.shape
-        on_wall = self._wall_cells[
-            jnp.clip(grid[:, 1], 0, rows - 1), jnp.clip(grid[:, 0], 0, columns - 1)
-        ]
-        wall_strike = active & wheel & (jnp.abs(normal_z) < 0.5) & on_wall
+        wall_strike = active & wheel & steep & on_wall
         return jnp.any(chassis_strike | wall_strike)
 
     def step(
