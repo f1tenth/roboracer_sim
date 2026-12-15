@@ -22,6 +22,7 @@ import base64
 import gc
 import math
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -49,6 +50,8 @@ SENSITIVITY_RANGE = (0.25, 2.0)
 TELEOP_SPEED_CEILING = 10.0
 # The live depth panel's frame rate, at most (lower where rendering is slow).
 DEPTH_HZ = 25.0
+# Python's GIL switch interval (s) while props rebuild beside the running car.
+REBUILD_SWITCH_INTERVAL = 0.00005
 
 
 @dataclass
@@ -485,68 +488,115 @@ class TeleopSession:
     def prepare(self) -> None:
         """Compile the physics and publish the run the live page loads."""
 
+        built = self._build(self.env, self._reset, self._reset_at, self._step)
+        self._install(built)
+
+    def _build(self, env: Any, reset: Any, reset_at: Any, step: Any) -> dict[str, Any]:
+        """Compile ``env``'s physics and write its live run; changes nothing on ``self``.
+
+        Safe off the physics thread (a props rebuild runs here while the car
+        keeps driving on the old physics). The reset, the placement, and the
+        world step compile at the same time: XLA compiles outside the GIL, so
+        three compiles take about as long as the slowest.
+        """
+
+        from concurrent.futures import ThreadPoolExecutor
+
         from ..training.common import REWARD_COMPONENT_NAMES, _frame, _jsonable, lidar_manifest
         from . import snapshot_track_assets, snapshot_vehicle_asset
         from .store import RolloutWriter
 
-        observation, state = self._reset(self._jax.random.PRNGKey(self.seed))
-        self._observation = observation
+        track = env.track_spec
         action = np.zeros(2, dtype=np.float32)
-        # One step compiles the jitted physics before the clock starts, and
-        # one placement compiles "place the car here" so the first is instant.
-        self._step(np.int32(1), state, action)
-        start = np.asarray(state.data.qpos)
-        self._reset_at(start[:2], np.float32(0.0))
+        # Any pose compiles "place the car here" so the first placement is
+        # instant; a point on the track's line is a sensible one.
+        somewhere = np.asarray(track.reference_line.points, dtype=np.float32)[0, :2]
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="teleop-compile") as pool:
+            placing = pool.submit(reset_at, somewhere, np.float32(0.0))
+            world = pool.submit(step.build) if isinstance(step, _WorldStep) else None
+            observation, state = reset(self._jax.random.PRNGKey(self.seed))
+            if world is not None:
+                world.result()
+            # One step compiles the world's physics before the clock starts.
+            step(np.int32(1), state, action)
+            placing.result()
         if self.policy is not None:
             # The policy compiles on its first call too: do it now, not
             # while the page is already watching a car that will not move.
             self._jax.block_until_ready(self.policy(None, observation, state))
-        self._state = state
-        if self._depth_config is not None:
-            camera = open_depth_camera(self.env.model_mujoco, self._depth_config)
+        depth_config = self._depth_config
+        if depth_config is not None:
+            camera = open_depth_camera(env.model_mujoco, depth_config)
             if camera is None:
-                self._depth_config = None
+                depth_config = None
             else:
                 camera.close()
-        self._frame0 = self._with_depth(
-            _frame(
-                state,
-                action,
-                np.float32(0.0),
-                None,
-                vehicle_model=self.env.model_mujoco,
-                env=self.env,
-                model_ids=self.env.model_ids,
-            ),
+        frame0 = _frame(
             state,
-            camera_here=True,
+            action,
+            np.float32(0.0),
+            None,
+            vehicle_model=env.model_mujoco,
+            env=env,
+            model_ids=env.model_ids,
         )
-        self._config = {
-            "environment": _jsonable(self.env.config),
+        if depth_config is not None:
+            # A one-off camera: this may not be the physics thread.
+            with DepthCamera(env.model_mujoco, depth_config) as camera:
+                frame0["depth"] = camera.render(np.asarray(state.data.qpos))
+        config = {
+            "environment": _jsonable(env.config),
             "reward_component_names": list(REWARD_COMPONENT_NAMES),
-            **lidar_manifest(self.env.config),
+            **lidar_manifest(env.config),
         }
-        if self._depth_config is not None:
-            self._config["sensor_observation"] = self._depth_config.manifest()
+        if depth_config is not None:
+            config["sensor_observation"] = depth_config.manifest()
         writer = RolloutWriter(
             self._live_root,
-            track_id=self.track.track_id,
-            track_version=getattr(self.track, "version", "1"),
-            track_hash=getattr(self.track, "content_hash", ""),
+            track_id=track.track_id,
+            track_version=getattr(track, "version", "1"),
+            track_hash=getattr(track, "content_hash", ""),
             timestep=self.timestep,
             seed=self.seed,
             policy={"name": f"{self.policy_name} (live)"},
             kind="teleop" if self.policy is None else "live",
-            config=self._config,
+            config=config,
         )
-        snapshot_track_assets(writer, self.track)
-        snapshot_vehicle_asset(writer, self.env.model_mujoco)
-        writer.append(self._frame0)
+        snapshot_track_assets(writer, track)
+        snapshot_vehicle_asset(writer, env.model_mujoco)
+        writer.append(frame0)
         stored = writer.finalize(termination_reason="live")
-        self.live_run_id = stored.manifest.run_id
-        self._live_assets = stored.path / "assets"
+        return {
+            "env": env,
+            "reset": reset,
+            "reset_at": reset_at,
+            "step": step,
+            "observation": observation,
+            "state": state,
+            "frame0": frame0,
+            "config": config,
+            "depth_config": depth_config,
+            "run_id": stored.manifest.run_id,
+            "assets": stored.path / "assets",
+        }
+
+    def _install(self, built: dict[str, Any]) -> None:
+        """Make ``built`` (from :meth:`_build`) the live physics and run: quick."""
+
+        self.env = built["env"]
+        self.track = self.env.track_spec
+        self._reset, self._reset_at = built["reset"], built["reset_at"]
+        self._step = built["step"]
+        self._observation, self._state = built["observation"], built["state"]
+        self._frame0 = built["frame0"]
+        self._config = built["config"]
+        self._depth_config = built["depth_config"]
+        self.live_run_id = built["run_id"]
+        self._live_assets = built["assets"]
         with self.shared.lock:
-            self.shared.frames.append((0, 0, frame_json(self._frame0)))
+            self.shared.frames.append(
+                (self.shared.frame_index, self.shared.segment, frame_json(self._frame0))
+            )
 
     def request_props_reload(self, track_id: str) -> dict[str, Any]:
         """Ask the physics thread to rebuild with ``track_id``'s saved props."""
@@ -560,15 +610,63 @@ class TeleopSession:
             self.shared.reload_props = True
         return {"status": "rebuilding", "detail": "Rebuilding the physics with your props…"}
 
-    def _reload_props(self) -> None:
-        """Rebuild the environment so the saved props are solid, then republish the run.
+    def _start_props_rebuild(self) -> None:
+        """Build the physics with the saved props on a background thread.
 
-        The page follows: frames from the new live run make it reload onto it.
+        The car keeps driving on the old physics meanwhile (the build takes
+        tens of seconds of compiling); :meth:`_poll_props_rebuild` swaps the
+        new one in, on the physics thread, once it is ready. A request while
+        a build runs starts one more build after it (the props may have
+        changed since it read them).
         """
+
+        if getattr(self, "_rebuild", None) is not None:
+            self._rebuild_again = True
+            return
+        from concurrent.futures import Future
 
         from .. import make
 
+        self._rebuild_again = False
+        future: Future[dict[str, Any]] = Future()
+        config = self.env.config
+
+        def build() -> None:
+            # Tracing the new physics is Python holding the GIL for seconds;
+            # handing it over more often keeps the car driving at near real
+            # time meanwhile (at the default 5 ms, a third of it, in fits).
+            switch = sys.getswitchinterval()
+            sys.setswitchinterval(min(switch, REBUILD_SWITCH_INTERVAL))
+            try:
+                env = make(config)  # reloads the map, with its props
+                reset, reset_at = host_jit(env.reset), host_jit(env.reset_at)
+                future.set_result(self._build(env, reset, reset_at, _WorldStep(env)))
+            except BaseException as error:  # reported on the physics thread
+                future.set_exception(error)
+            finally:
+                sys.setswitchinterval(switch)
+
+        self._rebuild = future
         self._event("props_rebuilding")
+        threading.Thread(target=build, name="teleop-props-rebuild", daemon=True).start()
+
+    def _poll_props_rebuild(self, *, wait: bool = False) -> bool:
+        """Swap in a finished props rebuild (``wait``: block until it finishes).
+
+        Returns whether the physics changed. Like a restart, the car starts
+        again at the start line, and the page reloads onto the new live run.
+        """
+
+        future = getattr(self, "_rebuild", None)
+        if future is None or not (wait or future.done()):
+            return False
+        self._rebuild = None
+        try:
+            built = future.result()
+        except Exception as error:
+            print(f"rebuilding with the props failed: {error}", flush=True)
+            self._event("error", command="props", reason=str(error))
+            return False
         for finish in (self._finish_recording, self._finish_waypoints):
             try:
                 finish("props")
@@ -578,18 +676,32 @@ class TeleopSession:
             self._depth_camera.close()
             self._depth_camera = None
         self._depth_image = None  # the next image builds a new camera
-        self.env = make(self.env.config)  # reloads the map, with its props
-        self.track = self.env.track_spec
-        self._reset = host_jit(self.env.reset)
-        self._reset_at = host_jit(self.env.reset_at)
-        self._step = _WorldStep(self.env)
         self.driver.reset()
         self.speed = 0.0
         self._index = 0
         with self.shared.lock:
             self.shared.segment += 1
-        self.prepare()
+            self.shared.frame_index += 1  # the new run's first frame is sent too
+        self._install(built)
+        del built
+        if gc.get_freeze_count():
+            # serve_live froze the start-up objects out of the garbage
+            # collector (its full passes over them were visible hitches). Do
+            # the same for the new physics, and let the old one go: a pause of
+            # a few hundred ms, while the car is back at the start line.
+            gc.unfreeze()
+            gc.collect()
+            gc.freeze()
         self._event("props_applied", count=len(self.track.props))
+        if getattr(self, "_rebuild_again", False):
+            self._start_props_rebuild()
+        return True
+
+    def _reload_props(self) -> None:
+        """Rebuild with the saved props and swap it in now (blocking; for tests)."""
+
+        self._start_props_rebuild()
+        self._poll_props_rebuild(wait=True)
 
     def _event(self, event: str, /, **details: Any) -> None:
         with self.shared.lock:
@@ -705,6 +817,23 @@ class TeleopSession:
 
         frame["depth"] = self._render_depth(render, force=force)
         return frame
+
+    def _open_depth_camera(self) -> None:
+        """Make the physics thread's depth camera before the clock runs.
+
+        Its scene and OpenGL context take a few hundred ms; made on the first
+        frame instead, that was a hitch just as the car pulled away.
+        """
+
+        if self._depth_config is None or self._depth_camera is not None or self._depth_broken:
+            return
+        try:
+            self._depth_camera = DepthCamera(self.env.model_mujoco, self._depth_config)
+            self._depth_camera.render(np.asarray(self._state.data.qpos))
+        except Exception:  # the first frame's render reports it and goes on without
+            if self._depth_camera is not None:
+                self._depth_camera.close()
+            self._depth_camera = None
 
     def _render_depth(self, render: Any, *, force: bool = False) -> np.ndarray:
         """A depth image for this frame: freshly rendered, or the last one.
@@ -856,6 +985,7 @@ class TeleopSession:
         frame: dict[str, Any] = self._frame0
         if self._record_on_start:
             self._start_recording(frame)
+        self._open_depth_camera()
         deadline = time.perf_counter()
         # (wall time, simulated time) over the last second: the achieved rate.
         history: deque[tuple[float, float]] = deque()
@@ -873,8 +1003,10 @@ class TeleopSession:
                 rate, paused = self.shared.rate, self.shared.paused
                 reload_props, self.shared.reload_props = self.shared.reload_props, False
             if reload_props:
-                self._reload_props()
+                self._start_props_rebuild()
+            if self._poll_props_rebuild():
                 frame = self._frame0
+                self._open_depth_camera()
                 deadline = time.perf_counter()
                 history.clear()
             if restart:
@@ -1013,11 +1145,16 @@ class _WorldStep:
         self.world: Any = None  # built on first use (a race never steps this)
         self._last: Any = None
 
-    def __call__(self, _index: Any, state: Any, action: Any) -> tuple[Any, ...]:
+    def build(self) -> None:
+        """Build the world now (it compiles on its first step)."""
+
         if self.world is None:
             from ..multi import MultiCarWorld
 
             self.world = MultiCarWorld([self.env])
+
+    def __call__(self, _index: Any, state: Any, action: Any) -> tuple[Any, ...]:
+        self.build()
         world = self.world
         if state is not self._last:
             world.states[0] = state

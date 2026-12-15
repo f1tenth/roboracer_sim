@@ -404,8 +404,29 @@ def test_live_policy_session_makes_new_props_solid(tmp_path: Path) -> None:
     save_placements("flat_debug", [{"type": "cone", "x": float(x) + 2.0, "y": float(y)}])
     reply = client.post("/api/tracks/flat_debug/props/apply").json()
     assert reply["status"] == "rebuilding"
-    session._reload_props()  # what the physics thread does on its next tick
+    # The physics thread builds the new physics in the background and keeps
+    # stepping the old one meanwhile (it used to stop for the whole rebuild).
+    session.start()
+    stepped_while_building = False
+    try:
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            events = [event["event"] for _, event in session.shared.events]
+            if "props_applied" in events:
+                break
+            if getattr(session, "_rebuild", None) is not None and not stepped_while_building:
+                before = session.shared.frame_index
+                time.sleep(0.3)
+                building = getattr(session, "_rebuild", None) is not None
+                stepped_while_building = building and session.shared.frame_index > before
+            time.sleep(0.05)
+    finally:
+        session.stop()
+    events = [event["event"] for _, event in session.shared.events]
+    assert events.index("props_rebuilding") < events.index("props_applied"), events
+    assert stepped_while_building
     assert len(session.track.props) == 1
-    names = [session.env.model_mujoco.geom(i).name for i in range(session.env.model_mujoco.ngeom)]
+    model = session.env.model_mujoco
+    names = [model.geom(i).name for i in range(model.ngeom)]
     assert any(name.startswith("prop_") for name in names)
     save_placements("flat_debug", [])

@@ -170,6 +170,8 @@ class RaceSession(TeleopSession):
             depth=depth,
         )
         self.mode = "race"
+        # Props become solid in a race the next time it starts (no live rebuild).
+        self._rebuildable = False
         # The page follows your car (else car 1) from behind: start it at the
         # back of the grid, so the chase camera sees the whole field from the
         # first frame instead of only the leader with everyone behind it.
