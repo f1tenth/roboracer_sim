@@ -919,6 +919,12 @@ if (liveMode) {
         const who = event.name !== undefined ? `${String(event.name)} placed` : "Car placed";
         return `${who} at ${where}, yaw ${yaw > 0 ? "+" : ""}${yaw}° (${sense}; 0° = forward along the track, + = counter-clockwise).`;
       }
+      case "props_rebuilding":
+        return "Making your props solid in the background. Keep driving.";
+      case "props_applied":
+        return event.restarted === true
+          ? "Your props are solid now. Back to the start line."
+          : "Your props are solid now.";
       case "error":
         return `Something went wrong (${String(event.command)}): ${String(event.reason)}`;
       default:

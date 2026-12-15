@@ -396,7 +396,8 @@ class DepthCamera:
     mounted on top, does not see its own car either).
 
     Not thread-safe: create, use, and close it on one thread (the OpenGL
-    context belongs to the thread that made it).
+    context belongs to the thread that made it), or :meth:`detach` it there
+    and carry on with it on one other.
     """
 
     def __init__(
@@ -492,6 +493,26 @@ class DepthCamera:
         normalised = np.nan_to_num(depth / self.config.depth_max, nan=1.0, posinf=1.0)
         # Quantise to millimetres-at-10-m steps so chunks compress well.
         return np.clip(np.round(normalised * 2048.0) / 2048.0, 0.0, 1.0).astype(np.float16)
+
+    def detach(self) -> bool:
+        """Let go of the OpenGL context on this thread, for another to render with.
+
+        Only EGL contexts move between threads; returns False for any other
+        backend (keep using the camera on this thread, or close it).
+        """
+
+        context = getattr(self._renderer, "_gl_context", None)
+        try:
+            from mujoco import egl
+        except Exception:
+            return False
+        if not isinstance(context, egl.GLContext):
+            return False
+        api = egl.EGL
+        released = api.eglMakeCurrent(
+            egl.EGL_DISPLAY, api.EGL_NO_SURFACE, api.EGL_NO_SURFACE, api.EGL_NO_CONTEXT
+        )
+        return bool(released)
 
     def close(self) -> None:
         renderer = getattr(self, "_renderer", None)

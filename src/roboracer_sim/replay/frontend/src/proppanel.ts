@@ -167,7 +167,7 @@ export class PropTool {
       await this.saving;
       const result = await this.api.applyTrackProps(this.trackID);
       this.elements.status.textContent = result.status === "rebuilding"
-        ? "Making your props solid in the background (10–40 s): keep driving. When they are ready, the view reloads with the car at the start line."
+        ? "Making your props solid in the background (10–40 s). Keep driving: they turn solid where you are, with no restart."
         : result.detail;
     } catch (error: unknown) {
       this.elements.status.textContent = error instanceof Error ? error.message : String(error);

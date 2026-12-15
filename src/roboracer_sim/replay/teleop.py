@@ -482,6 +482,8 @@ class TeleopSession:
         self._depth_seconds = 0.0
         self._depth_broken = False
         self._depth_sent: Any = None
+        # Physics replaced by a props rebuild, freed when the car next stops.
+        self._retired: list[Any] = []
         self.live_run_id = ""
 
     # -- setup ---------------------------------------------------------------
@@ -491,11 +493,15 @@ class TeleopSession:
         built = self._build(self.env, self._reset, self._reset_at, self._step)
         self._install(built)
 
-    def _build(self, env: Any, reset: Any, reset_at: Any, step: Any) -> dict[str, Any]:
+    def _build(
+        self, env: Any, reset: Any, reset_at: Any, step: Any, *, keep_camera: bool = False
+    ) -> dict[str, Any]:
         """Compile ``env``'s physics and write its live run; changes nothing on ``self``.
 
         Safe off the physics thread (a props rebuild runs here while the car
-        keeps driving on the old physics). The reset, the placement, and the
+        keeps driving on the old physics). ``keep_camera`` keeps the depth
+        camera that rendered the first frame, handed over to the physics
+        thread (opening one there would stall the car). The reset, the placement, and the
         world step compile at the same time: XLA compiles outside the GIL, so
         three compiles take about as long as the slowest.
         """
@@ -540,10 +546,18 @@ class TeleopSession:
             env=env,
             model_ids=env.model_ids,
         )
+        kept = None
         if depth_config is not None:
-            # A one-off camera: this may not be the physics thread.
-            with DepthCamera(env.model_mujoco, depth_config) as camera:
+            # This may not be the physics thread: a one-off camera, or one
+            # let go of here for the physics thread to take over.
+            camera = DepthCamera(env.model_mujoco, depth_config)
+            try:
                 frame0["depth"] = camera.render(np.asarray(state.data.qpos))
+                if keep_camera and camera.detach():
+                    kept, camera = camera, None
+            finally:
+                if camera is not None:
+                    camera.close()
         config = {
             "environment": _jsonable(env.config),
             "reward_component_names": list(REWARD_COMPONENT_NAMES),
@@ -578,25 +592,66 @@ class TeleopSession:
             "depth_config": depth_config,
             "run_id": stored.manifest.run_id,
             "assets": stored.path / "assets",
+            "camera": kept,
         }
 
-    def _install(self, built: dict[str, Any]) -> None:
-        """Make ``built`` (from :meth:`_build`) the live physics and run: quick."""
+    def _install(self, built: dict[str, Any], *, publish: bool = True) -> None:
+        """Make ``built`` (from :meth:`_build`) the live physics: quick.
+
+        ``publish`` also makes its run the live run (the page loads it) and
+        sends its first frame; without, the car carries on where it is.
+        """
 
         self.env = built["env"]
         self.track = self.env.track_spec
         self._reset, self._reset_at = built["reset"], built["reset_at"]
         self._step = built["step"]
-        self._observation, self._state = built["observation"], built["state"]
         self._frame0 = built["frame0"]
         self._config = built["config"]
         self._depth_config = built["depth_config"]
-        self.live_run_id = built["run_id"]
         self._live_assets = built["assets"]
+        if not publish:
+            return
+        self._observation, self._state = built["observation"], built["state"]
+        self.live_run_id = built["run_id"]
         with self.shared.lock:
             self.shared.frames.append(
                 (self.shared.frame_index, self.shared.segment, frame_json(self._frame0))
             )
+
+    def _carry_over(self, built: dict[str, Any]) -> tuple[Any, Any] | None:
+        """The car's observation and state now, as the rebuilt physics' types.
+
+        Props add only static geoms: the car's joints, and every value the
+        drive keeps (lap, progress, timers), have the same shapes. Those carry
+        over; what is sized by the scene's geoms (their poses, contact
+        buffers) comes from the rebuilt start state and is recomputed on the
+        next step. None if the two do not line up.
+        """
+
+        def pick(old: Any, new: Any) -> Any:
+            before, after = np.asarray(old), np.asarray(new)
+            same = before.shape == after.shape and before.dtype == after.dtype
+            return old if same else new
+
+        tree = self._jax.tree_util
+
+        def merge(old: Any, new: Any) -> Any:
+            # Leaf by leaf, matched by path: the static parts of the two trees
+            # differ (contact counts are part of MJX's data type).
+            olds, _ = tree.tree_flatten_with_path(old)
+            news, structure = tree.tree_flatten_with_path(new)
+            if [path for path, _ in olds] != [path for path, _ in news]:
+                raise ValueError("the states differ")
+            leaves = [pick(a, b) for (_, a), (_, b) in zip(olds, news, strict=True)]
+            return tree.tree_unflatten(structure, leaves)
+
+        try:
+            return merge(self._observation, built["observation"]), merge(
+                self._state, built["state"]
+            )
+        except (TypeError, ValueError):
+            return None
 
     def request_props_reload(self, track_id: str) -> dict[str, Any]:
         """Ask the physics thread to rebuild with ``track_id``'s saved props."""
@@ -640,7 +695,9 @@ class TeleopSession:
             try:
                 env = make(config)  # reloads the map, with its props
                 reset, reset_at = host_jit(env.reset), host_jit(env.reset_at)
-                future.set_result(self._build(env, reset, reset_at, _WorldStep(env)))
+                future.set_result(
+                    self._build(env, reset, reset_at, _WorldStep(env), keep_camera=True)
+                )
             except BaseException as error:  # reported on the physics thread
                 future.set_exception(error)
             finally:
@@ -653,8 +710,10 @@ class TeleopSession:
     def _poll_props_rebuild(self, *, wait: bool = False) -> bool:
         """Swap in a finished props rebuild (``wait``: block until it finishes).
 
-        Returns whether the physics changed. Like a restart, the car starts
-        again at the start line, and the page reloads onto the new live run.
+        The car carries on where it is, at its speed, recordings and all: the
+        props just become solid. Only if the car's state cannot carry over
+        does it restart at the start line, the page reloading onto the new
+        run. Returns whether it restarted.
         """
 
         future = getattr(self, "_rebuild", None)
@@ -667,35 +726,57 @@ class TeleopSession:
             print(f"rebuilding with the props failed: {error}", flush=True)
             self._event("error", command="props", reason=str(error))
             return False
-        for finish in (self._finish_recording, self._finish_waypoints):
-            try:
-                finish("props")
-            except Exception as error:  # a failed save must not stop the sim
-                self._event("error", command="save", reason=str(error))
+        carried = self._carry_over(built)
+        # The old physics is kept until the car next stops anyway (a restart,
+        # a placement): freeing it takes ~250 ms of deallocation, on any
+        # thread, during which the car would freeze mid-drive.
+        self._retired.extend(
+            [
+                self.env,
+                self._reset,
+                self._reset_at,
+                self._step,
+                self._observation,
+                self._state,
+                self._frame0,
+            ]
+        )
         if self._depth_camera is not None:
             self._depth_camera.close()
-            self._depth_camera = None
-        self._depth_image = None  # the next image builds a new camera
-        self.driver.reset()
-        self.speed = 0.0
-        self._index = 0
-        with self.shared.lock:
-            self.shared.segment += 1
-            self.shared.frame_index += 1  # the new run's first frame is sent too
-        self._install(built)
+        # Rendered on the build thread and let go of: this thread takes it
+        # over (None: the next frame opens one here).
+        self._depth_camera = built.pop("camera", None)
+        self._depth_wait = 0  # a fresh image, with the props, next frame
+        if carried is not None:
+            self._install(built, publish=False)
+            self._observation, self._state = carried
+        else:
+            for finish in (self._finish_recording, self._finish_waypoints):
+                try:
+                    finish("props")
+                except Exception as error:  # a failed save must not stop the sim
+                    self._event("error", command="save", reason=str(error))
+            self.driver.reset()
+            self.speed = 0.0
+            self._index = 0
+            with self.shared.lock:
+                self.shared.segment += 1
+                self.shared.frame_index += 1  # the new run's first frame is sent too
+            self._install(built)
+            self._depth_image = None
         del built
-        if gc.get_freeze_count():
+        if carried is None:
+            self._retired.clear()  # the car restarts here anyway
+        if getattr(self, "gc_frozen", False):
             # serve_live froze the start-up objects out of the garbage
-            # collector (its full passes over them were visible hitches). Do
-            # the same for the new physics, and let the old one go: a pause of
-            # a few hundred ms, while the car is back at the start line.
-            gc.unfreeze()
-            gc.collect()
+            # collector (its full passes over them were visible hitches): do
+            # the same for the new physics. (gc.get_freeze_count() would walk
+            # every frozen object: tens of ms.)
             gc.freeze()
-        self._event("props_applied", count=len(self.track.props))
+        self._event("props_applied", count=len(self.track.props), restarted=carried is None)
         if getattr(self, "_rebuild_again", False):
             self._start_props_rebuild()
-        return True
+        return carried is None
 
     def _reload_props(self) -> None:
         """Rebuild with the saved props and swap it in now (blocking; for tests)."""
@@ -906,6 +987,8 @@ class TeleopSession:
             except Exception as error:  # a failed save must not stop the sim
                 print(f"saving failed: {error}", flush=True)
                 self._event("error", command="save", reason=str(error))
+        if getattr(self, "_retired", None):  # the car stops here: free replaced physics
+            self._retired.clear()
         self.driver.reset()
         self.speed = 0.0
         if pose is None:
@@ -1507,6 +1590,7 @@ def serve_live(
     # hitch). Done here, before the sim, the server, and the page start.
     gc.collect()
     gc.freeze()
+    session.gc_frozen = True  # a props rebuild freezes its new physics too
     url = f"http://{host}:{port}/?run={session.live_run_id}&live=1"
     agents = getattr(session, "agent_info", None) or []
     someone_drives = any(agent.get("keyboard") for agent in agents)

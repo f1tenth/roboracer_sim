@@ -406,6 +406,7 @@ def test_live_policy_session_makes_new_props_solid(tmp_path: Path) -> None:
     assert reply["status"] == "rebuilding"
     # The physics thread builds the new physics in the background and keeps
     # stepping the old one meanwhile (it used to stop for the whole rebuild).
+    run = session.live_run_id
     session.start()
     stepped_while_building = False
     try:
@@ -425,6 +426,10 @@ def test_live_policy_session_makes_new_props_solid(tmp_path: Path) -> None:
     events = [event["event"] for _, event in session.shared.events]
     assert events.index("props_rebuilding") < events.index("props_applied"), events
     assert stepped_while_building
+    # The car carried on where it was: no restart, the page keeps its run.
+    applied = next(e for _, e in session.shared.events if e["event"] == "props_applied")
+    assert applied["restarted"] is False
+    assert session.live_run_id == run and session.shared.segment == 0
     assert len(session.track.props) == 1
     model = session.env.model_mujoco
     names = [model.geom(i).name for i in range(model.ngeom)]
