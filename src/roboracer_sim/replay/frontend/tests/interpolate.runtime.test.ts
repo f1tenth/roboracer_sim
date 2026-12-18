@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { WheelSpinSmoother, interpolateFrame, slerpWxyz } from "../src/interpolate";
+import {
+  MAX_WHEEL_STEP,
+  TREAD_REPEAT_RAD,
+  WheelSpinSmoother,
+  interpolateFrame,
+  slerpWxyz,
+} from "../src/interpolate";
 
 describe("smooth playback", () => {
   it("blends positions, joints, and orientation between frames", () => {
@@ -31,5 +37,13 @@ describe("smooth playback", () => {
     // Small motions pass through unchanged; exact poses when not smoothing.
     expect(smoother.next([4.9], true)[0]).toBeCloseTo(0.8);
     expect(smoother.next([5.5], false)).toEqual([5.5]);
+  });
+
+  it("defaults to a spin step that cannot freeze the tread", () => {
+    // At or near one tread repeat per frame the lugs line up and the tyre looks still.
+    expect(MAX_WHEEL_STEP).toBeLessThan(TREAD_REPEAT_RAD / 2);
+    const smoother = new WheelSpinSmoother();
+    smoother.next([0], true);
+    expect(smoother.next([3], true)[0]).toBeCloseTo(MAX_WHEEL_STEP);
   });
 });

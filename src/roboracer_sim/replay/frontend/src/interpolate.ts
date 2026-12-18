@@ -65,12 +65,19 @@ export function interpolateFrame(a: ReplayFrame, b: ReplayFrame, alpha: number):
  * per rendered frame, which strobes (the wagon-wheel effect). The displayed
  * angle follows the recorded one but moves at most `maxStep` radians per
  * rendered frame, so the direction of spin always reads clearly.
+ *
+ * The step must stay under half the tyre's tread repeat: the 18 lugs repeat
+ * every 2π/18 ≈ 0.35 rad, so a 0.35 rad step lands each lug where the last
+ * one was and the tyre looks frozen at any real speed.
  */
+export const TREAD_REPEAT_RAD = (2 * Math.PI) / 18;
+export const MAX_WHEEL_STEP = 0.16;
+
 export class WheelSpinSmoother {
   private shown: number[] | null = null;
   private last: number[] | null = null;
 
-  constructor(private readonly maxStep = 0.35) {}
+  constructor(private readonly maxStep = MAX_WHEEL_STEP) {}
 
   reset(): void {
     this.shown = null;
